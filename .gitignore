@@ -1,0 +1,7 @@
+# Build output. The .imx boot images from tools/run.sh are written next to
+# the ELF files in target/, the pattern below is for copies elsewhere.
+/target
+*.imx
+
+# macOS folder settings
+.DS_Store

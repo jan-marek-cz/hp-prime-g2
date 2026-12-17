@@ -1,0 +1,4 @@
+[toolchain]
+channel = "stable"
+targets = ["armv7a-none-eabihf"]
+components = ["llvm-tools"]

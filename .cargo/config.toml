@@ -1,0 +1,7 @@
+[build]
+target = "armv7a-none-eabihf"
+
+[target.armv7a-none-eabihf]
+rustflags = ["-Clink-arg=-Tlink.x"]
+# `cargo run` converts the ELF to an .imx image and sends it over USB.
+runner = "tools/run.sh"

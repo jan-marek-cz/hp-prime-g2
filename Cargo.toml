@@ -1,0 +1,61 @@
+[package]
+name = "hp-prime-g2"
+version = "0.1.0"
+edition = "2024"
+description = "Bare-metal Rust programs for the HP Prime G2 calculator, with Embassy"
+publish = false
+
+[dependencies]
+hp-prime-g2-macros = { path = "macros" }
+
+# CPU support and startup code for Armv7-A (the Prime G2 is a Cortex-A7)
+aarch32-cpu = { version = "0.4", features = ["critical-section-single-core"] }
+aarch32-rt = "0.5"
+
+# Embassy
+embassy-executor = { version = "0.10", features = ["platform-cortex-ar", "executor-thread"] }
+embassy-futures = "0.1.2"
+embassy-sync = "0.9"
+embassy-time = "0.5.2"
+embassy-time-driver = "0.2.3"
+embassy-time-queue-utils = "0.3.2"
+
+critical-section = "1.2"
+embedded-alloc = "0.7"
+embedded-graphics = "0.8"
+heapless = "0.9"
+static_cell = "2"
+
+# For the `python` feature
+libm = { version = "0.2", optional = true }
+
+[dev-dependencies]
+# For the calculator example. Not on crates.io yet, so pinned to a commit.
+tpt-symbolic = { git = "https://github.com/tpt-solutions/tpt-symbolic", rev = "2ea40c1624d0e5f339323420d638d2fd7c27a176" }
+libm = "0.2"
+# For the gui example: widgets, drawn with embedded-graphics.
+embedded-gui = { version = "0.2.7", default-features = false, features = ["rich-widgets", "embedded-graphics", "libm"] }
+
+[build-dependencies]
+cc = { version = "1.2", optional = true }
+
+[features]
+# MicroPython, see `hp_prime_g2::python`. Needs a C compiler (clang).
+python = ["dep:cc", "dep:libm"]
+
+[[example]]
+name = "python"
+required-features = ["python"]
+
+[workspace]
+members = ["macros"]
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+debug = true
+lto = true
+codegen-units = 1
+panic = "abort"
