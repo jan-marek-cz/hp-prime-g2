@@ -17,7 +17,7 @@
 //! 1. Build the program, or take the file.
 //! 2. Start the helper Linux. Read the boot table, then the bad blocks, HP's
 //!    spare boot program and the blocks the program goes to.
-//! 3. Ask, then erase, write, read back and compare.
+//! 3. Erase, write, read back and compare. With `--ask`, ask first.
 
 use std::fs;
 use std::path::Path;
@@ -30,24 +30,27 @@ use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart_into};
 use crate::util::{ask, size};
 use crate::uuu::{self, Script};
 
-const USAGE: &str = "usage: prime install [EXAMPLE | FILE] [--yes]";
+const USAGE: &str = "usage: prime install [EXAMPLE | FILE] [--ask]";
 
 struct Options {
     program: Option<String>,
-    yes: bool,
+    /// Ask before writing. Without it, `install` just writes.
+    ask: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut program = None;
-    let mut yes = false;
+    let mut ask = false;
     for arg in args {
         match arg.as_str() {
-            "--yes" => yes = true,
+            "--ask" => ask = true,
+            // Not asking is the default now; still accepted from before.
+            "--yes" => {}
             other if !other.starts_with('-') && program.is_none() => program = Some(other.into()),
             _ => return Err(USAGE.into()),
         }
     }
-    Ok(Options { program, yes })
+    Ok(Options { program, ask })
 }
 
 /// What the blocks hold where the program goes.
@@ -76,7 +79,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "\nInstall: {name} ({}) goes where HP's boot program starts; the boot\n\
          table on the calculator says where. HP's own data stays as it is.\n\
          The way back to the HP system is `prime restore` with a backup of this\n\
-         calculator, made before. You are asked before anything is written.\n\n\
+         calculator, made before. It writes without asking (--ask asks first).\n\n\
          {RECOVERY_STEPS}{}{IF_STUCK}",
         size(imx.len() as u64),
         uuu::sudo_note()
@@ -106,7 +109,7 @@ pub fn run(args: &[String]) -> Result<()> {
         There::Nothing => println!("Now in {blocks}: nothing the boot ROM could start."),
     }
 
-    if !options.yes {
+    if options.ask {
         let answer = ask(&format!(
             "\nErase {blocks} and write {name} there? Type yes: "
         ))?;
