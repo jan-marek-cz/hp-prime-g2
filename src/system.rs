@@ -41,9 +41,9 @@ pub use crate::pmic::Error as PowerError;
 // no card slot. The boot ROM finds no card and falls back to recovery mode, as on
 // any board with an empty slot. A full reset clears both registers.
 //
-// Not tried on a calculator yet. Lefony OS tried the same registers with
-// `bmode usb`'s value, a boot device that doesn't exist, and got a black screen
-// with no USB every time. Their system ran its own USB driver, though, and so
+// This works on a real G2. Lefony OS tried the same registers with `bmode
+// usb`'s value, a boot device that doesn't exist, and got a black screen with
+// no USB every time. Their system ran its own USB driver, though, and so
 // does the helper Linux of `prime`, whose watchdog restart missed recovery mode
 // too. Programs built with this crate leave USB alone, and their restart has
 // reached recovery mode on a real Prime.

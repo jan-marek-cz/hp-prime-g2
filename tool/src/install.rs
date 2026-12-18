@@ -124,7 +124,7 @@ pub fn run(args: &[String]) -> Result<()> {
          Back to the HP system: get to recovery mode, then run `prime restore`\n\
          with your backup.\n\
          Recovery mode: hold Esc while pressing RESET, and keep holding it for\n\
-         2 seconds (not tried on a calculator yet), or use the tweezers."
+         2 seconds, or use the tweezers."
     );
     Ok(())
 }

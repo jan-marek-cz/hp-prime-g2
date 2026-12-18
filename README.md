@@ -61,7 +61,7 @@ completely different processor.
 a program made with this framework is in the flash (`prime install`, see "The
 prime tool"), there is a way without tweezers: hold **Esc**, press RESET, and
 keep holding Esc for two seconds. The program in the flash then goes to
-recovery mode instead of starting. This is not tried on a calculator yet.
+recovery mode instead of starting.
 
 **Shift, then On** turns the calculator off, unless the program switched that
 off. **On** turns it on again, and the program in the flash starts (the HP
@@ -207,8 +207,8 @@ and `tools/run.sh`. Put the program in `src/main.rs` and run `cargo run --releas
   program. It matters for a program stored in the flash, which starts by
   itself after RESET or On: hold Esc, press RESET, and keep holding Esc for two
   seconds. The screen stays black and the calculator waits for an upload,
-  without tweezers. See "Recovery mode from the flash" below: this is not
-  tried on a calculator yet. Once the program runs, Esc is a key like any
+  without tweezers. See "Recovery mode from the flash" below. Once the program
+  runs, Esc is a key like any
   other.
 - No program can switch Esc at the start off.
 - **A panic** shows a red screen with the message, until RESET or Shift and
@@ -343,8 +343,8 @@ only way back to the HP system. `install` doesn't use it.
   before the install. It writes HP's boot program back. These are normal blocks,
   so no U-Boot step is needed.
 - **Recovery mode** with a program in the flash: hold Esc, press RESET and keep
-  holding Esc for two seconds (not tried on a calculator yet, see "Recovery
-  mode from the flash"). The tweezers always work, because the boot ROM checks
+  holding Esc for two seconds (see "Recovery mode from the flash"). The
+  tweezers always work, because the boot ROM checks
   them before it reads the flash.
 - **Another program:** run `install` again; it replaces the one there. The same
   program again changes nothing.
@@ -488,11 +488,11 @@ again.
 Esc held at the start uses this. A hang still restarts the program in the
 flash.
 
-This is not tried on a calculator yet. Lefony OS tried the same registers with
+This works on a real G2 (2026-12-18). Lefony OS tried the same registers with
 another value and got a black screen with no USB, every time. Their system ran
 its own USB driver, and the helper Linux of `prime`, which also runs one, didn't
 come back in recovery mode after its restart either. Programs made with this
-framework leave USB alone. If it doesn't work, RESET starts the program again,
+framework leave USB alone. Should it ever fail, RESET starts the program again,
 and the tweezers still lead to recovery mode.
 
 ### Turning off
@@ -543,7 +543,9 @@ program in another format. Every page it wrote decodes without errors in a
 separate decoder written for the test. On a real G2, `prime install hello`
 wrote block 12 and read it back; as after `restore`, the screen then stayed
 black until RESET. After RESET, `hello` started from the flash, and Shift and
-then On turned the calculator off; On turned it on again.
+then On turned the calculator off; On turned it on again. Esc held while
+pressing RESET led to recovery mode, and the next program could be uploaded
+without tweezers.
 
 ## Sources and licenses
 
