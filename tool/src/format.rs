@@ -136,7 +136,7 @@ impl Info {
     /// The chip's unique ID, if Linux shows it.
     pub fn soc_uid(&self) -> Option<&str> {
         self.get("soc-uid")
-            .filter(|uid| !uid.is_empty() && *uid != "unknown")
+            .filter(|uid| *uid != "unknown" && !uid.chars().all(|c| c == '0'))
     }
 }
 

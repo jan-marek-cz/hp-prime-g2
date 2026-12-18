@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::format::{Geometry, Info, MAX_RUN};
 use crate::helper::{self, Helper};
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::util::hex;
-use crate::uuu::{self, Script};
+use crate::uuu::{self, Mode, Script};
 
 pub struct Session {
     /// Where uuu runs and puts the files it copies from the calculator.
@@ -29,7 +30,8 @@ pub struct Part {
 
 impl Session {
     /// Start the helper Linux from RAM and look at the NAND. The calculator has
-    /// to be in recovery mode.
+    /// to be in recovery mode, or still run the helper Linux from a run that
+    /// stopped half way: then that is used.
     pub fn start() -> Result<Session> {
         let helper = Helper::get()?;
         let dir = helper::work_dir()?;
@@ -37,12 +39,16 @@ impl Session {
             "Written by `prime`: start the helper Linux from RAM and look at the NAND.\n\
              Nothing is written to the NAND.",
         );
-        script.start_helper(&helper);
+        if uuu::connected().contains(&Mode::Helper) {
+            println!("\nThe helper Linux already runs on the calculator, using it ...");
+        } else {
+            println!("\nStarting the helper Linux on the calculator ...");
+            script.start_helper(&helper);
+        }
         uuu::send_device_scripts(&dir, &mut script)?;
         script
             .command("sh /tmp/check.sh")
             .fetch("/tmp/info.txt", "info.txt");
-        println!("\nStarting the helper Linux on the calculator ...");
         uuu::run_script(&dir, &script)?;
 
         let info = Info::parse(&fs::read_to_string(dir.join("info.txt"))?);
@@ -112,10 +118,13 @@ impl Session {
     }
 
     /// Restart the calculator into recovery mode and leave the helper Linux.
-    pub fn finish(&self) -> Result<()> {
+    /// Whatever happens is reported, not returned: the work is done by then.
+    pub fn finish(&self) {
         let mut script = Script::new("Written by `prime`: restart the calculator.");
         script.restart();
-        uuu::run_script(&self.dir, &script)
+        // Even when uuu reports an error, the restart may have happened.
+        let _ = uuu::run_script(&self.dir, &script);
+        report_restart();
     }
 
     /// Kernel messages about the NAND, for the backup header.
@@ -137,9 +146,24 @@ The calculator has to be in recovery mode (black screen):
   - press RESET with the tweezers on the pads, see README.md.
 ";
 
-pub const AFTER: &str = "\
+/// After a restart was sent: say what the calculator does now. Looks for
+/// recovery mode, which shows up on USB within a few seconds.
+pub fn report_restart() {
+    if uuu::wait_for(Mode::Recovery, Duration::from_secs(20)) {
+        println!("\n{AFTER}");
+    } else {
+        println!("\n{NOT_RESTARTED}");
+    }
+}
+
+const AFTER: &str = "\
 The calculator restarted into recovery mode. Press RESET on its back for
 the HP firmware, or start a program with `prime flash`.";
+
+const NOT_RESTARTED: &str = "\
+The calculator did not come back in recovery mode. The helper Linux may
+still run on it: `prime backup` and `prime restore` use it as it is.
+Press RESET on its back for the HP firmware.";
 
 pub const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.
