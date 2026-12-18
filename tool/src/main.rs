@@ -27,9 +27,11 @@ prime: back up and restore the HP Prime G2, and start programs on it
       hp-prime-backup-<date>.bin by default. Nothing is written to the
       calculator.
 
-  prime restore FILE [--dry-run] [--yes] [--other-calculator]
-      Write the backup back: only the blocks that differ, after asking.
-      --dry-run only compares. --yes does not ask.
+  prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]
+      Write the backup back: only the blocks that differ, after asking. That
+      includes the boot ROM's table in blocks 0-3. --dry-run only compares.
+      --yes does not ask. --rewrite 0-3 writes those blocks even if they are
+      the same.
 
 The calculator has to be in recovery mode: press Esc in a program that was
 started with `prime flash` or `cargo run`, or use the tweezers (README.md).

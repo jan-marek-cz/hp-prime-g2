@@ -172,11 +172,11 @@ impl Script {
         self
     }
 
-    /// Start the helper Linux from RAM (needs recovery mode). The device tree
-    /// is the one without `nand-on-flash-bbt`: with it, Linux would write its
-    /// own bad block table into the last blocks of the NAND.
-    pub fn start_helper(&mut self, helper: &Helper) -> &mut Script {
-        let uboot = helper.relative("u-boot-dtb-nomtdpart.imx");
+    /// Start the helper Linux from RAM (needs recovery mode), with `uboot`, a
+    /// path relative to the folder uuu runs in. The device tree is the one
+    /// without `nand-on-flash-bbt`: with it, Linux would write its own bad
+    /// block table into the last blocks of the NAND.
+    pub fn start_helper(&mut self, helper: &Helper, uboot: &str) -> &mut Script {
         self.line(format!("SDP: boot -f {uboot} -nojump"));
         self.line(format!(
             "SDP: write -f {} -addr 0x80800000",
@@ -236,12 +236,18 @@ pub const DEVICE_SCRIPTS: [(&str, &str); 4] = [
 /// be the whole chip, and Linux must not have written a bad block table.
 ///
 /// The helper's kernel has no `soc0/soc_uid`, so the chip ID comes from the
-/// fuses OCOTP_CFG0 and CFG1 (0x410, 0x420; words 1 and 2), printed the way
-/// newer kernels print `soc_uid`: CFG1 then CFG0, in hex.
+/// fuses OCOTP_CFG0 and CFG1, printed the way newer kernels print `soc_uid`:
+/// CFG1 then CFG0, in hex. The helper's NXP kernel shows the fuses as files
+/// in `/sys/fsl_otp` ("0x..."); mainline kernels in the `nvmem` file (CFG0
+/// and CFG1 are words 1 and 2 there).
 const CHECK_SH: &str = r#"# Written by `prime`. Usage: sh check.sh
 mtd=/sys/class/mtd/mtd0
 uid() {
     uid=$(cat /sys/devices/soc0/soc_uid 2>/dev/null)
+    otp=/sys/fsl_otp
+    if [ -z "$uid" ] && [ -r $otp/HW_OCOTP_CFG0 ]; then
+        uid=$(printf '%08X%08X' "$(cat $otp/HW_OCOTP_CFG1)" "$(cat $otp/HW_OCOTP_CFG0)")
+    fi
     if [ -z "$uid" ]; then
         set -- $(od -An -tx4 -j4 -N8 /sys/bus/nvmem/devices/imx-ocotp0/nvmem 2>/dev/null)
         [ $# = 2 ] && uid=$(echo "$2$1" | tr a-f A-F)

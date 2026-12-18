@@ -138,6 +138,21 @@ impl Info {
         self.get("soc-uid")
             .filter(|uid| *uid != "unknown" && !uid.chars().all(|c| c == '0'))
     }
+
+    /// The blocks Linux treats as bad, from its "Bad eraseblock N at ..." lines.
+    pub fn bad_blocks(&self) -> Vec<u32> {
+        let mut blocks: Vec<u32> = self
+            .all("kernel")
+            .iter()
+            .filter_map(|line| {
+                let rest = &line[line.find("Bad eraseblock ")? + "Bad eraseblock ".len()..];
+                rest.split_whitespace().next()?.parse().ok()
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    }
 }
 
 /// The text header at the start of a backup file.
@@ -244,6 +259,13 @@ impl Header {
     }
 }
 
+/// The blocks where the boot ROM looks for its table, the FCB: four copies,
+/// as HP and NXP's `kobs-ng` write them. The raw FCB pages have 0x00 where
+/// Linux expects the bad block marker, so Linux treats these blocks as bad and
+/// will not erase them; U-Boot's `nand scrub` does. (The next table, the DBBT
+/// in blocks 4-7, has normal markers.)
+pub const FCB_BLOCKS: std::ops::Range<u32> = 0..4;
+
 /// How a block on the calculator compares with the backup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block {
@@ -320,6 +342,32 @@ pub fn plan_runs(blocks: &[u32], erased: impl Fn(u32) -> bool) -> Vec<Run> {
     runs
 }
 
+/// Read a list of blocks like "0-3, 7": sorted, without repeats.
+pub fn parse_block_list(text: &str) -> Result<Vec<u32>> {
+    let mut blocks = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let number = |s: &str| -> Result<u32> {
+            Ok(s.trim()
+                .parse()
+                .map_err(|_| format!("`{part}` is not a block number or range like 0-3"))?)
+        };
+        let (first, last) = match part.split_once('-') {
+            Some((a, b)) => (number(a)?, number(b)?),
+            None => (number(part)?, number(part)?),
+        };
+        if first > last {
+            return Err(format!("`{part}`: the range goes backwards").into());
+        }
+        blocks.extend(first..=last);
+    }
+    if blocks.is_empty() {
+        return Err("no blocks given".into());
+    }
+    blocks.sort_unstable();
+    blocks.dedup();
+    Ok(blocks)
+}
+
 /// "3, 7-9, 12" for a sorted list of block numbers.
 pub fn block_list(blocks: &[u32]) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -372,6 +420,29 @@ mod tests {
         assert_eq!(info.geometry().unwrap(), G);
         assert_eq!(info.soc_uid(), Some("0123456789ABCDEF"));
         assert_eq!(info.all("kernel").len(), 2);
+        assert_eq!(info.bad_blocks(), []);
+    }
+
+    #[test]
+    fn bad_blocks_from_the_kernel_log() {
+        let info = Info::parse(
+            "kernel: [    4.598594] Scanning device for bad blocks\n\
+             kernel: [    4.604437] Bad eraseblock 0 at 0x000000000000\n\
+             kernel: [    4.610739] Bad eraseblock 1 at 0x000000020000\n\
+             kernel: [    5.186190] Bad eraseblock 3592 at 0x00001c100000\n\
+             kernel: [    5.273415] gpmi-nand 1806000.gpmi-nand: driver registered.\n",
+        );
+        assert_eq!(info.bad_blocks(), [0, 1, 3592]);
+    }
+
+    #[test]
+    fn block_lists() {
+        assert_eq!(parse_block_list("0-3").unwrap(), [0, 1, 2, 3]);
+        assert_eq!(parse_block_list(" 7, 0-1,1 ").unwrap(), [0, 1, 7]);
+        assert!(parse_block_list("").is_err());
+        assert!(parse_block_list("3-1").is_err());
+        assert!(parse_block_list("x").is_err());
+        assert_eq!(block_list(&parse_block_list("0-3,5").unwrap()), "0-3, 5");
     }
 
     #[test]
