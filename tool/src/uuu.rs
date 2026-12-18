@@ -7,7 +7,10 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::helper::Helper;
@@ -23,18 +26,36 @@ pub fn run_script(dir: &Path, script: &Script) -> Result<()> {
 /// Run uuu with `args` in `dir`.
 pub fn run(dir: &Path, args: &[&str]) -> Result<()> {
     let uuu = find()?;
-    let mut command = if needs_sudo() {
+    let sudo = needs_sudo();
+    let mut command = if sudo {
         let mut sudo = Command::new("sudo");
         sudo.arg(&uuu);
         sudo
     } else {
         Command::new(&uuu)
     };
-    let status = command
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .map_err(|e| format!("could not start {}: {e}", uuu.display()))?;
+    // sudo forgets the password after 5 minutes, and copying the NAND takes
+    // longer: the next uuu run would ask again. Refresh it while uuu runs.
+    let (stop, stopped) = mpsc::channel::<()>();
+    let keep_alive = sudo.then(|| {
+        thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_secs(60))
+            {
+                let _ = Command::new("sudo")
+                    .args(["-n", "-v"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        })
+    });
+    let status = command.args(args).current_dir(dir).status();
+    drop(stop);
+    if let Some(thread) = keep_alive {
+        let _ = thread.join();
+    }
+    let status = status.map_err(|e| format!("could not start {}: {e}", uuu.display()))?;
     if status.success() {
         Ok(())
     } else {
@@ -65,6 +86,59 @@ fn is_root() -> bool {
         .arg("-u")
         .output()
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+}
+
+/// What a connected calculator is doing, as far as USB shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The boot ROM's recovery mode, ready for `SDP:` commands.
+    Recovery,
+    /// The helper Linux, ready for `FBK:` commands.
+    Helper,
+}
+
+/// The modes of the connected devices that uuu knows. Listing needs no sudo.
+/// Empty if uuu can't be run.
+pub fn connected() -> Vec<Mode> {
+    let Ok(uuu) = find() else {
+        return Vec::new();
+    };
+    match Command::new(uuu)
+        .arg("-lsusb")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => parse_lsusb(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// One line per device: path, chip, protocol, ids. The chip column is empty
+/// for the helper Linux, so look for the protocol in every column.
+fn parse_lsusb(text: &str) -> Vec<Mode> {
+    text.lines()
+        .filter_map(|line| {
+            line.split_whitespace().find_map(|word| match word {
+                "SDP:" => Some(Mode::Recovery),
+                "FBK:" => Some(Mode::Helper),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// Wait until a calculator in `mode` is connected, at most `timeout`.
+pub fn wait_for(mode: Mode, timeout: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if connected().contains(&mode) {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 pub fn sudo_note() -> &'static str {
@@ -134,10 +208,10 @@ impl Script {
         self.line(format!("FBK[-t {LONG}]: ucmd {command}"))
     }
 
-    /// Restart the calculator. Without the tweezers it comes back in recovery
-    /// mode, like after Esc in a program.
+    /// Restart the calculator. It comes back in recovery mode, like after Esc
+    /// in a program. See `RESTART_SH`.
     pub fn restart(&mut self) -> &mut Script {
-        self.line("FBK: acmd reboot".into())
+        self.line("FBK: acmd sh /tmp/restart.sh".into())
     }
 
     pub fn text(&self) -> String {
@@ -151,16 +225,29 @@ impl Script {
 }
 
 /// Shell scripts for the helper Linux, sent with every run.
-pub const DEVICE_SCRIPTS: [(&str, &str); 3] = [
+pub const DEVICE_SCRIPTS: [(&str, &str); 4] = [
     ("check.sh", CHECK_SH),
     ("dump.sh", DUMP_SH),
     ("write.sh", WRITE_SH),
+    ("restart.sh", RESTART_SH),
 ];
 
 /// Facts about the NAND for `/tmp/info.txt`, and two checks: `/dev/mtd0` must
 /// be the whole chip, and Linux must not have written a bad block table.
+///
+/// The helper's kernel has no `soc0/soc_uid`, so the chip ID comes from the
+/// fuses OCOTP_CFG0 and CFG1 (0x410, 0x420; words 1 and 2), printed the way
+/// newer kernels print `soc_uid`: CFG1 then CFG0, in hex.
 const CHECK_SH: &str = r#"# Written by `prime`. Usage: sh check.sh
 mtd=/sys/class/mtd/mtd0
+uid() {
+    uid=$(cat /sys/devices/soc0/soc_uid 2>/dev/null)
+    if [ -z "$uid" ]; then
+        set -- $(od -An -tx4 -j4 -N8 /sys/bus/nvmem/devices/imx-ocotp0/nvmem 2>/dev/null)
+        [ $# = 2 ] && uid=$(echo "$2$1" | tr a-f A-F)
+    fi
+    echo "$uid"
+}
 {
     echo "mtd-count: $(grep -c '^mtd' /proc/mtd)"
     echo "mtd-name: $(cat $mtd/name)"
@@ -168,7 +255,7 @@ mtd=/sys/class/mtd/mtd0
     echo "page-size: $(cat $mtd/writesize)"
     echo "oob-size: $(cat $mtd/oobsize)"
     echo "block-size: $(cat $mtd/erasesize)"
-    echo "soc-uid: $(cat /sys/devices/soc0/soc_uid 2>/dev/null)"
+    echo "soc-uid: $(uid)"
     dmesg | grep -i -e nand -e gpmi -e 'bad block' -e eraseblock | sed 's/^/kernel: /'
 } > /tmp/info.txt
 if grep -q 'Bad block table written' /tmp/info.txt; then
@@ -193,6 +280,16 @@ if [ -n "$3" ]; then
     nandwrite -n -o -N -q -s "$1" /dev/mtd0 "$3"
     rm -f "$3"
 fi
+"#;
+
+/// Restart through the watchdog, the same reset as Esc in a program: the
+/// calculator comes back in recovery mode. The helper Linux has no `reboot`
+/// command. Its command server (`ufb`) answers an `acmd` 50 ms after starting
+/// it, and fails it if it has already ended; the pause makes sure that the
+/// answer gets to uuu before the USB connection goes away.
+const RESTART_SH: &str = r#"# Written by `prime`. Usage: sh restart.sh
+sleep 1
+echo b > /proc/sysrq-trigger
 "#;
 
 /// Write the device scripts into `dir` and add the lines that send them.
@@ -220,7 +317,20 @@ mod tests {
             script.text(),
             "uuu_version 1.2.135\n\n# test\nFBK: ucp a.sh t:/tmp/a.sh\n\
              FBK[-t 600000]: ucmd sh /tmp/a.sh 1\nFBK: ucp t:/tmp/x x\n\
-             FBK: acmd reboot\nFBK: done\n"
+             FBK: acmd sh /tmp/restart.sh\nFBK: done\n"
         );
+    }
+
+    #[test]
+    fn lsusb() {
+        let text = "uuu (Universal Update Utility) for nxp imx chips -- libuuu_1.5.243\n\n\
+            Connected Known USB Devices\n\
+            \tPath\t Chip\t Pro\t Vid\t Pid\t BcdVersion\t Serial_no\n\
+            \t====================================================================\n\
+            \t2:1\t MX6ULL\t SDP:\t 0x15A2\t0x0080\t 0x0001\t \n\
+            \t2:1\t \t FBK:\t 0x066F\t0x9BFF\t 0x0001\t 0000000000000000\n\
+            \x1b[?25h";
+        assert_eq!(parse_lsusb(text), [Mode::Recovery, Mode::Helper]);
+        assert_eq!(parse_lsusb("Connected Known USB Devices\n"), []);
     }
 }

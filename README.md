@@ -234,8 +234,8 @@ Or run it without installing: `cd tool && cargo run --release -- backup`.
 Every command needs the calculator in recovery mode (black screen): press Esc
 in a running program, or use the tweezers as in step 2 above. `prime` uses `uuu`
 like `cargo run` does, so on macOS it asks for your password. After `backup`
-and `restore`, the calculator restarts into recovery mode again. Press RESET
-for the HP firmware.
+and `restore`, the calculator restarts into recovery mode again, and `prime`
+checks that it did. Press RESET for the HP firmware.
 
 ### Backup
 
@@ -255,7 +255,8 @@ This writes `hp-prime-backup-<date>-<time>.bin`, 528 MiB in size. It holds the
 they are on the chip: with no error correction applied, bad blocks included. The
 first 4 KiB are a text header: `head -c 4096 FILE` shows the date, the sizes,
 the SHA-256 of the data and the chip's ID. Nothing is written to the calculator.
-The computer needs about 1.1 GB of free disk space while it runs.
+It takes about 10 minutes. The computer needs about 1.1 GB of free disk space
+while it runs.
 
 Make a backup once and keep it somewhere safe.
 
@@ -273,7 +274,8 @@ find no differences. Without `--dry-run`, it then asks. If you type `yes`, it
 erases and writes only the blocks that differ, then reads them back to check.
 
 - **Another calculator:** a backup from another calculator is refused, because
-  the chip ID differs and the backup holds that calculator's data.
+  the chip ID (from the processor's fuses) differs and the backup holds that
+  calculator's data.
   `--other-calculator` allows it.
 - **One or two changed bits** in a page are normal for flash memory. The
   firmware's error correction fixes them, so the restore leaves such pages alone.
@@ -291,6 +293,10 @@ starts. `prime` instead uses `imx6ull-14x14-prime-nobbt.dtb` from the same
 release, which differs only in that one line. As a second check, `prime` stops
 before reading anything if the kernel log says a table was written.
 
+The helper Linux has no `reboot` command. To restart, `prime` asks the kernel
+directly (`echo b > /proc/sysrq-trigger`). That uses the same watchdog reset as
+Esc in a program, so the calculator comes back in recovery mode.
+
 ### Settings
 
 | Variable | |
@@ -300,9 +306,13 @@ before reading anything if the kernel log says a table was written.
 | `PRIME_CACHE` | Folder for the helper Linux and the temporary parts; default `~/.cache/hp-prime-g2` |
 
 If macOS reports a disk that is not readable while the helper Linux runs, click
-**Ignore**. If something goes wrong halfway, press RESET on the calculator and
-run the command again. A restore that was interrupted can simply be run again:
-it writes the blocks that still differ.
+**Ignore**.
+
+If a command stops halfway, the helper Linux usually keeps running on the
+calculator. Run the same command again: `prime` sees the helper and uses it, no
+recovery mode needed. Or press RESET for the HP firmware; then the next command
+needs recovery mode again. A restore that was interrupted can simply be run
+again: it writes the blocks that still differ.
 
 ## Troubleshooting
 
@@ -358,7 +368,10 @@ code. Nothing has run on a real calculator yet.
 The `prime` tool was tested with a stand-in for `uuu` that runs its scripts
 against a simulated flash chip, and its `uuu` scripts were checked with the
 real `uuu -dry`. Its `flash` command creates the same images as `tools/run.sh`.
-It has not yet run against a real calculator.
+On a real G2, `backup` started the helper Linux and copied the whole flash, all
+16 parts with matching checksums, in about 8 minutes. That first run then
+failed at the restart, which led to the SysRq restart above. The SysRq restart,
+the chip ID from the fuses and `restore` have not run on a real calculator yet.
 
 ## Sources and licenses
 

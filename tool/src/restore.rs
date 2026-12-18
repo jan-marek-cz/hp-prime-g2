@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::format::{Block, Geometry, HEADER_SIZE, Header, block_list, compare_block, plan_runs};
-use crate::session::{AFTER, IF_STUCK, RECOVERY_STEPS, Session};
+use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart};
 use crate::util::{ask, hex, mib};
 use crate::uuu::{self, Script};
 
@@ -156,7 +156,7 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let session = Session::start()?;
     if session.geometry != geometry {
-        session.finish()?;
+        session.finish();
         return Err(format!(
             "this calculator's NAND ({:?}) is not the one in the backup ({geometry:?})",
             session.geometry
@@ -165,7 +165,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     match (session.info.soc_uid(), backup.header.soc_uid.as_deref()) {
         (Some(now), Some(then)) if now != then && !options.other_calculator => {
-            session.finish()?;
+            session.finish();
             return Err(format!(
                 "the backup was made on another calculator (chip ID {then}, this one is {now}).\n\
                  Restoring it here also copies that calculator's data. If you really want\n\
@@ -208,8 +208,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let changed = &comparison.changed;
     if changed.is_empty() {
         println!("\nNo block differs from the backup. Nothing to do.");
-        session.finish()?;
-        println!("\n{AFTER}");
+        session.finish();
         return Ok(());
     }
     println!(
@@ -220,8 +219,7 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     if options.dry_run {
         println!("--dry-run: nothing written.");
-        session.finish()?;
-        println!("\n{AFTER}");
+        session.finish();
         return Ok(());
     }
     if !options.yes {
@@ -231,8 +229,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ))?;
         if answer != "yes" {
             println!("Nothing written.");
-            session.finish()?;
-            println!("\n{AFTER}");
+            session.finish();
             return Ok(());
         }
     }
@@ -280,14 +277,23 @@ fn write(session: &Session, backup: &mut Backup, changed: &[u32]) -> Result<()> 
     script.restart();
 
     println!("\nWriting {} blocks ...", changed.len());
-    if let Err(e) = uuu::run_script(&session.dir, &script) {
-        return Err(format!(
-            "{e}\nThe NAND may be partly restored. Put the calculator into recovery mode\n\
-             and run the same restore again: it continues with what still differs."
-        )
-        .into());
-    }
-    let result = compare(session, backup, &checks)?;
+    // Whether the writing worked is decided by reading the blocks back, not by
+    // uuu: an error from the restart at the end must not count.
+    let written = uuu::run_script(&session.dir, &script);
+    let result = match compare(session, backup, &checks) {
+        Ok(result) => result,
+        Err(e) => {
+            let e = match written {
+                Err(uuu) => format!("{uuu}\n({e})"),
+                Ok(()) => e.to_string(),
+            };
+            return Err(format!(
+                "{e}\nThe NAND may be partly restored. Run the same restore again: it\n\
+                 continues with what still differs."
+            )
+            .into());
+        }
+    };
     let wrong: Vec<u32> = result
         .changed
         .iter()
@@ -303,8 +309,9 @@ fn write(session: &Session, backup: &mut Backup, changed: &[u32]) -> Result<()> 
         .into());
     }
     println!(
-        "\nDone: {} blocks written and checked. The NAND is as in the backup.\n\n{AFTER}",
+        "\nDone: {} blocks written and checked. The NAND is as in the backup.",
         changed.len()
     );
+    report_restart();
     Ok(())
 }

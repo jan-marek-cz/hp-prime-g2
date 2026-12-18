@@ -56,7 +56,8 @@ fn main() -> ExitCode {
             eprintln!("\nError: {e}");
             if matches!(command, Some("backup" | "restore")) {
                 eprintln!(
-                    "If the helper Linux still runs on the calculator, press RESET on its back."
+                    "If the helper Linux still runs on the calculator, the same command\n\
+                     uses it again. Or press RESET on its back for the HP firmware."
                 );
             }
             ExitCode::FAILURE
