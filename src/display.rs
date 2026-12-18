@@ -165,9 +165,38 @@ impl DrawTarget for Canvas {
     }
 }
 
+/// PLL3 runs at 480 MHz after a start in recovery mode: the boot ROM needs it
+/// for USB. Started from the flash, the boot ROM may leave it off. Then
+/// switch it on.
+fn start_pll3() {
+    const PLL_USB1: usize = ANATOP + 0x10;
+    const SET: usize = 4;
+    const CLR: usize = 8;
+    const LOCK: u32 = 1 << 31;
+    const BYPASS: u32 = 1 << 16;
+    const ENABLE: u32 = 1 << 13;
+    const POWER: u32 = 1 << 12;
+    const DIV_SELECT: u32 = 0b11; // 0: 480 MHz
+
+    let running = LOCK | ENABLE | POWER;
+    if read(PLL_USB1) & (running | BYPASS | DIV_SELECT) == running {
+        return;
+    }
+    write(PLL_USB1 + CLR, DIV_SELECT);
+    write(PLL_USB1 + SET, POWER | ENABLE);
+    for _ in 0..100 {
+        if read(PLL_USB1) & LOCK != 0 {
+            break;
+        }
+        block_for(Duration::from_micros(10));
+    }
+    write(PLL_USB1 + CLR, BYPASS);
+}
+
 /// The pixel clock is PLL3 PFD1 (540 MHz) / 6 / 5 = 18 MHz.
 fn start_pixel_clock() {
     const CCGR5_LCDIF_PIXEL: u32 = 0b11 << 10;
+    start_pll3();
     modify(CCM + 0x74, CCGR5_LCDIF_PIXEL, 0);
 
     let pfd_480 = ANATOP + 0xF0;

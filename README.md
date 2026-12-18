@@ -16,7 +16,9 @@ program runs directly on the hardware, with no operating system. It gets:
 - optionally **MicroPython**, to run Python programs (`--features python`)
 
 The program is loaded into RAM over USB. Nothing is written to the calculator's
-flash: a press on RESET always brings back the normal HP firmware.
+flash: a press on RESET always brings back the normal HP firmware. To keep a
+program on the calculator, `prime install` puts it into the flash, and
+`prime restore` brings the HP firmware back (see "The prime tool").
 
 Only for the **G2** (model 2AP18AA, NXP i.MX6ULL, Cortex-A7). The older G1 has a
 completely different processor.
@@ -231,6 +233,7 @@ files, `time` or `random`; `import` finds only these built-in modules.
 | `prime flash [EXAMPLE \| FILE]` | Builds an example and starts it, like `cargo run`. Or starts a finished `.imx` boot image or ELF file. Without a name it shows a list to choose from |
 | `prime backup [FILE]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data |
 | `prime restore FILE` | Writes such a backup back to the calculator |
+| `prime install [EXAMPLE \| FILE]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET |
 
 Install it once, from this folder:
 
@@ -243,7 +246,8 @@ Or run it without installing: `cd tool && cargo run --release -- backup`.
 Every command needs the calculator in recovery mode (black screen): press Esc
 in a running program, or use the tweezers as in step 2 above. `prime` uses `uuu`
 like `cargo run` does, so on macOS it asks for your password. At the end of
-`backup` and `restore`, `prime` restarts the calculator and says what it sees.
+`backup`, `restore` and `install`, `prime` restarts the calculator and says what
+it sees.
 On a real G2 it did not come back in recovery mode, so the next command needs
 the tweezers again. If the screen stays dark, press RESET for the HP firmware.
 
@@ -302,6 +306,77 @@ erases and writes only the blocks that differ, then reads them back to check.
 - **`--rewrite 0-3`** writes these blocks even if they are the same as in the
   backup. `prime restore FILE --rewrite 0-3` tests the way through U-Boot
   without changing anything.
+
+### Install
+
+`install` puts a program into the flash. After RESET the calculator starts it by
+itself, with no computer:
+
+```sh
+prime install hello
+```
+
+It builds the example (or takes an `.imx` or ELF file) and starts the helper
+Linux. From the calculator it reads where the program goes and in which format,
+and checks that format (see below). Then it says which blocks it will write and
+what is in them now, and asks. A small program needs one block of 128 KiB;
+`python` needs two. If you type `yes`, it erases and writes them, reads them
+back to check, and restarts the calculator.
+
+Make a backup with `prime backup` first, if you don't have one yet: it is the
+only way back to the HP system. `install` doesn't use it.
+
+- **What changes:** only the first blocks of HP's boot program, from block 12
+  on. The boot table, the list of bad blocks and HP's data, settings and
+  programs stay as they are. The HP system can't start until you restore it.
+- **The way back:** `prime restore BACKUP`, in recovery mode, with a backup made
+  before the install. It writes HP's boot program back. These are normal blocks,
+  so no U-Boot step is needed.
+- **Recovery mode** with a program in the flash: hold Esc, press RESET and keep
+  holding Esc for two seconds (not tried on a calculator yet, see "Recovery
+  mode from the flash"). The tweezers always work, because the boot ROM checks
+  them before it reads the flash.
+- **Another program:** run `install` again; it replaces the one there. The same
+  program again changes nothing.
+- **Nothing read is kept:** what `install` reads from the calculator is only
+  used for the checks before writing. Each copy is deleted as soon as it has
+  been read.
+
+### How `prime install` writes the flash
+
+At power-on, the boot ROM reads the boot table (FCB) in block 0. It says where
+HP's boot program is (page 768, which is block 12, and a second program at page
+4736), how its pages are laid out, and where the list of bad blocks (DBBT) is.
+`install` reads all of this from the calculator and leaves the table alone. It
+writes the program where HP's boot program starts, in the same page layout:
+
+- Each 2 KiB page is stored as 36 bytes of metadata (0xFF), then four parts of
+  512 bytes, each followed by 52 bits of BCH code. The code corrects 4 wrong bits
+  per part (BCH over GF(2^13)); the first part's code also covers the metadata.
+  The last 2 bytes of the 2112-byte page are 0x00.
+- The data byte that falls on byte 2048 of the page, where the factory marks
+  bad blocks, is moved to metadata byte 34, and 0xFF is stored in its place. So
+  the block doesn't look bad.
+- The image starts with 1 KiB of 0xFF, then the `.imx` boot image, whose header
+  (IVT) is at 0x400. The rest of the last block is filled with pages of 0xFF.
+
+Linux uses a different layout for the same pages: 10 bytes of metadata and a
+code that corrects 2 bits per part. `nanddump --noecc` and `nandwrite --noecc`
+translate between the chip and that view bit by bit, the same way in both
+directions. So `prime` computes HP's layout, translates it into Linux's view,
+and writes it with `nandwrite`. Before it writes, every install reads HP's
+second, spare boot program from the calculator, which it never writes, and runs
+it through the same code: at least 9 in 10 of its 175 pages must come out bit
+for bit as they are on the chip. On a real backup, all 4093 pages of both boot programs did. The list
+of bad blocks is read too: a bad block where the program goes is refused.
+
+The boot table has a layout of its own (40 wrong bits per 128 bytes), and HP
+stored it with two wrong bytes on purpose. These make Linux treat blocks 0-3 as
+bad, so it never writes them.
+
+A program started from the flash finds the chip as the boot ROM left it after
+reading the flash, not as after recovery mode over USB. The framework therefore
+starts the USB clock (PLL3) itself, because the screen's clock comes from it.
 
 ### How U-Boot erases blocks 0-3
 
@@ -383,7 +458,7 @@ The green LED goes on as soon as the program starts, before the screen.
 | `macros/` | The `#[hp_prime_g2::main]` attribute |
 | `memory.x` | Memory layout, used by the linker script from `aarch32-rt` |
 | `tools/run.sh` | ELF to `.imx` boot image, then upload with `uuu` |
-| `tool/` | The `prime` program for the computer: flash, backup, restore |
+| `tool/` | The `prime` program for the computer: flash, backup, restore, install |
 
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
@@ -429,8 +504,16 @@ On a real G2, `backup` started the helper Linux and copied the whole flash, all
 failed at the restart, which led to the SysRq restart above. A later backup
 recorded the chip ID from the fuses. `prime restore FILE --rewrite 3` then
 worked: U-Boot erased block 3, Linux wrote it from the backup, and it read back
-bit for bit. The SysRq restart did restart the calculator, but not into
-recovery mode. A restore of all four blocks 0-3 is not confirmed yet.
+bit for bit. `--rewrite 0-3` then did the same for all four blocks, and
+afterwards the HP system worked as before. The SysRq restart did restart the
+calculator, but not into recovery mode.
+
+`prime install` was tested against the simulated flash, loaded with the first
+80 blocks of that real backup: install, install again, another program over it,
+`restore` back to the HP firmware, a damaged boot table, and a spare boot
+program in another format. Every page it wrote decodes
+without errors in a separate decoder written for the test. It has not run on a
+real calculator yet.
 
 ## Sources and licenses
 

@@ -5,6 +5,8 @@ mod backup;
 mod flash;
 mod format;
 mod helper;
+mod install;
+mod nand;
 mod restore;
 mod session;
 mod util;
@@ -33,10 +35,15 @@ prime: back up and restore the HP Prime G2, and start programs on it
       --yes does not ask. --rewrite 0-3 writes those blocks even if they are
       the same.
 
+  prime install [EXAMPLE | FILE] [--yes]
+      Put a program into the flash, in place of HP's boot program: after
+      RESET the calculator starts it by itself. Make a backup first:
+      `prime restore BACKUP` brings the HP system back.
+
 The calculator has to be in recovery mode: press Esc in a program that was
 started with `prime flash` or `cargo run`, or use the tweezers (README.md).
-Needs NXP's uuu; on macOS it runs with sudo. backup and restore download a
-helper Linux (35 MiB) once, see README.md.
+Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install
+download a helper Linux (35 MiB) once, see README.md.
 ";
 
 fn main() -> ExitCode {
@@ -46,6 +53,7 @@ fn main() -> ExitCode {
         Some("flash") => flash::run(&args[1..]),
         Some("backup") => backup::run(&args[1..]),
         Some("restore") => restore::run(&args[1..]),
+        Some("install") => install::run(&args[1..]),
         None | Some("help" | "-h" | "--help") => {
             print!("{USAGE}");
             Ok(())
@@ -56,7 +64,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("\nError: {e}");
-            if matches!(command, Some("backup" | "restore")) {
+            if matches!(command, Some("backup" | "restore" | "install")) {
                 eprintln!(
                     "If the helper Linux still runs on the calculator, the same command\n\
                      uses it again. Or press RESET on its back for the HP firmware."

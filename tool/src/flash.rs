@@ -15,26 +15,30 @@ use crate::uuu;
 const IVT_HEADER: [u8; 4] = [0xD1, 0x00, 0x20, 0x40];
 
 pub fn run(args: &[String]) -> Result<()> {
-    let image = match args {
-        [] => {
-            let example = choose()?;
-            build(&example)?
-        }
-        [program] if !program.starts_with('-') => {
-            let path = Path::new(program);
-            if path.is_file() {
-                image_from_file(path)?
-            } else {
-                let example = examples()?
-                    .into_iter()
-                    .find(|e| e.name == *program)
-                    .ok_or_else(|| format!("no file and no example called `{program}`"))?;
-                build(&example)?
-            }
-        }
+    let program = match args {
+        [] => None,
+        [program] if !program.starts_with('-') => Some(program.as_str()),
         _ => return Err("usage: prime flash [EXAMPLE | FILE]".into()),
     };
-    upload(&image)
+    upload(&image(program)?)
+}
+
+/// The boot image for an example (built first) or a file. Without either,
+/// the user chooses an example.
+pub fn image(program: Option<&str>) -> Result<PathBuf> {
+    let Some(program) = program else {
+        return build(&choose()?);
+    };
+    let path = Path::new(program);
+    if path.is_file() {
+        image_from_file(path)
+    } else {
+        let example = examples()?
+            .into_iter()
+            .find(|e| e.name == program)
+            .ok_or_else(|| format!("no file and no example called `{program}`"))?;
+        build(&example)
+    }
 }
 
 pub struct Example {
