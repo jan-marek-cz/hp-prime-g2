@@ -194,7 +194,7 @@ pub const RECOVERY_STEPS: &str = "\
 The calculator has to be in recovery mode (black screen):
   - press RESET with the tweezers on the pads, see README.md, or
   - with a program from `prime install` in the flash: hold Esc, press RESET,
-    and keep holding Esc for 2 seconds (not tried on a calculator yet).
+    and keep holding Esc for 2 seconds.
 ";
 
 /// After a restart was sent: say what the calculator does now. Looks for
