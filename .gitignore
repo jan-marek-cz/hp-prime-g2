@@ -17,3 +17,7 @@ hp-prime-backup*
 
 # mem32 build output; mem32/mem32.elf is the copy that is kept
 /tool/mem32/target
+
+# Working notes from the research for the Rust helper: they quote local paths
+# and draft code, so they stay on this computer (PLAN.md points to them)
+/docs/research/
