@@ -1,6 +1,6 @@
 //! `prime compare OLD NEW`: compare two backups block by block. Reads the two
 //! files and nothing else. Made to check a backup from the Rust helper
-//! against one from the helper Linux (being tested).
+//! against one from the helper Linux.
 //!
 //! Raw reads have the odd flipped bit, which the firmware's ECC corrects, so
 //! pages that differ in at most `NOISE_BITS` bits count as the same, as in

@@ -1,7 +1,7 @@
 //! `prime backup`: copy the whole NAND into one file. Reads only.
 //!
 //! Two ways to the NAND, one file format: the helper Linux (`nanddump`,
-//! copied in parts by uuu), or with `--rust` the Rust helper (being tested),
+//! copied in parts by uuu), or with `--rust` the Rust helper,
 //! which streams the raw pages over USB. Both give the blocks in Linux's raw
 //! view to [`assemble`], which writes the file.
 
@@ -110,7 +110,7 @@ fn with_helper_linux(file: &Path, created: String) -> Result<()> {
 
 fn with_rust_helper(file: &Path, created: String) -> Result<()> {
     println!(
-        "Backup of the whole NAND flash to {}, with the Rust helper (being tested).\n\
+        "Backup of the whole NAND flash to {}, with the Rust helper.\n\
          Nothing is written to the calculator.\n\n{RECOVERY_STEPS}{}{}",
         file.display(),
         uuu::sudo_note(),
