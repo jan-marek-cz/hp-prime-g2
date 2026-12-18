@@ -5,8 +5,12 @@
 //! 3. Compare block by block. Show what differs and ask.
 //! 4. Erase and write only those blocks, then read them back and compare.
 //!
-//! Blocks that Linux treats as bad (marker byte not 0xFF) are never touched;
-//! if one of them differs, it is reported.
+//! Linux won't erase blocks it treats as bad (marker byte not 0xFF). Blocks
+//! 0-3 look bad to it because they hold the boot ROM's FCB: if one of them
+//! differs, the calculator restarts once more and U-Boot erases them before
+//! Linux starts (see `Session::start_scrubbing`); then they are written like
+//! the others. Other bad blocks are never touched; if one differs, it is
+//! reported.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -15,16 +19,21 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::Result;
-use crate::format::{Block, Geometry, HEADER_SIZE, Header, block_list, compare_block, plan_runs};
-use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart};
+use crate::format::{
+    Block, FCB_BLOCKS, Geometry, HEADER_SIZE, Header, block_list, compare_block, linux_bad,
+    parse_block_list, plan_runs,
+};
+use crate::session::{IF_STUCK, RECOVERY_STEPS, RESTART_TIMEOUT, Session, report_restart};
 use crate::util::{ask, hex, mib};
-use crate::uuu::{self, Script};
+use crate::uuu::{self, Mode, Script};
 
 struct Options {
     file: PathBuf,
     dry_run: bool,
     yes: bool,
     other_calculator: bool,
+    /// Blocks to write even if they are the same as in the backup.
+    rewrite: Vec<u32>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -33,12 +42,18 @@ fn options(args: &[String]) -> Result<Options> {
         dry_run: false,
         yes: false,
         other_calculator: false,
+        rewrite: Vec::new(),
     };
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" => options.dry_run = true,
             "--yes" => options.yes = true,
             "--other-calculator" => options.other_calculator = true,
+            "--rewrite" => {
+                let list = args.next().ok_or(USAGE)?;
+                options.rewrite = parse_block_list(list)?;
+            }
             file if !file.starts_with('-') && options.file.as_os_str().is_empty() => {
                 options.file = file.into()
             }
@@ -51,7 +66,8 @@ fn options(args: &[String]) -> Result<Options> {
     Ok(options)
 }
 
-const USAGE: &str = "usage: prime restore FILE [--dry-run] [--yes] [--other-calculator]";
+const USAGE: &str =
+    "usage: prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]";
 
 /// The backup file: header and access to its blocks.
 struct Backup {
@@ -110,10 +126,12 @@ struct Comparison {
     noisy_pages: u32,
 }
 
+/// `force`: blocks that count as changed even if they are the same.
 fn compare(
     session: &Session,
     backup: &mut Backup,
     parts: &[crate::session::Part],
+    force: &[u32],
 ) -> Result<Comparison> {
     let geometry = session.geometry;
     let mut result = Comparison {
@@ -128,6 +146,13 @@ fn compare(
         for (i, (now, then)) in now.chunks(size).zip(then.chunks(size)).enumerate() {
             let block = part.first + i as u32;
             match compare_block(&geometry, now, then) {
+                Block::Same { .. } if force.contains(&block) => {
+                    if linux_bad(&geometry, now) {
+                        result.stuck.push(block)
+                    } else {
+                        result.changed.push(block)
+                    }
+                }
                 Block::Same { noisy_pages } => result.noisy_pages += noisy_pages,
                 Block::Changed => result.changed.push(block),
                 Block::Stuck => result.stuck.push(block),
@@ -141,6 +166,15 @@ pub fn run(args: &[String]) -> Result<()> {
     let options = options(args)?;
     let mut backup = Backup::open(&options.file)?;
     let geometry: Geometry = backup.header.geometry;
+    if let Some(&block) = options.rewrite.last()
+        && block >= geometry.blocks
+    {
+        return Err(format!(
+            "--rewrite: the NAND has blocks 0 to {}",
+            geometry.blocks - 1
+        )
+        .into());
+    }
     println!(
         "Checking {} (made {}) ...",
         options.file.display(),
@@ -189,7 +223,12 @@ pub fn run(args: &[String]) -> Result<()> {
         session.add_dump(&mut script, part);
     }
     uuu::run_script(&session.dir, &script)?;
-    let comparison = compare(&session, &mut backup, &parts)?;
+    let comparison = compare(&session, &mut backup, &parts, &options.rewrite)?;
+    // Bad-looking blocks there hold the FCB: U-Boot can erase them.
+    let (boot, stuck): (Vec<u32>, Vec<u32>) = comparison
+        .stuck
+        .iter()
+        .partition(|block| FCB_BLOCKS.contains(block));
 
     if comparison.noisy_pages > 0 {
         println!(
@@ -198,25 +237,41 @@ pub fn run(args: &[String]) -> Result<()> {
             comparison.noisy_pages
         );
     }
-    if !comparison.stuck.is_empty() {
+    if !stuck.is_empty() {
         println!(
             "\nThese blocks differ but are marked bad, Linux will not erase them, so\n\
              they stay as they are: {}",
-            block_list(&comparison.stuck)
+            block_list(&stuck)
         );
     }
-    let changed = &comparison.changed;
+    let mut changed = comparison.changed.clone();
+    changed.extend(&boot);
+    changed.sort_unstable();
+    let changed = &changed;
     if changed.is_empty() {
         println!("\nNo block differs from the backup. Nothing to do.");
         session.finish();
         return Ok(());
     }
+    let what = if options.rewrite.is_empty() {
+        "differ from the backup"
+    } else {
+        "differ from the backup or are given with --rewrite"
+    };
     println!(
-        "\n{} blocks differ from the backup ({} of data): {}",
+        "\n{} blocks {what} ({} of data): {}",
         changed.len(),
         mib(geometry.offset(changed.len() as u32)),
         block_list(changed)
     );
+    if !boot.is_empty() {
+        println!(
+            "Blocks {} hold the boot ROM's table (FCB). Linux treats them as bad and\n\
+             won't erase them, so the calculator restarts once more, and U-Boot\n\
+             erases them before the helper Linux starts.",
+            block_list(&boot)
+        );
+    }
     if options.dry_run {
         println!("--dry-run: nothing written.");
         session.finish();
@@ -234,7 +289,39 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
 
+    let session = if boot.is_empty() {
+        session
+    } else {
+        start_scrubbing(session, &options, &boot)?
+    };
     write(&session, &mut backup, changed)
+}
+
+/// Restart into recovery mode and start the helper again, U-Boot erasing
+/// `boot` first. Nothing has been written when this fails.
+fn start_scrubbing(session: Session, options: &Options, boot: &[u32]) -> Result<Session> {
+    let geometry = session.geometry;
+    println!("\nRestarting the calculator for U-Boot ...");
+    if !session.restart() {
+        let not_there = "The calculator did not come back in recovery mode. Nothing was written.";
+        if options.yes {
+            return Err(not_there.into());
+        }
+        println!(
+            "\nThe calculator did not come back in recovery mode by itself. Press RESET\n\
+             with the tweezers on the pads (README.md, step 2)."
+        );
+        ask("Then press Enter: ")?;
+        if !uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT) {
+            return Err(not_there.into());
+        }
+    }
+    let session = Session::start_scrubbing(&geometry, boot)?;
+    if session.geometry != geometry {
+        session.finish();
+        return Err("the NAND looks different after the restart. Nothing was written.".into());
+    }
+    Ok(session)
 }
 
 fn write(session: &Session, backup: &mut Backup, changed: &[u32]) -> Result<()> {
@@ -280,7 +367,7 @@ fn write(session: &Session, backup: &mut Backup, changed: &[u32]) -> Result<()> 
     // Whether the writing worked is decided by reading the blocks back, not by
     // uuu: an error from the restart at the end must not count.
     let written = uuu::run_script(&session.dir, &script);
-    let result = match compare(session, backup, &checks) {
+    let result = match compare(session, backup, &checks, &[]) {
         Ok(result) => result,
         Err(e) => {
             let e = match written {

@@ -279,10 +279,32 @@ erases and writes only the blocks that differ, then reads them back to check.
   `--other-calculator` allows it.
 - **One or two changed bits** in a page are normal for flash memory. The
   firmware's error correction fixes them, so the restore leaves such pages alone.
-- **Stuck blocks:** the helper Linux will not erase a block that is marked bad.
-  The restore lists such blocks as "stay as they are". On a healthy calculator,
-  these are only the blocks that came bad from the factory, and they are bad in
-  the backup too.
+- **The boot table, blocks 0-3:** at power-on, the processor finds the program
+  to start through a table (the FCB), stored four times in blocks 0-3. Linux
+  treats these blocks as bad and won't erase them. If they differ from the
+  backup, the calculator restarts once more, and U-Boot erases them before the
+  helper Linux starts. Then they are written and checked like the others. So a
+  backup also brings the HP system back after another program was made to
+  start by itself.
+- **Stuck blocks:** other blocks marked bad are never erased. The restore lists
+  them as "stay as they are". On a healthy calculator, these are only the
+  blocks that came bad from the factory, and they are bad in the backup too.
+- **`--rewrite 0-3`** writes these blocks even if they are the same as in the
+  backup. `prime restore FILE --rewrite 0-3` tests the way through U-Boot
+  without changing anything.
+
+### How U-Boot erases blocks 0-3
+
+The helper Linux is started by U-Boot, from the same prinux release. When it
+runs from USB, it uses its built-in settings and runs the command in
+`bootcmd_mfg`, which starts Linux. For a restore of blocks 0-3, `prime` makes a
+copy, `u-boot-scrub.imx` in the cache, in which `bootcmd_mfg` starts with
+`nand scrub -y 0x0 0x80000;`. That command erases blocks even when they are
+marked bad. The two settings for booting over a network are removed to make
+room, since the calculator has no network. The rest of the file, its size and
+its boot header stay the same. Afterwards `prime` reads Linux's boot messages:
+if Linux still lists one of these blocks as bad, it stops, and nothing is
+written.
 
 ### Why not prinux's own backup script
 
@@ -370,8 +392,9 @@ against a simulated flash chip, and its `uuu` scripts were checked with the
 real `uuu -dry`. Its `flash` command creates the same images as `tools/run.sh`.
 On a real G2, `backup` started the helper Linux and copied the whole flash, all
 16 parts with matching checksums, in about 8 minutes. That first run then
-failed at the restart, which led to the SysRq restart above. The SysRq restart,
-the chip ID from the fuses and `restore` have not run on a real calculator yet.
+failed at the restart, which led to the SysRq restart above. A later backup
+recorded the chip ID from the fuses. The SysRq restart, writing with `restore`
+and the U-Boot erase of blocks 0-3 are not confirmed on a real calculator yet.
 
 ## Sources and licenses
 

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::format::{Geometry, Info, MAX_RUN};
+use crate::format::{Geometry, Info, MAX_RUN, block_list};
 use crate::helper::{self, Helper};
 use sha2::{Digest, Sha256};
 
@@ -43,8 +43,47 @@ impl Session {
             println!("\nThe helper Linux already runs on the calculator, using it ...");
         } else {
             println!("\nStarting the helper Linux on the calculator ...");
-            script.start_helper(&helper);
+            script.start_helper(&helper, &helper.relative(helper::UBOOT));
         }
+        Session::run_start(dir, script)
+    }
+
+    /// Like [`Session::start`], but U-Boot first erases `blocks` (FCB blocks,
+    /// which Linux treats as bad and won't erase). Needs recovery mode.
+    /// Fails if Linux still sees one of them as bad afterwards.
+    pub fn start_scrubbing(geometry: &Geometry, blocks: &[u32]) -> Result<Session> {
+        let helper = Helper::get()?;
+        let dir = helper::work_dir()?;
+        let uboot = helper.scrub_uboot(&dir, geometry, blocks)?;
+        let mut script = Script::new(
+            "Written by `prime restore`: start the helper Linux from RAM. Its U-Boot\n\
+             first erases FCB blocks (see u-boot-scrub.imx, bootcmd_mfg).",
+        );
+        script.start_helper(&helper, &uboot);
+        println!(
+            "\nStarting the helper Linux; U-Boot erases blocks {} first ...",
+            block_list(blocks)
+        );
+        let session = Session::run_start(dir, script)?;
+        let still_bad: Vec<u32> = session
+            .info
+            .bad_blocks()
+            .into_iter()
+            .filter(|block| blocks.contains(block))
+            .collect();
+        if !still_bad.is_empty() {
+            session.finish();
+            return Err(format!(
+                "U-Boot did not erase blocks {}: Linux still sees them as bad.\n\
+                 Nothing was written. Run the same restore again.",
+                block_list(&still_bad)
+            )
+            .into());
+        }
+        Ok(session)
+    }
+
+    fn run_start(dir: PathBuf, mut script: Script) -> Result<Session> {
         uuu::send_device_scripts(&dir, &mut script)?;
         script
             .command("sh /tmp/check.sh")
@@ -120,11 +159,21 @@ impl Session {
     /// Restart the calculator into recovery mode and leave the helper Linux.
     /// Whatever happens is reported, not returned: the work is done by then.
     pub fn finish(&self) {
+        self.send_restart();
+        report_restart();
+    }
+
+    /// Restart the calculator and wait for recovery mode. Whether it came.
+    pub fn restart(&self) -> bool {
+        self.send_restart();
+        uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT)
+    }
+
+    fn send_restart(&self) {
         let mut script = Script::new("Written by `prime`: restart the calculator.");
         script.restart();
         // Even when uuu reports an error, the restart may have happened.
         let _ = uuu::run_script(&self.dir, &script);
-        report_restart();
     }
 
     /// Kernel messages about the NAND, for the backup header.
@@ -149,12 +198,15 @@ The calculator has to be in recovery mode (black screen):
 /// After a restart was sent: say what the calculator does now. Looks for
 /// recovery mode, which shows up on USB within a few seconds.
 pub fn report_restart() {
-    if uuu::wait_for(Mode::Recovery, Duration::from_secs(20)) {
+    if uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT) {
         println!("\n{AFTER}");
     } else {
         println!("\n{NOT_RESTARTED}");
     }
 }
+
+/// Recovery mode shows up on USB a few seconds after a restart.
+pub const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
 
 const AFTER: &str = "\
 The calculator restarted into recovery mode. Press RESET on its back for
