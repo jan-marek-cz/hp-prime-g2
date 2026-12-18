@@ -81,6 +81,10 @@ const fn button(x: i32) -> Rectangle {
 
 #[hp_prime_g2::main]
 async fn main(spawner: Spawner, board: Board) {
+    // Shift and then On turns the calculator off. That is the default; a
+    // program that needs Shift and On for itself would pass `false` here.
+    system::set_shift_on_turns_off(true);
+
     spawner.spawn(watch_keypad(board.keypad).unwrap());
     spawner.spawn(watch_touchscreen(board.touch).unwrap());
     spawner.spawn(run_leds(board.leds).unwrap());
@@ -133,7 +137,7 @@ impl Ui {
         self.draw_buttons();
 
         self.text(
-            "Backspace: clear   Esc: recovery mode",
+            "Backspace: clear   Shift, then On: off",
             160,
             234,
             SMALL,
@@ -178,7 +182,7 @@ impl Ui {
         }
 
         text.clear();
-        let all = Key::ALL.len() - 1; // Esc restarts before it gets here
+        let all = Key::ALL.len();
         let _ = write!(text, "{} of {all} keys", self.keys_seen.len());
         self.text(&text, 312, 58, SMALL_REPLACE, Alignment::Right);
     }

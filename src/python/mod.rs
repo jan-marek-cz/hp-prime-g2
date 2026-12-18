@@ -10,8 +10,8 @@
 //!
 //! [`Python::run`] returns when the program has ended; other tasks wait
 //! meanwhile. Each run starts from scratch, with nothing left from the last one.
-//! Esc stops the program with `KeyboardInterrupt` instead of restarting the
-//! calculator.
+//! Esc stops the program with `KeyboardInterrupt`. Shift and then On still turns
+//! the calculator off.
 //!
 //! Included: the language with integers of any size, floats, strings, lists,
 //! dicts, sets, classes, exceptions and f-strings, and the modules `math` and
@@ -23,7 +23,8 @@ use core::ptr;
 
 use embassy_time::{Duration, Instant};
 
-use crate::{keypad, system};
+use crate::keypad::{self, Key};
+use crate::system;
 
 mod libm_exports;
 
@@ -80,10 +81,6 @@ impl Python {
         let mut source: Vec<u8> = program.bytes().filter(|&byte| byte != 0).collect();
         source.push(0);
 
-        // Esc is for KeyboardInterrupt now, see `hp_prime_g2_python_poll`.
-        let esc_restarts = system::esc_restarts();
-        system::set_esc_restarts(false);
-
         // Everything that Python allocates lies on the stack below this, or on
         // its heap.
         let stack_top = 0u8;
@@ -109,9 +106,6 @@ impl Python {
             mp_embed_deinit();
             OUTPUT = None;
         }
-
-        // Only a new press of Esc restarts, not the one that stopped Python.
-        system::set_esc_restarts(esc_restarts);
     }
 }
 
@@ -156,7 +150,9 @@ extern "C" fn hp_prime_g2_python_poll() {
         return;
     }
     poll.last = Some(now);
-    let esc_down = keypad::esc_down();
+    // Other tasks wait while Python runs, so look for Shift and On here too.
+    system::check_off_keys();
+    let esc_down = keypad::key_down(Key::Esc);
     if esc_down && poll.esc_down {
         // Safety: MicroPython is running, this only sets a flag in it.
         unsafe { mp_sched_keyboard_interrupt() };

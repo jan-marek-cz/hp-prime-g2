@@ -8,9 +8,10 @@
 //! }
 //! ```
 //!
-//! Esc restarts the calculator unless the program turns that off, see
-//! [`crate::system`]. The On key is not part of the keypad: it is connected to
-//! the power chip.
+//! See [`crate::system`] for what Shift and then On, and Esc held at the start,
+//! do in every program. The On key is not part of the keypad: it is connected
+//! to the chip's power button input and to the power chip. Read it with
+//! [`crate::system::on_key_down`].
 //!
 //! The keys form a matrix of 7 rows and 8 columns on GPIO2. Column `c` (0-7) is
 //! pin `2c + 1`, row `r` (1-7) is pin `2r`. The pins are used as plain GPIOs,
@@ -255,9 +256,9 @@ fn scan() -> Keys {
     Keys(keys)
 }
 
-/// Whether Esc is down right now, without debouncing.
-pub(crate) fn esc_down() -> bool {
-    let (row, column) = (Key::Esc as u32 / 8 + 1, Key::Esc as u32 % 8);
+/// Whether `key` is down right now, without debouncing.
+pub(crate) fn key_down(key: Key) -> bool {
+    let (row, column) = (key as u32 / 8 + 1, key as u32 % 8);
     scan_column(column) & 1 << (2 * row) == 0
 }
 

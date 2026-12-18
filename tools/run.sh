@@ -36,5 +36,5 @@ if [ "$(uname)" = Darwin ] && [ "$(id -u)" != 0 ]; then
     echo "macOS needs root for this USB device, sudo may ask for your password."
 fi
 echo "Waiting for the calculator in recovery mode (USB 15a2:0080)."
-echo "If the upload fails, press Esc on the calculator and try again."
+echo "If the upload fails, put the calculator into recovery mode again (README.md) and try again."
 exec $sudo "$(command -v uuu)" SDP: boot -f "$imx"

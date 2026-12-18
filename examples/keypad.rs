@@ -32,7 +32,7 @@ async fn main(_spawner: Spawner, board: Board) {
     .draw(&mut display)
     .unwrap();
     Text::with_alignment(
-        "Esc restarts the calculator",
+        "Shift, then On: turn off",
         Point::new(160, 230),
         small,
         Alignment::Center,

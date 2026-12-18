@@ -301,8 +301,9 @@ fn upload(image: &Path) -> Result<()> {
         .unwrap_or(Path::new("."));
     let name = image.file_name().ok_or("no file name")?.to_string_lossy();
     println!(
-        "\nStarting {} on the calculator. It has to be in recovery mode: press Esc\n\
-         in the program that runs now, or use the tweezers (README.md).\n{}",
+        "\nStarting {} on the calculator. It has to be in recovery mode: use the\n\
+         tweezers, or hold Esc while pressing RESET if a program from\n\
+         `prime install` is in the flash (README.md).\n{}",
         image.display(),
         uuu::sudo_note()
     );

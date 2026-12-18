@@ -192,19 +192,21 @@ impl Session {
 
 pub const RECOVERY_STEPS: &str = "\
 The calculator has to be in recovery mode (black screen):
-  - in a program started with `prime flash` or `cargo run`, press Esc, or
-  - press RESET with the tweezers on the pads, see README.md.
+  - press RESET with the tweezers on the pads, see README.md, or
+  - with a program from `prime install` in the flash: hold Esc, press RESET,
+    and keep holding Esc for 2 seconds (not tried on a calculator yet).
 ";
 
 /// After a restart was sent: say what the calculator does now. Looks for
-/// recovery mode, which shows up on USB within a few seconds.
+/// recovery mode, which shows up on USB within a few seconds if it comes. On a
+/// real G2 it hasn't: the screen stayed black until RESET.
 pub fn report_restart() {
     report_restart_into("the HP system")
 }
 
 /// Like [`report_restart`], for when `program` starts from the flash.
 pub fn report_restart_into(program: &str) {
-    if uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT) {
+    if uuu::wait_for(Mode::Recovery, REPORT_TIMEOUT) {
         println!(
             "\nThe calculator restarted into recovery mode. Press RESET on its back for\n\
              {program}, or start a program with `prime flash`."
@@ -213,15 +215,18 @@ pub fn report_restart_into(program: &str) {
         println!("\n{NOT_RESTARTED}");
     } else {
         println!(
-            "\nThe calculator restarted, but not into recovery mode: {program} probably\n\
-             starts. The next `prime` command needs recovery mode again, with the\n\
-             tweezers (README.md, step 2). If the screen stays dark, press RESET."
+            "\nThe calculator restarted, but not into recovery mode, and its screen stays\n\
+             black. Press RESET on its back: {program} starts. The next `prime`\n\
+             command needs recovery mode again (README.md, step 2)."
         );
     }
 }
 
 /// Recovery mode shows up on USB a few seconds after a restart.
 pub const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to look for it at the end of a command, before saying to press
+/// RESET.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const NOT_RESTARTED: &str = "\
 The calculator did not restart: the helper Linux still runs on it.
