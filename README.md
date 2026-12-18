@@ -257,9 +257,10 @@ Every command needs the calculator in recovery mode (black screen): use the
 tweezers as in step 2 above, or hold Esc while pressing RESET once a program of
 yours is in the flash. `prime` uses `uuu` like `cargo run` does, so on macOS it
 asks for your password. At the end of `backup`, `restore` and `install`,
-`prime` restarts the calculator and says what it sees. On a real G2 the screen
-then stays black: press RESET, and the HP system (or the installed program)
-starts. The next command needs recovery mode again.
+`prime` restarts the calculator and says what it sees. After Esc and RESET,
+the HP system (or the installed program) then starts by itself; after the
+tweezers, the screen stays black until you press RESET. The next command needs
+recovery mode again.
 
 ### Backup
 
@@ -416,7 +417,20 @@ the framework's restart, which came back in recovery mode on a real G2. After
 the helper Linux it doesn't: the screen stays black and nothing shows up on
 USB until RESET. Why is not known yet; Lefony OS saw the same after running
 its own USB driver. So when `prime` needs recovery mode again in the middle of
-a restore, it asks for the tweezers and waits.
+a restore, it asks for the tweezers (or Esc and RESET) and waits.
+
+Before it restarts, `prime` clears the two registers that Esc at the start sets
+(SRC_GPR9 and bit 28 of SRC_GPR10, see "Recovery mode from the flash"). A
+watchdog reset keeps them, so the boot ROM would head for recovery mode again
+and hang there; without them it starts the program in the flash. On a real G2
+(2026-12-18) the program from `prime install` then started right away, without
+RESET. The helper Linux has no
+`devmem` to write a register, so `prime` brings its own: `mem32`, a 2 KB
+program in `tool/mem32` (`mem32 ADDRESS [VALUE]`), built by its `build.sh`
+and sent along with the scripts. The tweezers choose recovery mode until
+RESET, and no register changes that. The reset controller's registers, as the
+helper Linux finds them, go into `~/.cache/hp-prime-g2/run/info.txt` as `diag:`
+lines.
 
 ### Settings
 
@@ -470,6 +484,7 @@ The green LED goes on as soon as the program starts, before the screen.
 | `memory.x` | Memory layout, used by the linker script from `aarch32-rt` |
 | `tools/run.sh` | ELF to `.imx` boot image, then upload with `uuu` |
 | `tool/` | The `prime` program for the computer: flash, backup, restore, install |
+| `tool/mem32/` | A tiny register tool for the helper Linux, which `prime` carries |
 
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
@@ -545,7 +560,9 @@ wrote block 12 and read it back; as after `restore`, the screen then stayed
 black until RESET. After RESET, `hello` started from the flash, and Shift and
 then On turned the calculator off; On turned it on again. Esc held while
 pressing RESET led to recovery mode, and the next program could be uploaded
-without tweezers.
+without tweezers. Since `prime` clears SRC_GPR9 and SRC_GPR10 before its
+restart (with `mem32`), a program installed after Esc and RESET starts right
+away, without RESET.
 
 ## Sources and licenses
 
