@@ -328,8 +328,9 @@ fn start_scrubbing(session: Session, options: &Options, boot: &[u32]) -> Result<
             return Err(not_there.into());
         }
         println!(
-            "\nThe calculator did not come back in recovery mode by itself. Press RESET\n\
-             with the tweezers on the pads (README.md, step 2)."
+            "\nThe calculator did not come back in recovery mode by itself. Put it into\n\
+             recovery mode again: press RESET with the tweezers on the pads, or, with a\n\
+             program from `prime install` in the flash, hold Esc while pressing RESET."
         );
         ask("Then press Enter: ")?;
         if !uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT) {

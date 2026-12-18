@@ -199,7 +199,9 @@ The calculator has to be in recovery mode (black screen):
 
 /// After a restart was sent: say what the calculator does now. Looks for
 /// recovery mode, which shows up on USB within a few seconds if it comes. On a
-/// real G2 it hasn't: the screen stayed black until RESET.
+/// real G2 it doesn't. The restart clears the way to recovery mode that Esc at
+/// the start takes (`RESTART_SH`), so the program in the flash starts instead;
+/// after the tweezers the screen stays black until RESET.
 pub fn report_restart() {
     report_restart_into("the HP system")
 }
@@ -215,9 +217,9 @@ pub fn report_restart_into(program: &str) {
         println!("\n{NOT_RESTARTED}");
     } else {
         println!(
-            "\nThe calculator restarted, but not into recovery mode, and its screen stays\n\
-             black. Press RESET on its back: {program} starts. The next `prime`\n\
-             command needs recovery mode again (README.md, step 2)."
+            "\nThe calculator restarted: {program} should start by itself. If the\n\
+             screen stays black, press RESET on its back. The next `prime` command\n\
+             needs recovery mode again (README.md, step 2)."
         );
     }
 }

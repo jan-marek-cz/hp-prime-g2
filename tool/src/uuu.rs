@@ -223,7 +223,7 @@ impl Script {
     }
 }
 
-/// Shell scripts for the helper Linux, sent with every run.
+/// Shell scripts for the helper Linux, sent with every run, and `mem32`.
 pub const DEVICE_SCRIPTS: [(&str, &str); 4] = [
     ("check.sh", CHECK_SH),
     ("dump.sh", DUMP_SH),
@@ -241,6 +241,7 @@ pub const DEVICE_SCRIPTS: [(&str, &str); 4] = [
 /// and CFG1 are words 1 and 2 there).
 const CHECK_SH: &str = r#"# Written by `prime`. Usage: sh check.sh
 mtd=/sys/class/mtd/mtd0
+chmod 755 /tmp/mem32
 uid() {
     uid=$(cat /sys/devices/soc0/soc_uid 2>/dev/null)
     otp=/sys/fsl_otp
@@ -266,6 +267,12 @@ uid() {
     echo "sysrq: $(cat /proc/sys/kernel/sysrq 2>/dev/null)"
     echo "watchdogs: $(ls /sys/class/watchdog 2>/dev/null)"
     dmesg | grep -i -e wdt -e wdog -e watchdog -e restart -e reset -e src | sed 's/^/diag: /'
+    # The reset controller (SRC): how the chip started, and what restart.sh
+    # changes.
+    for r in scr=0x020D8000 sbmr1=0x020D8004 srsr=0x020D8008 sbmr2=0x020D801C \
+        gpr9=0x020D8040 gpr10=0x020D8044; do
+        echo "diag: ${r%%=*} $(/tmp/mem32 ${r#*=} 2>&1)"
+    done
 } > /tmp/info.txt
 if grep -q 'Bad block table written' /tmp/info.txt; then
     echo "Linux wrote a bad block table to the NAND" >&2
@@ -291,16 +298,37 @@ if [ -n "$3" ]; then
 fi
 "#;
 
-/// Restart through the watchdog. The framework's restart, the same reset, comes
-/// back in recovery mode; after the helper Linux, a real G2 doesn't: its screen
-/// stays black until RESET, and why is not known. The helper Linux has no
-/// `reboot` command. Its command server (`ufb`) answers an `acmd` 50 ms after starting
-/// it, and fails it if it has already ended; the pause makes sure that the
-/// answer gets to uuu before the USB connection goes away.
+/// Restart through the watchdog.
+///
+/// Esc at the start of a program from `prime install` reaches recovery mode
+/// through SRC_GPR9 and bit 28 of SRC_GPR10: they tell the boot ROM to start
+/// from an SD card, which the Prime doesn't have (the framework's
+/// `system.rs`). A watchdog restart keeps them, so the boot ROM would try that
+/// again; this restart clears them first, for the program in the flash.
+///
+/// A real G2 doesn't come back in recovery mode after the helper Linux: the
+/// screen stays black until RESET, and why is not known. With the registers
+/// cleared, the program in the flash starts right away instead (tried on a
+/// real G2). That can't help after the tweezers, whose boot mode lasts until
+/// RESET.
+///
+/// The helper Linux has no `reboot` command. Its command server (`ufb`)
+/// answers an `acmd` 50 ms after starting it, and fails it if it has already
+/// ended; the pause makes sure that the answer gets to uuu before the USB
+/// connection goes away. The registers are changed in a subshell, so that
+/// nothing there can stop the restart.
 const RESTART_SH: &str = r#"# Written by `prime`. Usage: sh restart.sh
 sleep 1
+(
+    m=/tmp/mem32
+    v=$($m 0x020D8044) && $m 0x020D8044 $(($v & ~0x10000000)) && $m 0x020D8040 0
+) > /dev/null 2>&1
 echo b > /proc/sysrq-trigger
 "#;
+
+/// `mem32 ADDRESS [VALUE]` for the helper Linux, which has no `devmem`: reads
+/// or writes a register. Built from `tool/mem32` by its `build.sh`.
+const MEM32: &[u8] = include_bytes!("../mem32/mem32.elf");
 
 /// Write the device scripts into `dir` and add the lines that send them.
 pub fn send_device_scripts(dir: &Path, script: &mut Script) -> Result<()> {
@@ -308,6 +336,8 @@ pub fn send_device_scripts(dir: &Path, script: &mut Script) -> Result<()> {
         fs::write(dir.join(name), text)?;
         script.send(name, &format!("/tmp/{name}"));
     }
+    fs::write(dir.join("mem32"), MEM32)?;
+    script.send("mem32", "/tmp/mem32");
     Ok(())
 }
 
@@ -329,6 +359,16 @@ mod tests {
              FBK[-t 600000]: ucmd sh /tmp/a.sh 1\nFBK: ucp t:/tmp/x x\n\
              FBK: acmd sh /tmp/restart.sh\nFBK: done\n"
         );
+    }
+
+    /// A static program for 32-bit ARM Linux: ELF, 32 bits, little-endian,
+    /// executable, ARM.
+    #[test]
+    fn mem32() {
+        assert_eq!(&MEM32[..6], b"\x7fELF\x01\x01");
+        assert_eq!(u16::from_le_bytes([MEM32[16], MEM32[17]]), 2);
+        assert_eq!(u16::from_le_bytes([MEM32[18], MEM32[19]]), 40);
+        assert!(MEM32.len() < 16 * 1024);
     }
 
     #[test]
