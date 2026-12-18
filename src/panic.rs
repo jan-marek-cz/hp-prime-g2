@@ -25,7 +25,7 @@ fn panic(info: &PanicInfo) -> ! {
             out: &mut message,
             column: 0
         },
-        "{info}\n\nEsc: restart"
+        "{info}\n\nEsc: restart into recovery mode"
     );
 
     // Safety: interrupts are off and we never return, so nobody else draws.
@@ -42,7 +42,7 @@ fn panic(info: &PanicInfo) -> ! {
         system::feed_watchdog();
         block_for(Duration::from_millis(20));
     }
-    system::restart()
+    system::restart_into_recovery()
 }
 
 /// Breaks lines at the width of the screen.

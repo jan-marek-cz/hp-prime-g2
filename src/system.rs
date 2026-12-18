@@ -1,8 +1,10 @@
 //! Restarting, the watchdog and the Esc key.
 //!
-//! **Esc restarts the calculator** in every program, unless the program turns
-//! that off with [`set_esc_restarts`]. After a start with the tweezers, a
-//! restart leads back to recovery mode, ready for the next upload.
+//! **Esc restarts the calculator into recovery mode**, ready for the next
+//! upload, in every program, unless the program turns that off with
+//! [`set_esc_restarts`]. **Holding Esc while the calculator starts** does the
+//! same for a program in the flash, and no program can turn that off: it is the
+//! way back to the computer without tweezers.
 //!
 //! The watchdog restarts the calculator when a task runs for 5 seconds without
 //! an `.await`. A program that needs longer can raise the limit with
@@ -12,10 +14,10 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 
 use critical_section::Mutex;
-use embassy_time::Timer;
+use embassy_time::{Duration, Timer, block_for};
 
 use crate::keypad;
-use crate::mmio::{SRC, WDOG1, WDOG2, WDOG3, modify, read, write16};
+use crate::mmio::{SRC, WDOG1, WDOG2, WDOG3, modify, read, write, write16};
 use crate::pmic;
 
 pub use crate::pmic::Error as PowerError;
@@ -27,9 +29,25 @@ pub use crate::pmic::Error as PowerError;
 // program that was started with the tweezers can restart into recovery mode as
 // often as it likes.
 //
-// U-Boot's `bmode usb` has another way, the SRC_GPR9 and SRC_GPR10 registers.
-// It is not used here: Lefony OS tried it on a real Prime and only ever got a
-// dead calculator until the next RESET.
+// A program started from the flash gets there like U-Boot's `bmode` command
+// does: after a watchdog reset, the boot ROM takes its settings from SRC_GPR9
+// when bit 28 of SRC_GPR10 is set. GPR9 then names an SD card, and the Prime has
+// no card slot. The boot ROM finds no card and falls back to recovery mode, as on
+// any board with an empty slot. A full reset clears both registers.
+//
+// Not tried on a calculator yet. Lefony OS tried the same registers with
+// `bmode usb`'s value, a boot device that doesn't exist, and got a black screen
+// with no USB every time. Their system ran its own USB driver, though, and so
+// does the helper Linux of `prime`, whose watchdog restart missed recovery mode
+// too. Programs built with this crate leave USB alone, and their restart has
+// reached recovery mode on a real Prime.
+
+const GPR9: usize = SRC + 0x40;
+const GPR10: usize = SRC + 0x44;
+/// In GPR10: boot with the settings in GPR9.
+const USE_GPR9: u32 = 1 << 28;
+/// Boot from an SD card in the first slot, 4 bits wide: `bmode esdhc1`.
+const SD_CARD: u32 = 0x2040;
 
 const WCR: usize = WDOG1;
 const WSR: usize = WDOG1 + 0x02;
@@ -67,7 +85,8 @@ pub(crate) fn init() {
 }
 
 /// Restart the calculator right now: into recovery mode if the program was
-/// started from there, see [`restarts_into_recovery`].
+/// started from there, otherwise the program in the flash starts again. See
+/// [`restarts_into_recovery`].
 pub fn restart() -> ! {
     aarch32_cpu::interrupt::disable();
     // Three times like in Linux, because of the chip erratum ERR004346.
@@ -80,15 +99,45 @@ pub fn restart() -> ! {
     }
 }
 
-/// Whether [`restart`] leads to recovery mode, and not to the HP firmware.
+/// Restart the calculator into recovery mode, also when the program was started
+/// from the flash. Esc does this.
+pub fn restart_into_recovery() -> ! {
+    if !restarts_into_recovery() {
+        write(GPR9, SD_CARD);
+        modify(GPR10, 0, USE_GPR9);
+    }
+    restart()
+}
+
+/// Whether [`restart`] leads to recovery mode, and not to the program in the
+/// flash.
 pub fn restarts_into_recovery() -> bool {
     let boot_mode_register = read(SRC + 0x1C); // SBMR2
     let fuses_programmed = boot_mode_register & 1 << 4 != 0;
     match boot_mode_register >> 24 & 0b11 {
         0b01 => true,
         // "Boot as configured by fuses". Without those it is recovery too.
-        0b00 => !fuses_programmed,
+        0b00 if !fuses_programmed => true,
+        // From the flash, unless `restart_into_recovery` changed the settings.
+        0b00 | 0b10 => read(GPR10) & USE_GPR9 != 0 && read(GPR9) == SD_CARD,
         _ => false,
+    }
+}
+
+/// Go to recovery mode if Esc is down while a program in the flash starts.
+/// Called once at startup, before anything that could hang.
+pub(crate) fn check_esc_at_start() {
+    // After an upload nothing changes: there, Esc only counts once it was
+    // released, see `supervise`.
+    if restarts_into_recovery() {
+        return;
+    }
+    // Contacts bounce: two scans in a row.
+    if keypad::esc_down() {
+        block_for(Duration::from_millis(10));
+        if keypad::esc_down() {
+            restart_into_recovery();
+        }
     }
 }
 
@@ -152,7 +201,7 @@ pub(crate) async fn supervise() {
             // Contacts bounce: only two scans in a row count.
             down_for += 1;
             if down_for >= 2 && ESC_RESTARTS.load(Relaxed) {
-                restart();
+                restart_into_recovery();
             }
         }
     }

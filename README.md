@@ -10,7 +10,8 @@ program runs directly on the hardware, with no operating system. It gets:
 - the **touchscreen**: up to 5 fingers
 - the three **LEDs** on the top edge
 - a **heap** (64 MiB), so `alloc` (`Vec`, `String`, `Box`) works
-- **restart with Esc**, a **watchdog** that restarts a program that hangs, and a
+- **restart with Esc** into recovery mode, also by holding Esc while the
+  calculator starts, a **watchdog** that restarts a program that hangs, and a
   **panic screen** that shows the error message
 - optionally **MicroPython**, to run Python programs (`--features python`)
 
@@ -144,7 +145,8 @@ everything over in `board`:
 | `touch` | `touch::Touch` | `changed()`: the fingers, each with an `id` and a `position` |
 | `leds` | `leds::Leds` | `set(Led::Red, true)`, `toggle(led)`, `is_on(led)` |
 
-`hp_prime_g2::system` has `restart()`, `set_esc_restarts(bool)`,
+`hp_prime_g2::system` has `restart()`, `restart_into_recovery()`,
+`restarts_into_recovery()`, `set_esc_restarts(bool)`,
 `set_watchdog_timeout(seconds)` and `feed_watchdog()`. `display::Canvas` is a
 picture in RAM: draw on it, then `display.show(&canvas).await` copies it to the
 screen between two frames, so nothing flickers.
@@ -191,7 +193,14 @@ and `tools/run.sh`. Put the program in `src/main.rs` and run `cargo run --releas
 - **Esc is taken.** Pressing Esc restarts into recovery mode, for the next
   upload. A program that needs Esc can switch this off with
   `system::set_esc_restarts(false)`; then only a hang or panic leads back.
-- **A panic** shows a red screen with the message. Esc restarts from there.
+- **Holding Esc while the calculator starts** also leads to recovery mode,
+  in every program; no program can switch that off. It matters for a program
+  stored in the flash, which starts by itself after RESET: hold Esc, press
+  RESET, and keep holding Esc for two seconds. The screen stays black and the
+  calculator waits for an upload, without tweezers. See "Recovery mode from
+  the flash" below: this is not tried on a calculator yet.
+- **A panic** shows a red screen with the message. Esc restarts into recovery
+  mode from there.
 - **Floats** are fast: the CPU has a floating-point unit. For `sin`, `sqrt` and
   the like use the [`libm`](https://docs.rs/libm) crate (`no_std` has no `f64::sin`).
 - Everything is lost on restart. There is no file system.
@@ -233,9 +242,10 @@ Or run it without installing: `cd tool && cargo run --release -- backup`.
 
 Every command needs the calculator in recovery mode (black screen): press Esc
 in a running program, or use the tweezers as in step 2 above. `prime` uses `uuu`
-like `cargo run` does, so on macOS it asks for your password. After `backup`
-and `restore`, the calculator restarts into recovery mode again, and `prime`
-checks that it did. Press RESET for the HP firmware.
+like `cargo run` does, so on macOS it asks for your password. At the end of
+`backup` and `restore`, `prime` restarts the calculator and says what it sees.
+On a real G2 it did not come back in recovery mode, so the next command needs
+the tweezers again. If the screen stays dark, press RESET for the HP firmware.
 
 ### Backup
 
@@ -317,7 +327,9 @@ before reading anything if the kernel log says a table was written.
 
 The helper Linux has no `reboot` command. To restart, `prime` asks the kernel
 directly (`echo b > /proc/sysrq-trigger`). That uses the same watchdog reset as
-Esc in a program, so the calculator comes back in recovery mode.
+Esc in a program, so it was expected to come back in recovery mode. On a real
+G2 it did not, and why is not known yet. So when `prime` needs recovery mode
+again in the middle of a restore, it asks for the tweezers and waits.
 
 ### Settings
 
@@ -376,6 +388,27 @@ The green LED goes on as soon as the program starts, before the screen.
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
 
+### Recovery mode from the flash
+
+After a start with the tweezers, the chip remembers the boot mode until the
+next RESET, so a plain restart leads back to recovery mode. A program started
+from the flash has to ask for it: `system::restart_into_recovery()` sets two
+registers of the chip's reset controller (SRC_GPR9 and SRC_GPR10, like U-Boot's
+`bmode` command) so that the boot ROM, after the restart, looks for an SD card
+instead of the flash. The Prime has no card slot, so the boot ROM falls back to
+recovery mode. RESET clears both registers, and the program in the flash starts
+again.
+
+Esc, the panic screen and Esc held at the start all use this. A hang still
+restarts the program in the flash.
+
+This is not tried on a calculator yet. Lefony OS tried the same registers with
+another value and got a black screen with no USB, every time. Their system ran
+its own USB driver, and the helper Linux of `prime`, which also runs one, didn't
+come back in recovery mode after its restart either. Programs made with this
+framework leave USB alone. If it doesn't work, RESET starts the program again,
+and the tweezers still lead to recovery mode.
+
 ## Status
 
 The drivers come from the `hello-embassy` project next to this one, where the
@@ -385,7 +418,8 @@ hardware on a Mac, which runs this code unchanged: all examples, Esc, and the
 watchdog. For `python` the simulation uses MicroPython compiled for the Mac; the
 parts that only exist on the calculator (MicroPython compiled for the Cortex-A7,
 its assembly code for exceptions) were only checked by reading the machine
-code. Nothing has run on a real calculator yet.
+code. Nothing has run on a real calculator yet. Starting from the flash was
+simulated too: Esc held at the start, Esc later, a hang, and a short bounce.
 
 The `prime` tool was tested with a stand-in for `uuu` that runs its scripts
 against a simulated flash chip, and its `uuu` scripts were checked with the
@@ -393,8 +427,10 @@ real `uuu -dry`. Its `flash` command creates the same images as `tools/run.sh`.
 On a real G2, `backup` started the helper Linux and copied the whole flash, all
 16 parts with matching checksums, in about 8 minutes. That first run then
 failed at the restart, which led to the SysRq restart above. A later backup
-recorded the chip ID from the fuses. The SysRq restart, writing with `restore`
-and the U-Boot erase of blocks 0-3 are not confirmed on a real calculator yet.
+recorded the chip ID from the fuses. `prime restore FILE --rewrite 3` then
+worked: U-Boot erased block 3, Linux wrote it from the backup, and it read back
+bit for bit. The SysRq restart did restart the calculator, but not into
+recovery mode. A restore of all four blocks 0-3 is not confirmed yet.
 
 ## Sources and licenses
 

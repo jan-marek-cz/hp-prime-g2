@@ -263,6 +263,10 @@ uid() {
     echo "block-size: $(cat $mtd/erasesize)"
     echo "soc-uid: $(uid)"
     dmesg | grep -i -e nand -e gpmi -e 'bad block' -e eraseblock | sed 's/^/kernel: /'
+    # For finding out how a restart behaves; not copied into backups.
+    echo "sysrq: $(cat /proc/sys/kernel/sysrq 2>/dev/null)"
+    echo "watchdogs: $(ls /sys/class/watchdog 2>/dev/null)"
+    dmesg | grep -i -e wdt -e wdog -e watchdog -e restart -e reset -e src | sed 's/^/diag: /'
 } > /tmp/info.txt
 if grep -q 'Bad block table written' /tmp/info.txt; then
     echo "Linux wrote a bad block table to the NAND" >&2

@@ -86,9 +86,11 @@ fn start() -> ! {
     let leds = Leds::new();
     heap::init();
     time::init();
+    keypad::init();
+    // Esc held at the start leads to recovery mode, see `system`.
+    system::check_esc_at_start();
     interrupts::init();
     system::set_lcd_power(pmic::enable_lcd_power());
-    keypad::init();
 
     static EXECUTOR: StaticCell<Executor> = StaticCell::new();
     EXECUTOR.init(Executor::new()).run(|spawner| {

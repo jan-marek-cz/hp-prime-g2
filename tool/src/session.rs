@@ -200,8 +200,10 @@ The calculator has to be in recovery mode (black screen):
 pub fn report_restart() {
     if uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT) {
         println!("\n{AFTER}");
-    } else {
+    } else if uuu::connected().contains(&Mode::Helper) {
         println!("\n{NOT_RESTARTED}");
+    } else {
+        println!("\n{NOT_RECOVERY}");
     }
 }
 
@@ -213,9 +215,14 @@ The calculator restarted into recovery mode. Press RESET on its back for
 the HP firmware, or start a program with `prime flash`.";
 
 const NOT_RESTARTED: &str = "\
-The calculator did not come back in recovery mode. The helper Linux may
-still run on it: `prime backup` and `prime restore` use it as it is.
-Press RESET on its back for the HP firmware.";
+The calculator did not restart: the helper Linux still runs on it.
+`prime backup` and `prime restore` use it as it is. Press RESET on its
+back for the HP firmware.";
+
+const NOT_RECOVERY: &str = "\
+The calculator restarted, but not into recovery mode: the HP system
+probably starts. The next `prime` command needs recovery mode again, with
+the tweezers (README.md, step 2). If the screen stays dark, press RESET.";
 
 pub const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.
