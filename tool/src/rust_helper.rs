@@ -1,5 +1,5 @@
 //! The Rust helper: `prime`'s own program for the calculator (`../helper`),
-//! in place of the helper Linux. Step 1, being tested: it only reads.
+//! in place of the helper Linux. Step 1, works on a real G2: it only reads.
 //!
 //! `prime` starts it from RAM through recovery mode, the way `prime flash`
 //! starts a program. It then shows up on USB as a device of its own and

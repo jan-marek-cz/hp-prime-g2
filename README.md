@@ -248,10 +248,10 @@ files, `time` or `random`; `import` finds only these built-in modules.
 | Command | What it does |
 |---|---|
 | `prime flash [EXAMPLE \| FILE]` | Builds an example and starts it, like `cargo run`. Or starts a finished `.imx` boot image or ELF file. Without a name it shows a list to choose from |
-| `prime backup [FILE] [--rust]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data. `--rust` uses `prime`'s own helper instead of the helper Linux (being tested) |
+| `prime backup [FILE] [--rust]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data. `--rust` uses `prime`'s own helper instead of the helper Linux (works on a real G2, not yet the default) |
 | `prime restore FILE` | Writes such a backup back to the calculator |
 | `prime install [EXAMPLE \| FILE] [--ask]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET. Doesn't ask first, unless `--ask` |
-| `prime compare OLD NEW` | Compares two backup files and says whether they hold the same (being tested, for checking `--rust`). Needs no calculator |
+| `prime compare OLD NEW` | Compares two backup files and says whether they hold the same (made for checking `--rust`). Needs no calculator |
 
 Install it once, from this folder:
 
@@ -293,7 +293,7 @@ while it runs.
 
 Make a backup once and keep it somewhere safe.
 
-### Backup with the Rust helper (being tested)
+### Backup with the Rust helper
 
 `prime backup --rust` makes the same backup without the helper Linux. It
 starts `prime`'s own helper instead: a small program from this repository
@@ -306,8 +306,9 @@ format, and for the same flash contents the same data. Nothing is written to
 the calculator, and at the end the helper restarts it. No download is needed,
 and the computer needs only the space of the backup file.
 
-This is new and has not yet run on a calculator. Until it has, keep the
-backups made the usual way, and check a `--rust` backup against one of them:
+On a real G2, a `--rust` backup was bit for bit the same as one made right
+after it with the helper Linux. It is not the default yet. To check it on your
+calculator, compare a `--rust` backup with one made the usual way:
 
 ```sh
 prime backup usual.bin
@@ -561,7 +562,7 @@ The green LED goes on as soon as the program starts, before the screen.
 | `tool/` | The `prime` program for the computer: flash, backup, restore, install, compare |
 | `tool/mem32/` | A tiny register tool for the helper Linux, which `prime` carries |
 | `tool/protocol/` | What `prime` and the Rust helper say over USB, and the helper's command loop, tested on the computer |
-| `helper/` | The Rust helper for `prime backup --rust` (being tested), which `prime` carries as `prime-helper.imx` |
+| `helper/` | The Rust helper for `prime backup --rust`, which `prime` carries as `prime-helper.imx` |
 
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
@@ -641,14 +642,16 @@ without tweezers. Since `prime` clears SRC_GPR9 and SRC_GPR10 before its
 restart (with `mem32`), a program installed after Esc and RESET starts right
 away, without RESET.
 
-`prime backup --rust` and `prime compare` were only tested on the computer so
-far. There, the helper's own command loop (from `tool/protocol`) runs behind a
-stand-in for USB and sends pages of the real backup; `prime` turned them into
-a backup whose data is the same, byte for byte. Blocks that can't be read,
-blocks damaged on the way, wrong answers, a helper of another version and a
-flash chip other than the G2's are reported. How `prime` queues, stops and
-restarts USB transfers was tested against stand-ins for the endpoints. The USB
-connection itself and the helper's drivers need the calculator.
+`prime backup --rust` works on a real G2 (2026-12-18): the Rust helper came
+up on USB, read the whole flash, and `prime compare` found the backup bit for
+bit the same as one made a few minutes later with the helper Linux; the chip
+ID it reads from the fuses matched too. On the computer, the helper's own
+command loop (from `tool/protocol`) runs behind a stand-in for USB and sends
+pages of the real backup. Blocks that can't be read, blocks damaged on the
+way, wrong answers, a helper of another version and a flash chip other than
+the G2's are reported. How `prime` queues, stops and restarts USB transfers
+was tested against stand-ins for the endpoints; those error paths have not
+happened on the calculator yet.
 
 ## Sources and licenses
 
