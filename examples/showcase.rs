@@ -132,14 +132,13 @@ impl Ui {
         self.clear_canvas();
         self.draw_buttons();
 
-        let destination = if system::restarts_into_recovery() {
-            "recovery mode"
-        } else {
-            "HP firmware"
-        };
-        let mut text = String::<64>::new();
-        let _ = write!(text, "Backspace: clear   Esc: restart to {destination}");
-        self.text(&text, 160, 234, SMALL, Alignment::Center);
+        self.text(
+            "Backspace: clear   Esc: recovery mode",
+            160,
+            234,
+            SMALL,
+            Alignment::Center,
+        );
     }
 
     fn clear_canvas(&mut self) {
