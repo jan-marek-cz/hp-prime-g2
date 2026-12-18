@@ -35,10 +35,11 @@ prime: back up and restore the HP Prime G2, and start programs on it
       --yes does not ask. --rewrite 0-3 writes those blocks even if they are
       the same.
 
-  prime install [EXAMPLE | FILE] [--yes]
+  prime install [EXAMPLE | FILE] [--ask]
       Put a program into the flash, in place of HP's boot program: after
       RESET the calculator starts it by itself. Make a backup first:
-      `prime restore BACKUP` brings the HP system back.
+      `prime restore BACKUP` brings the HP system back. Writes without
+      asking; --ask asks first.
 
 The calculator has to be in recovery mode: use the tweezers (README.md), or,
 with a program from `prime install` in the flash, hold Esc while pressing RESET.

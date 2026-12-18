@@ -79,6 +79,7 @@ system, or yours). An uploaded program is gone then: it only lived in RAM.
 | `showcase` | Everything at once: keys, drawing, LED buttons, uptime |
 | `calculator` | A calculator with exact fractions, derivatives, integrals, solving and factoring ([tpt-symbolic](https://github.com/tpt-solutions/tpt-symbolic)) |
 | `gui` | Switches, buttons, a bar and a gauge with [embedded-gui](https://crates.io/crates/embedded-gui): the switches control the LEDs, the bar the brightness |
+| `flight` | A small 3D game: fly over a plain at sunset, past blocks, and collect crystals; the arrows steer. Its own little 3D renderer on a `Canvas` |
 | `python` | Write a Python program on the calculator and run it ([MicroPython](https://micropython.org)); starts with a demo program, see below |
 
 Run any of them with `cargo run --release --example <name>`. The first lines of
@@ -99,6 +100,12 @@ each file say how to use it.
   keys.
 - `gui`: tap the switches, the LEDs follow. Tick Blink and they blink. Drag along
   the bar for the brightness. Up/Down and Enter work too.
+- `flight`: at first the ship flies by itself. Press an arrow to start. Left
+  and Right move it sideways, Up and Down change its height; its shadow shows
+  how high it is. Fly past the blocks and through the crystals (50 points
+  each). It gets faster. After a crash, an arrow starts the next flight. The
+  green LED is on during a flight, blue flashes for a crystal, red shows a
+  crash. The number at the bottom right counts frames per second (60 at most).
 - `python`: runs a start program that greets you and shows large integers, 40
   digits of pi, primes, Fibonacci numbers, fractions and a sine wave. Press a
   key to see and change the program (Shift+Up/Down: a page), Shift+Enter runs
@@ -243,7 +250,7 @@ files, `time` or `random`; `import` finds only these built-in modules.
 | `prime flash [EXAMPLE \| FILE]` | Builds an example and starts it, like `cargo run`. Or starts a finished `.imx` boot image or ELF file. Without a name it shows a list to choose from |
 | `prime backup [FILE]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data |
 | `prime restore FILE` | Writes such a backup back to the calculator |
-| `prime install [EXAMPLE \| FILE]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET |
+| `prime install [EXAMPLE \| FILE] [--ask]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET. Doesn't ask first, unless `--ask` |
 
 Install it once, from this folder:
 
@@ -330,9 +337,10 @@ prime install hello
 It builds the example (or takes an `.imx` or ELF file) and starts the helper
 Linux. From the calculator it reads where the program goes and in which format,
 and checks that format (see below). Then it says which blocks it will write and
-what is in them now, and asks. A small program needs one block of 128 KiB;
-`python` needs two. If you type `yes`, it erases and writes them, reads them
-back to check, and restarts the calculator.
+what is in them now, and goes on without asking: it erases and writes them,
+reads them back to check, and restarts the calculator. A small program needs
+one block of 128 KiB; `python` needs two. With `--ask`
+(`prime install hello --ask`) it asks first and writes only if you type `yes`.
 
 Make a backup with `prime backup` first, if you don't have one yet: it is the
 only way back to the HP system. `install` doesn't use it.
