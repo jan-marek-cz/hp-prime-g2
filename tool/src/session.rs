@@ -127,17 +127,20 @@ impl Session {
     }
 
     /// A copied part, checked against the SHA-256 the calculator computed.
-    /// The files are deleted.
+    /// The files are deleted, also when the check fails.
     pub fn take_part(&self, part: &Part) -> Result<Vec<u8>> {
         let bin = self.dir.join(format!("{}.bin", part.name));
         let sum = self.dir.join(format!("{}.sha256", part.name));
-        let expected = fs::read_to_string(&sum)
+        let (expected, data) = (fs::read_to_string(&sum), fs::read(&bin));
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(&sum);
+        let expected = expected
             .map_err(|e| format!("{}: {e}", sum.display()))?
             .split_whitespace()
             .next()
             .unwrap_or_default()
             .to_owned();
-        let data = fs::read(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+        let data = data.map_err(|e| format!("{}: {e}", bin.display()))?;
         if data.len() != part.count as usize * self.geometry.raw_block() {
             return Err(
                 format!("{} has the wrong size: {} bytes", bin.display(), data.len()).into(),
@@ -151,8 +154,6 @@ impl Session {
             )
             .into());
         }
-        fs::remove_file(&bin)?;
-        fs::remove_file(&sum)?;
         Ok(data)
     }
 
@@ -198,31 +199,34 @@ The calculator has to be in recovery mode (black screen):
 /// After a restart was sent: say what the calculator does now. Looks for
 /// recovery mode, which shows up on USB within a few seconds.
 pub fn report_restart() {
+    report_restart_into("the HP system")
+}
+
+/// Like [`report_restart`], for when `program` starts from the flash.
+pub fn report_restart_into(program: &str) {
     if uuu::wait_for(Mode::Recovery, RESTART_TIMEOUT) {
-        println!("\n{AFTER}");
+        println!(
+            "\nThe calculator restarted into recovery mode. Press RESET on its back for\n\
+             {program}, or start a program with `prime flash`."
+        );
     } else if uuu::connected().contains(&Mode::Helper) {
         println!("\n{NOT_RESTARTED}");
     } else {
-        println!("\n{NOT_RECOVERY}");
+        println!(
+            "\nThe calculator restarted, but not into recovery mode: {program} probably\n\
+             starts. The next `prime` command needs recovery mode again, with the\n\
+             tweezers (README.md, step 2). If the screen stays dark, press RESET."
+        );
     }
 }
 
 /// Recovery mode shows up on USB a few seconds after a restart.
 pub const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
 
-const AFTER: &str = "\
-The calculator restarted into recovery mode. Press RESET on its back for
-the HP firmware, or start a program with `prime flash`.";
-
 const NOT_RESTARTED: &str = "\
 The calculator did not restart: the helper Linux still runs on it.
 `prime backup` and `prime restore` use it as it is. Press RESET on its
 back for the HP firmware.";
-
-const NOT_RECOVERY: &str = "\
-The calculator restarted, but not into recovery mode: the HP system
-probably starts. The next `prime` command needs recovery mode again, with
-the tweezers (README.md, step 2). If the screen stays dark, press RESET.";
 
 pub const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.

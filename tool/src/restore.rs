@@ -89,6 +89,7 @@ impl Backup {
         Ok(Backup { file, header })
     }
 
+    /// Compare the data with the SHA-256 in the header.
     fn check(&mut self) -> Result<()> {
         self.file.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
         let mut hasher = Sha256::new();
@@ -189,29 +190,14 @@ pub fn run(args: &[String]) -> Result<()> {
         uuu::sudo_note()
     );
     let session = Session::start()?;
-    if session.geometry != geometry {
-        session.finish();
-        return Err(format!(
-            "this calculator's NAND ({:?}) is not the one in the backup ({geometry:?})",
-            session.geometry
-        )
-        .into());
-    }
-    match (session.info.soc_uid(), backup.header.soc_uid.as_deref()) {
-        (Some(now), Some(then)) if now != then && !options.other_calculator => {
-            session.finish();
-            return Err(format!(
-                "the backup was made on another calculator (chip ID {then}, this one is {now}).\n\
-                 Restoring it here also copies that calculator's data. If you really want\n\
-                 that, add --other-calculator."
-            )
-            .into());
-        }
-        (None, _) | (_, None) => {
-            println!("Note: can't tell whether the backup is from this calculator.")
-        }
-        _ => {}
-    }
+    check_calculator(
+        &session,
+        &backup.header,
+        options.other_calculator.then_some(()).ok_or(
+            "Restoring it here also copies that calculator's data. If you really want\n\
+             that, add --other-calculator.",
+        ),
+    )?;
 
     println!(
         "\nReading the NAND to compare ({}) ...",
@@ -295,6 +281,40 @@ pub fn run(args: &[String]) -> Result<()> {
         start_scrubbing(session, &options, &boot)?
     };
     write(&session, &mut backup, changed)
+}
+
+/// Whether the backup is from this calculator. If not, the helper Linux is
+/// left and an error returned, unless `other` is Ok. Its Err says why not.
+fn check_calculator(
+    session: &Session,
+    header: &Header,
+    other: std::result::Result<(), &str>,
+) -> Result<()> {
+    if session.geometry != header.geometry {
+        session.finish();
+        return Err(format!(
+            "this calculator's NAND ({:?}) is not the one in the backup ({:?})",
+            session.geometry, header.geometry
+        )
+        .into());
+    }
+    match (session.info.soc_uid(), header.soc_uid.as_deref()) {
+        (Some(now), Some(then)) if now != then => match other {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                session.finish();
+                Err(format!(
+                    "the backup was made on another calculator (chip ID {then}, this one is {now}).\n{why}"
+                )
+                .into())
+            }
+        },
+        (None, _) | (_, None) => {
+            println!("Note: can't tell whether the backup is from this calculator.");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Restart into recovery mode and start the helper again, U-Boot erasing

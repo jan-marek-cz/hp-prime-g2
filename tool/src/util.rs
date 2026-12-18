@@ -83,6 +83,15 @@ pub fn mib(bytes: u64) -> String {
     format!("{} MiB", (bytes + (1 << 19)) >> 20)
 }
 
+/// KiB below 1 MiB, else MiB.
+pub fn size(bytes: u64) -> String {
+    if bytes < 1 << 20 {
+        format!("{} KiB", bytes.div_ceil(1024))
+    } else {
+        mib(bytes)
+    }
+}
+
 /// Ask a question on the terminal; the answer, trimmed.
 pub fn ask(question: &str) -> Result<String> {
     print!("{question}");
