@@ -2,13 +2,16 @@
 //! on it. A front end for NXP's `uuu`, see README.md, "The prime tool".
 
 mod backup;
+mod compare;
 mod flash;
 mod format;
 mod helper;
 mod install;
 mod nand;
 mod restore;
+mod rust_helper;
 mod session;
+mod usb;
 mod util;
 mod uuu;
 
@@ -24,10 +27,11 @@ prime: back up and restore the HP Prime G2, and start programs on it
       Build an example and start it from RAM, like `cargo run`. FILE is an
       .imx boot image or an ELF file. Without either: choose from a list.
 
-  prime backup [FILE]
+  prime backup [FILE] [--rust]
       Copy the whole NAND flash (HP firmware and your data) into FILE,
       hp-prime-backup-<date>.bin by default. Nothing is written to the
-      calculator.
+      calculator. --rust: with prime's own helper program instead of the
+      helper Linux. Being tested; check its backup with `prime compare`.
 
   prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]
       Write the backup back: only the blocks that differ, after asking. That
@@ -41,10 +45,18 @@ prime: back up and restore the HP Prime G2, and start programs on it
       `prime restore BACKUP` brings the HP system back. Writes without
       asking; --ask asks first.
 
+  prime compare OLD NEW
+      Compare two backup files block by block, allowing for the odd flipped
+      bit of raw reads, and say whether they hold the same. Reads only the
+      two files. Being tested, like --rust.
+
 The calculator has to be in recovery mode: use the tweezers (README.md), or,
 with a program from `prime install` in the flash, hold Esc while pressing RESET.
 Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install
-download a helper Linux (35 MiB) once, see README.md.
+download a helper Linux (35 MiB) once, see README.md. The Rust helper of
+`backup --rust` is built into prime. It needs no sudo, only uuu does; on
+Linux it needs a udev rule for its USB ID 1209:0001 (for now pid.codes'
+shared ID for tests), see README.md.
 ";
 
 fn main() -> ExitCode {
@@ -55,6 +67,7 @@ fn main() -> ExitCode {
         Some("backup") => backup::run(&args[1..]),
         Some("restore") => restore::run(&args[1..]),
         Some("install") => install::run(&args[1..]),
+        Some("compare") => compare::run(&args[1..]),
         None | Some("help" | "-h" | "--help") => {
             print!("{USAGE}");
             Ok(())
@@ -65,7 +78,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("\nError: {e}");
-            if matches!(command, Some("backup" | "restore" | "install")) {
+            if command == Some("backup") && args.iter().any(|a| a == "--rust") {
+                // An error with advice of its own says what to do instead.
+                if !e.is::<rust_helper::Advice>() {
+                    eprintln!("{}", rust_helper::AFTER_ERROR);
+                }
+            } else if matches!(command, Some("backup" | "restore" | "install")) {
                 eprintln!(
                     "If the helper Linux still runs on the calculator, the same command\n\
                      uses it again. Or press RESET on its back for the HP firmware."

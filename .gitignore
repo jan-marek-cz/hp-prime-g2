@@ -3,6 +3,8 @@
 /target
 /tool/target
 *.imx
+# ... except the helper's image, which `prime` embeds (helper/build.sh)
+!/helper/prime-helper.imx
 
 # macOS folder settings
 .DS_Store

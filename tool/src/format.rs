@@ -10,8 +10,14 @@
 //! bad block marker, physically at byte 2048, is the first OOB byte here.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
 
 use crate::Result;
+use crate::util::hex;
 
 const MAGIC: &str = "HP Prime G2 NAND backup";
 const VERSION: &str = "1";
@@ -19,7 +25,7 @@ pub const HEADER_SIZE: usize = 4096;
 
 /// Pages whose raw contents differ in this many bits or fewer count as equal.
 /// Raw reads have the odd flipped bit, which the ECC of the firmware corrects.
-const NOISE_BITS: u32 = 2;
+pub const NOISE_BITS: u32 = 2;
 
 /// Size and layout of the NAND, as Linux reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +61,8 @@ impl Geometry {
         block as u64 * self.block_size as u64
     }
 
-    fn check(self) -> Result<Self> {
+    /// Itself, if it is a layout a NAND can have.
+    pub fn check(self) -> Result<Self> {
         let sane = self.page_size >= 512
             && self.page_size.is_power_of_two()
             && self.oob_size > 0
@@ -256,6 +263,57 @@ impl Header {
                 .to_owned(),
             notes,
         })
+    }
+}
+
+/// A backup file: its header, and access to its blocks.
+pub struct Backup {
+    file: File,
+    pub header: Header,
+}
+
+impl Backup {
+    pub fn open(path: &Path) -> Result<Backup> {
+        let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut bytes = vec![0; HEADER_SIZE];
+        file.read_exact(&mut bytes)
+            .map_err(|_| format!("{} is not a backup file", path.display()))?;
+        let header = Header::parse(&bytes)?;
+        let expected = (HEADER_SIZE as u64) + header.geometry.raw_size();
+        if file.metadata()?.len() != expected {
+            return Err(format!("{} is incomplete or too long", path.display()).into());
+        }
+        Ok(Backup { file, header })
+    }
+
+    /// Compare the data with the SHA-256 in the header.
+    pub fn check(&mut self) -> Result<()> {
+        self.file.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            let n = self.file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+        }
+        if hex(&hasher.finalize()) == self.header.sha256 {
+            Ok(())
+        } else {
+            Err("the backup file is damaged: its SHA-256 does not match".into())
+        }
+    }
+
+    /// `count` blocks from `first`.
+    pub fn blocks(&mut self, first: u32, count: u32) -> Result<Vec<u8>> {
+        let geometry = self.header.geometry;
+        let mut data = vec![0; geometry.raw_block() * count as usize];
+        self.file.seek(SeekFrom::Start(
+            HEADER_SIZE as u64 + geometry.raw_block() as u64 * first as u64,
+        ))?;
+        self.file.read_exact(&mut data)?;
+        Ok(data)
     }
 }
 

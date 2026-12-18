@@ -7,6 +7,13 @@ publish = false
 
 [dependencies]
 sha2 = "0.10"
+# USB to the Rust helper (`../helper`): pure Rust, no libusb, no C compiler.
+nusb = "0.2.9"
+# What `prime` and the Rust helper say to each other.
+prime-protocol = { path = "protocol" }
 
 # Not part of the hp-prime-g2 workspace: this runs on the computer.
+# `protocol` is shared with the helper on the calculator (`../helper`);
+# `helper-tests` runs the tests of the helper's hardware-free files.
 [workspace]
+members = ["protocol", "helper-tests"]

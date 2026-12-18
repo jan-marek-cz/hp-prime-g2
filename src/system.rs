@@ -112,6 +112,19 @@ pub fn restart_into_recovery() -> ! {
     restart()
 }
 
+/// Restart the calculator into the program in the flash, also when Esc at the
+/// start chose recovery mode before (this clears what
+/// [`restart_into_recovery`] set). After the tweezers the chip still goes to
+/// recovery mode, until RESET.
+///
+/// A program that used USB has to restart this way: after USB the boot ROM's
+/// recovery mode has hung with a black screen (see "Restarting" above).
+pub fn restart_into_flash() -> ! {
+    modify(GPR10, USE_GPR9, 0);
+    write(GPR9, 0);
+    restart()
+}
+
 /// Whether [`restart`] leads to recovery mode, and not to the program in the
 /// flash.
 pub fn restarts_into_recovery() -> bool {
