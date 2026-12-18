@@ -48,7 +48,8 @@ name = "python"
 required-features = ["python"]
 
 [workspace]
-members = ["macros"]
+# `helper`: the program `prime` starts on the calculator to read its flash.
+members = ["macros", "helper"]
 # The `prime` tool runs on the computer, it has its own workspace.
 exclude = ["tool"]
 

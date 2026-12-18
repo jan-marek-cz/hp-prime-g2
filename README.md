@@ -248,9 +248,10 @@ files, `time` or `random`; `import` finds only these built-in modules.
 | Command | What it does |
 |---|---|
 | `prime flash [EXAMPLE \| FILE]` | Builds an example and starts it, like `cargo run`. Or starts a finished `.imx` boot image or ELF file. Without a name it shows a list to choose from |
-| `prime backup [FILE]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data |
+| `prime backup [FILE] [--rust]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data. `--rust` uses `prime`'s own helper instead of the helper Linux (being tested) |
 | `prime restore FILE` | Writes such a backup back to the calculator |
 | `prime install [EXAMPLE \| FILE] [--ask]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET. Doesn't ask first, unless `--ask` |
+| `prime compare OLD NEW` | Compares two backup files and says whether they hold the same (being tested, for checking `--rust`). Needs no calculator |
 
 Install it once, from this folder:
 
@@ -260,14 +261,14 @@ cargo install --path tool
 
 Or run it without installing: `cd tool && cargo run --release -- backup`.
 
-Every command needs the calculator in recovery mode (black screen): use the
-tweezers as in step 2 above, or hold Esc while pressing RESET once a program of
-yours is in the flash. `prime` uses `uuu` like `cargo run` does, so on macOS it
-asks for your password. At the end of `backup`, `restore` and `install`,
-`prime` restarts the calculator and says what it sees. After Esc and RESET,
-the HP system (or the installed program) then starts by itself; after the
-tweezers, the screen stays black until you press RESET. The next command needs
-recovery mode again.
+Every command but `compare` needs the calculator in recovery mode (black
+screen): use the tweezers as in step 2 above, or hold Esc while pressing RESET
+once a program of yours is in the flash. `prime` uses `uuu` like `cargo run`
+does, so on macOS it asks for your password. At the end of `backup`, `restore`
+and `install`, `prime` restarts the calculator and says what it sees. After Esc
+and RESET, the HP system (or the installed program) then starts by itself;
+after the tweezers, the screen stays black until you press RESET. The next
+command needs recovery mode again.
 
 ### Backup
 
@@ -291,6 +292,71 @@ It takes about 10 minutes. The computer needs about 1.1 GB of free disk space
 while it runs.
 
 Make a backup once and keep it somewhere safe.
+
+### Backup with the Rust helper (being tested)
+
+`prime backup --rust` makes the same backup without the helper Linux. It
+starts `prime`'s own helper instead: a small program from this repository
+(`helper/`, made with this framework), which is built into `prime`. Like
+`prime flash`, it is loaded into RAM through recovery mode. It reads the flash
+raw, page by page, and sends the pages straight to the computer over USB, each
+block with a CRC-32. `prime` checks every block and puts the bytes of each page
+into the order the helper Linux's `nanddump` gives. So the file has the same
+format, and for the same flash contents the same data. Nothing is written to
+the calculator, and at the end the helper restarts it. No download is needed,
+and the computer needs only the space of the backup file.
+
+This is new and has not yet run on a calculator. Until it has, keep the
+backups made the usual way, and check a `--rust` backup against one of them:
+
+```sh
+prime backup usual.bin
+prime backup --rust rust.bin
+prime compare usual.bin rust.bin
+```
+
+`compare` reads only the two files and checks each against its SHA-256. It
+compares them block by block, counts the pages that differ in one or two bits
+only (normal for raw reads, see "Restore"), lists the blocks that differ
+beyond that, and ends with a verdict. If blocks differ, it ends with an error
+status. It also says whether both files carry the same chip ID, which the Rust
+helper reads from the processor's fuses itself. If the HP system ran between
+the two backups, it may have changed a few blocks.
+
+- **USB:** the helper shows up as a USB device of its own, `1209:0001`. That is
+  [pid.codes](https://pid.codes/1209/0001/)' shared test ID, used for now: fine
+  for testing at home, but not unique, so a released `prime` needs its own.
+  `prime` therefore also checks the device's name, `prime helper`, and leaves
+  any other device with that ID alone (it says so when it sees one).
+  Only loading the helper goes through `uuu` (and so through sudo on macOS);
+  then `prime` talks to the helper directly, with no sudo. The first time,
+  macOS may ask whether to allow the accessory to connect: click Allow. On
+  Linux, a normal user needs a udev rule for it, for example in
+  `/etc/udev/rules.d/70-hp-prime-g2.rules`:
+
+  ```
+  SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", TAG+="uaccess"
+  ```
+
+  Then run `sudo udevadm control --reload` and plug the calculator in again.
+- **Its screen:** the helper shows on the calculator what it is doing, and any
+  error. If something goes wrong, the screen says more than `prime` can.
+- **If it stops halfway:** the helper usually keeps running, and the same
+  command uses it again, with no recovery mode needed. Or press RESET for the
+  HP firmware.
+- **Only the G2's flash chip:** in which order the helper Linux gives the bytes
+  of a raw page depends on the chip: Linux picks its error correction by the
+  chip's needs. `prime` knows that order only for the G2's Hynix H27U4G8F2DTR
+  (ID `ad dc 90 95`, 4096 blocks of 64 pages of 2048 + 64 bytes). With any
+  other chip, `--rust` stops before it reads anything; use `prime backup`
+  without `--rust` there.
+- **After changing the helper:** `prime` carries the helper's boot image,
+  `helper/prime-helper.imx`, and only a rebuilt `prime` carries a new one.
+  After a change to `helper/`, `tool/protocol/` or the framework, run
+  `helper/build.sh`, then `cargo install --path tool` again. If the helper and
+  `prime` speak different protocol versions, `prime` stops and says which.
+  To try out a changed helper without reinstalling, see `PRIME_HELPER_IMAGE`
+  under "Settings".
 
 ### Restore
 
@@ -447,6 +513,7 @@ lines.
 | `PRIME_UUU` | Path to `uuu`, if it is not on the `PATH` |
 | `PRIME_SUDO` | `1`: run `uuu` with `sudo`; `0`: without. By default it uses `sudo` on macOS, unless you are root. On Linux, `uuu` without root needs udev rules: `uuu -udev` prints them |
 | `PRIME_CACHE` | Folder for the helper Linux and the temporary parts; default `~/.cache/hp-prime-g2` |
+| `PRIME_HELPER_IMAGE` | For `backup --rust`: an ELF file or `.imx` boot image of the Rust helper to start instead of the one built into `prime`, to try out a changed helper without reinstalling `prime` |
 
 If macOS reports a disk that is not readable while the helper Linux runs, click
 **Ignore**.
@@ -491,8 +558,10 @@ The green LED goes on as soon as the program starts, before the screen.
 | `macros/` | The `#[hp_prime_g2::main]` attribute |
 | `memory.x` | Memory layout, used by the linker script from `aarch32-rt` |
 | `tools/run.sh` | ELF to `.imx` boot image, then upload with `uuu` |
-| `tool/` | The `prime` program for the computer: flash, backup, restore, install |
+| `tool/` | The `prime` program for the computer: flash, backup, restore, install, compare |
 | `tool/mem32/` | A tiny register tool for the helper Linux, which `prime` carries |
+| `tool/protocol/` | What `prime` and the Rust helper say over USB, and the helper's command loop, tested on the computer |
+| `helper/` | The Rust helper for `prime backup --rust` (being tested), which `prime` carries as `prime-helper.imx` |
 
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
@@ -571,6 +640,15 @@ pressing RESET led to recovery mode, and the next program could be uploaded
 without tweezers. Since `prime` clears SRC_GPR9 and SRC_GPR10 before its
 restart (with `mem32`), a program installed after Esc and RESET starts right
 away, without RESET.
+
+`prime backup --rust` and `prime compare` were only tested on the computer so
+far. There, the helper's own command loop (from `tool/protocol`) runs behind a
+stand-in for USB and sends pages of the real backup; `prime` turned them into
+a backup whose data is the same, byte for byte. Blocks that can't be read,
+blocks damaged on the way, wrong answers, a helper of another version and a
+flash chip other than the G2's are reported. How `prime` queues, stops and
+restarts USB transfers was tested against stand-ins for the endpoints. The USB
+connection itself and the helper's drivers need the calculator.
 
 ## Sources and licenses
 

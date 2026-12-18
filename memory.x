@@ -6,7 +6,8 @@
 MEMORY {
     HEADER      (r)   : ORIGIN = 0x80000400, LENGTH = 0xC00
     DDR         (rwx) : ORIGIN = 0x80001000, LENGTH = 255M - 4K
-    /* Its own 1 MiB MMU section, mapped uncached for the LCD DMA. */
+    /* Its own 1 MiB MMU section, mapped uncached for DMA: the LCD's, and the
+       `.dma` section below. */
     FRAMEBUFFER (rw)  : ORIGIN = 0x8FF00000, LENGTH = 1M
 }
 
@@ -32,6 +33,16 @@ SECTIONS {
 
 SECTIONS {
     .framebuffer (NOLOAD) : { *(.framebuffer) } > FRAMEBUFFER
+    /* Buffers and descriptors that other DMA engines read and write (USB,
+       NAND), in the same uncached MiB: `#[unsafe(link_section = ".dma")]`.
+       Not part of the image; zeroed at the start (mmu::clear_dma), so a
+       static here must start as all zeros. No atomics in here. */
+    .dma (NOLOAD) : ALIGN(4096) {
+        __sdma = .;
+        *(.dma .dma.*)
+        . = ALIGN(64);
+        __edma = .;
+    } > FRAMEBUFFER
 } INSERT AFTER .uninit;
 
 /* Used by the boot data in src/boot.rs. */

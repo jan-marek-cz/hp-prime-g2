@@ -12,7 +12,7 @@ use crate::util::ask;
 use crate::uuu;
 
 /// The first bytes of an i.MX boot image: the IVT header (see `src/boot.rs`).
-const IVT_HEADER: [u8; 4] = [0xD1, 0x00, 0x20, 0x40];
+pub const IVT_HEADER: [u8; 4] = [0xD1, 0x00, 0x20, 0x40];
 
 pub fn run(args: &[String]) -> Result<()> {
     let program = match args {

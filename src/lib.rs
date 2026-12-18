@@ -34,6 +34,7 @@
 extern crate alloc;
 
 mod boot;
+mod exceptions;
 mod gpio;
 mod heap;
 mod i2c;
@@ -82,6 +83,8 @@ pub struct Board {
 fn start() -> ! {
     // Safety: first thing we do. Has to come before the first atomic operation.
     unsafe { mmu::enable(display::framebuffer_address()) };
+    // Safety: nothing has used `.dma` yet.
+    unsafe { mmu::clear_dma() };
 
     system::init();
     // The green LED is on from here on, see "Troubleshooting" in README.md.

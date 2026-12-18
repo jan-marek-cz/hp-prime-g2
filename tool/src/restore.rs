@@ -12,19 +12,16 @@
 //! the others. Other bad blocks are never touched; if one differs, it is
 //! reported.
 
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-
-use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::PathBuf;
 
 use crate::Result;
 use crate::format::{
-    Block, FCB_BLOCKS, Geometry, HEADER_SIZE, Header, block_list, compare_block, linux_bad,
+    Backup, Block, FCB_BLOCKS, Geometry, Header, block_list, compare_block, linux_bad,
     parse_block_list, plan_runs,
 };
 use crate::session::{IF_STUCK, RECOVERY_STEPS, RESTART_TIMEOUT, Session, report_restart};
-use crate::util::{ask, hex, mib};
+use crate::util::{ask, mib};
 use crate::uuu::{self, Mode, Script};
 
 struct Options {
@@ -68,57 +65,6 @@ fn options(args: &[String]) -> Result<Options> {
 
 const USAGE: &str =
     "usage: prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]";
-
-/// The backup file: header and access to its blocks.
-struct Backup {
-    file: File,
-    header: Header,
-}
-
-impl Backup {
-    fn open(path: &Path) -> Result<Backup> {
-        let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut bytes = vec![0; HEADER_SIZE];
-        file.read_exact(&mut bytes)
-            .map_err(|_| format!("{} is not a backup file", path.display()))?;
-        let header = Header::parse(&bytes)?;
-        let expected = (HEADER_SIZE as u64) + header.geometry.raw_size();
-        if file.metadata()?.len() != expected {
-            return Err(format!("{} is incomplete or too long", path.display()).into());
-        }
-        Ok(Backup { file, header })
-    }
-
-    /// Compare the data with the SHA-256 in the header.
-    fn check(&mut self) -> Result<()> {
-        self.file.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let n = self.file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
-        if hex(&hasher.finalize()) == self.header.sha256 {
-            Ok(())
-        } else {
-            Err("the backup file is damaged: its SHA-256 does not match".into())
-        }
-    }
-
-    /// `count` blocks from `first`.
-    fn blocks(&mut self, first: u32, count: u32) -> Result<Vec<u8>> {
-        let geometry = self.header.geometry;
-        let mut data = vec![0; geometry.raw_block() * count as usize];
-        self.file.seek(SeekFrom::Start(
-            HEADER_SIZE as u64 + geometry.raw_block() as u64 * first as u64,
-        ))?;
-        self.file.read_exact(&mut data)?;
-        Ok(data)
-    }
-}
 
 /// Compare what the calculator has now (in `parts`) with the backup.
 struct Comparison {

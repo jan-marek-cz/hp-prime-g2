@@ -9,6 +9,7 @@ use crate::helper::{self, Helper};
 use sha2::{Digest, Sha256};
 
 use crate::Result;
+use crate::usb;
 use crate::util::hex;
 use crate::uuu::{self, Mode, Script};
 
@@ -198,9 +199,10 @@ The calculator has to be in recovery mode (black screen):
 ";
 
 /// After a restart was sent: say what the calculator does now. Looks for
-/// recovery mode, which shows up on USB within a few seconds if it comes. On a
-/// real G2 it doesn't. The restart clears the way to recovery mode that Esc at
-/// the start takes (`RESTART_SH`), so the program in the flash starts instead;
+/// recovery mode, which shows up on USB within a few seconds if it comes, then
+/// for a helper that still runs (Linux or Rust). On a real G2 recovery mode
+/// doesn't come. The restart clears the way to recovery mode that Esc at the
+/// start takes (`RESTART_SH`), so the program in the flash starts instead;
 /// after the tweezers the screen stays black until RESET.
 pub fn report_restart() {
     report_restart_into("the HP system")
@@ -215,6 +217,8 @@ pub fn report_restart_into(program: &str) {
         );
     } else if uuu::connected().contains(&Mode::Helper) {
         println!("\n{NOT_RESTARTED}");
+    } else if usb::present() {
+        println!("\n{RUST_NOT_RESTARTED}");
     } else {
         println!(
             "\nThe calculator restarted: {program} should start by itself. If the\n\
@@ -234,6 +238,11 @@ const NOT_RESTARTED: &str = "\
 The calculator did not restart: the helper Linux still runs on it.
 `prime backup` and `prime restore` use it as it is. Press RESET on its
 back for the HP firmware.";
+
+const RUST_NOT_RESTARTED: &str = "\
+The calculator did not restart: the Rust helper still runs on it.
+`prime backup --rust` uses it as it is. Press RESET on its back for the
+HP firmware.";
 
 pub const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.
