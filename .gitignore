@@ -6,3 +6,6 @@
 
 # macOS folder settings
 .DS_Store
+
+# NAND backups written by `prime backup`
+hp-prime-backup*
