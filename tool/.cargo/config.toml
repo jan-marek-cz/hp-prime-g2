@@ -1,0 +1,4 @@
+# The programs in the folder above run on the calculator, this tool runs on
+# the computer: build it for the computer, not for the ARM target set there.
+[build]
+target = "host-tuple"

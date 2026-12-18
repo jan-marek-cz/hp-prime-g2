@@ -1,0 +1,65 @@
+//! `prime`: back up and restore the HP Prime G2's flash, and start programs
+//! on it. A front end for NXP's `uuu`, see README.md, "The prime tool".
+
+mod backup;
+mod flash;
+mod format;
+mod helper;
+mod restore;
+mod session;
+mod util;
+mod uuu;
+
+use std::env;
+use std::process::ExitCode;
+
+type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+
+const USAGE: &str = "\
+prime: back up and restore the HP Prime G2, and start programs on it
+
+  prime flash [EXAMPLE | FILE]
+      Build an example and start it from RAM, like `cargo run`. FILE is an
+      .imx boot image or an ELF file. Without either: choose from a list.
+
+  prime backup [FILE]
+      Copy the whole NAND flash (HP firmware and your data) into FILE,
+      hp-prime-backup-<date>.bin by default. Nothing is written to the
+      calculator.
+
+  prime restore FILE [--dry-run] [--yes] [--other-calculator]
+      Write the backup back: only the blocks that differ, after asking.
+      --dry-run only compares. --yes does not ask.
+
+The calculator has to be in recovery mode: press Esc in a program that was
+started with `prime flash` or `cargo run`, or use the tweezers (README.md).
+Needs NXP's uuu; on macOS it runs with sudo. backup and restore download a
+helper Linux (35 MiB) once, see README.md.
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let command = args.first().map(String::as_str);
+    let result = match command {
+        Some("flash") => flash::run(&args[1..]),
+        Some("backup") => backup::run(&args[1..]),
+        Some("restore") => restore::run(&args[1..]),
+        None | Some("help" | "-h" | "--help") => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown command `{other}`, see `prime help`").into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            if matches!(command, Some("backup" | "restore")) {
+                eprintln!(
+                    "If the helper Linux still runs on the calculator, press RESET on its back."
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}

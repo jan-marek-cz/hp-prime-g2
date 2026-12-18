@@ -1,0 +1,12 @@
+[package]
+name = "prime"
+version = "0.1.0"
+edition = "2024"
+description = "Back up and restore the HP Prime G2, and start programs on it"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+
+# Not part of the hp-prime-g2 workspace: this runs on the computer.
+[workspace]
