@@ -398,3 +398,8 @@ impl DrawTarget for Display {
         self.draw_iter(area.points().map(|point| Pixel(point, color)))
     }
 }
+
+/// Switch the backlight off, whoever owns the display. Before turning off.
+pub(crate) fn backlight_off() {
+    write(PWM7 + 0x0C, 0); // PWMSAR
+}

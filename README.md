@@ -10,9 +10,11 @@ program runs directly on the hardware, with no operating system. It gets:
 - the **touchscreen**: up to 5 fingers
 - the three **LEDs** on the top edge
 - a **heap** (64 MiB), so `alloc` (`Vec`, `String`, `Box`) works
-- **restart with Esc** into recovery mode, also by holding Esc while the
-  calculator starts, a **watchdog** that restarts a program that hangs, and a
-  **panic screen** that shows the error message
+- **off with Shift and then On** (a program can switch that off), and on
+  again with On;
+  **Esc held while the calculator starts** leads to recovery mode, for a
+  program in the flash; a **watchdog** that restarts a program that hangs,
+  and a **panic screen** that shows the error message
 - optionally **MicroPython**, to run Python programs (`--features python`)
 
 The program is loaded into RAM over USB. Nothing is written to the calculator's
@@ -55,14 +57,15 @@ completely different processor.
    On macOS this asks for your password: only root may take the USB device
    over from the system. The screen turns on after about a second.
 
-**The next upload does not need the tweezers.** Press **Esc** on the
-calculator first, then run `cargo run --release --example <name>`. Esc restarts
-the calculator into recovery mode, where it waits for the next upload. Press Esc
-*before* starting `cargo run`: while a program is running, the computer still
-sees the recovery-mode device, so `uuu` would not wait for the restart.
+**The next upload** needs recovery mode again: step 2 with the tweezers. Once
+a program made with this framework is in the flash (`prime install`, see "The
+prime tool"), there is a way without tweezers: hold **Esc**, press RESET, and
+keep holding Esc for two seconds. The program in the flash then goes to
+recovery mode instead of starting. This is not tried on a calculator yet.
 
-This keeps working until the calculator loses power or you press RESET. After
-that, step 2 is needed again.
+**Shift, then On** turns the calculator off, unless the program switched that
+off. **On** turns it on again, and the program in the flash starts (the HP
+system, or yours). An uploaded program is gone then: it only lived in RAM.
 
 ## Examples
 
@@ -147,9 +150,10 @@ everything over in `board`:
 | `touch` | `touch::Touch` | `changed()`: the fingers, each with an `id` and a `position` |
 | `leds` | `leds::Leds` | `set(Led::Red, true)`, `toggle(led)`, `is_on(led)` |
 
-`hp_prime_g2::system` has `restart()`, `restart_into_recovery()`,
-`restarts_into_recovery()`, `set_esc_restarts(bool)`,
-`set_watchdog_timeout(seconds)` and `feed_watchdog()`. `display::Canvas` is a
+`hp_prime_g2::system` has `power_off()`, `set_shift_on_turns_off(bool)`,
+`shift_on_turns_off()`, `on_key_down()`, `restart()`, `restart_into_recovery()`,
+`restarts_into_recovery()`, `set_watchdog_timeout(seconds)` and
+`feed_watchdog()`. `display::Canvas` is a
 picture in RAM: draw on it, then `display.show(&canvas).await` copies it to the
 screen between two frames, so nothing flickers.
 
@@ -192,17 +196,23 @@ and `tools/run.sh`. Put the program in `src/main.rs` and run `cargo run --releas
   the watchdog restart the calculator, because it looks like a hang. For long
   calculations call `system::feed_watchdog()` now and then, or raise the limit
   with `system::set_watchdog_timeout(seconds)` (the `calculator` sets 60 s).
-- **Esc is taken.** Pressing Esc restarts into recovery mode, for the next
-  upload. A program that needs Esc can switch this off with
-  `system::set_esc_restarts(false)`; then only a hang or panic leads back.
-- **Holding Esc while the calculator starts** also leads to recovery mode,
-  in every program; no program can switch that off. It matters for a program
-  stored in the flash, which starts by itself after RESET: hold Esc, press
-  RESET, and keep holding Esc for two seconds. The screen stays black and the
-  calculator waits for an upload, without tweezers. See "Recovery mode from
-  the flash" below: this is not tried on a calculator yet.
-- **A panic** shows a red screen with the message. Esc restarts into recovery
-  mode from there.
+- **Shift, then On turns the calculator off**: press Shift and then On within
+  two seconds, or hold Shift and press On. The power goes once On is let go.
+  That is the default. A program that needs Shift and On for itself calls
+  `system::set_shift_on_turns_off(false)` (`showcase` shows where) and reads
+  On with `system::on_key_down()`: On is not part of the keypad. It can still
+  turn off with `system::power_off()`. **On always turns the calculator on**:
+  when it is off, no program runs. See "Turning off" below.
+- **Holding Esc while the calculator starts** leads to recovery mode, in every
+  program. It matters for a program stored in the flash, which starts by
+  itself after RESET or On: hold Esc, press RESET, and keep holding Esc for two
+  seconds. The screen stays black and the calculator waits for an upload,
+  without tweezers. See "Recovery mode from the flash" below: this is not
+  tried on a calculator yet. Once the program runs, Esc is a key like any
+  other.
+- No program can switch Esc at the start off.
+- **A panic** shows a red screen with the message, until RESET or Shift and
+  then On. There Shift and On always work, since the program has stopped.
 - **Floats** are fast: the CPU has a floating-point unit. For `sin`, `sqrt` and
   the like use the [`libm`](https://docs.rs/libm) crate (`no_std` has no `f64::sin`).
 - Everything is lost on restart. There is no file system.
@@ -243,13 +253,13 @@ cargo install --path tool
 
 Or run it without installing: `cd tool && cargo run --release -- backup`.
 
-Every command needs the calculator in recovery mode (black screen): press Esc
-in a running program, or use the tweezers as in step 2 above. `prime` uses `uuu`
-like `cargo run` does, so on macOS it asks for your password. At the end of
-`backup`, `restore` and `install`, `prime` restarts the calculator and says what
-it sees.
-On a real G2 it did not come back in recovery mode, so the next command needs
-the tweezers again. If the screen stays dark, press RESET for the HP firmware.
+Every command needs the calculator in recovery mode (black screen): use the
+tweezers as in step 2 above, or hold Esc while pressing RESET once a program of
+yours is in the flash. `prime` uses `uuu` like `cargo run` does, so on macOS it
+asks for your password. At the end of `backup`, `restore` and `install`,
+`prime` restarts the calculator and says what it sees. On a real G2 the screen
+then stays black: press RESET, and the HP system (or the installed program)
+starts. The next command needs recovery mode again.
 
 ### Backup
 
@@ -402,9 +412,11 @@ before reading anything if the kernel log says a table was written.
 
 The helper Linux has no `reboot` command. To restart, `prime` asks the kernel
 directly (`echo b > /proc/sysrq-trigger`). That uses the same watchdog reset as
-Esc in a program, so it was expected to come back in recovery mode. On a real
-G2 it did not, and why is not known yet. So when `prime` needs recovery mode
-again in the middle of a restore, it asks for the tweezers and waits.
+the framework's restart, which came back in recovery mode on a real G2. After
+the helper Linux it doesn't: the screen stays black and nothing shows up on
+USB until RESET. Why is not known yet; Lefony OS saw the same after running
+its own USB driver. So when `prime` needs recovery mode again in the middle of
+a restore, it asks for the tweezers and waits.
 
 ### Settings
 
@@ -427,12 +439,11 @@ again: it writes the blocks that still differ.
 
 | What you see | Likely cause |
 |---|---|
-| `uuu` keeps waiting | The calculator is not in recovery mode: press Esc, or do step 2 again |
+| `uuu` keeps waiting | The calculator is not in recovery mode: do step 2 again |
 | `detach kernel driver failure (-3)` | `uuu` was started without `sudo` on macOS. `cargo run` does this for you |
-| `LIBUSB_ERROR_TIMEOUT` | Esc was pressed after `cargo run` started: press Esc, then run it again |
 | Green LED off, screen dark | The program did not start: check the upload output |
 | The program freezes, and after 5 s the screen goes dark | A task ran too long without `.await`; the watchdog restarted the calculator into recovery mode. See the rules above |
-| Red screen | A panic. The message says where. Esc restarts |
+| Red screen | A panic. The message says where. RESET, or Shift and then On |
 | "Touchscreen: ..." | The touch chip did not answer; the framework tries again every second |
 
 The green LED goes on as soon as the program starts, before the screen.
@@ -447,7 +458,7 @@ The green LED goes on as soon as the program starts, before the screen.
 | `src/heap.rs` | The 64 MiB heap for `alloc` |
 | `src/interrupts.rs` | GICv2 interrupt controller |
 | `src/time.rs` | Embassy time driver on the GPT1 timer, 1 MHz |
-| `src/system.rs` | Watchdog, restart into recovery mode, Esc |
+| `src/system.rs` | Watchdog, restart into recovery mode, Esc at the start, Shift and On |
 | `src/panic.rs` | The red panic screen |
 | `src/display.rs` | Display controller, panel, backlight; `Display` and `Canvas` |
 | `src/keypad.rs` | Key matrix and key names |
@@ -474,8 +485,8 @@ instead of the flash. The Prime has no card slot, so the boot ROM falls back to
 recovery mode. RESET clears both registers, and the program in the flash starts
 again.
 
-Esc, the panic screen and Esc held at the start all use this. A hang still
-restarts the program in the flash.
+Esc held at the start uses this. A hang still restarts the program in the
+flash.
 
 This is not tried on a calculator yet. Lefony OS tried the same registers with
 another value and got a black screen with no USB, every time. Their system ran
@@ -484,17 +495,34 @@ come back in recovery mode after its restart either. Programs made with this
 framework leave USB alone. If it doesn't work, RESET starts the program again,
 and the tweezers still lead to recovery mode.
 
+### Turning off
+
+The On key is not part of the keypad. It goes to the processor's power button
+input (SNVS), where `system` reads it, and to the power chip (PF1550). Off
+works like Linux's `snvs_poweroff`: the processor stops asking the power chip
+for power (SNVS_LPCR: DP_EN and TOP). Before that, the power chip is told to go
+fully off then rather than to standby, and to come on again with On, with the
+settings Lefony OS uses on a G2 (PWRCTRL1 and PWRCTRL3, see `src/pmic.rs`). On
+then starts the calculator like RESET: from the flash.
+
+This works on a real G2 (2026-12-18, with `hello`). If the power doesn't go off
+within two seconds, the program restarts instead. If it goes off and On doesn't bring it back, try
+RESET, holding On for ten seconds, or plugging in the USB cable.
+
 ## Status
 
 The drivers come from the `hello-embassy` project next to this one, where the
 screen, keys, touchscreen, LEDs and Esc were tested on a real G2 on 2026-12-17.
 The framework and its examples have so far been tested in a simulation of the
-hardware on a Mac, which runs this code unchanged: all examples, Esc, and the
-watchdog. For `python` the simulation uses MicroPython compiled for the Mac; the
+hardware on a Mac, which runs this code unchanged: all examples, Shift and
+On, and the watchdog. For `python` the simulation uses MicroPython compiled for the Mac; the
 parts that only exist on the calculator (MicroPython compiled for the Cortex-A7,
 its assembly code for exceptions) were only checked by reading the machine
 code. Nothing has run on a real calculator yet. Starting from the flash was
 simulated too: Esc held at the start, Esc later, a hang, and a short bounce.
+Shift and On: Shift and then On, Shift held, On alone, On too late, On held
+since the start, while Python runs, and switched off by the program and on
+again.
 
 The `prime` tool was tested with a stand-in for `uuu` that runs its scripts
 against a simulated flash chip, and its `uuu` scripts were checked with the
@@ -511,9 +539,11 @@ calculator, but not into recovery mode.
 `prime install` was tested against the simulated flash, loaded with the first
 80 blocks of that real backup: install, install again, another program over it,
 `restore` back to the HP firmware, a damaged boot table, and a spare boot
-program in another format. Every page it wrote decodes
-without errors in a separate decoder written for the test. It has not run on a
-real calculator yet.
+program in another format. Every page it wrote decodes without errors in a
+separate decoder written for the test. On a real G2, `prime install hello`
+wrote block 12 and read it back; as after `restore`, the screen then stayed
+black until RESET. After RESET, `hello` started from the flash, and Shift and
+then On turned the calculator off; On turned it on again.
 
 ## Sources and licenses
 

@@ -1,23 +1,29 @@
-//! Restarting, the watchdog and the Esc key.
+//! Turning off, restarting, the watchdog.
 //!
-//! **Esc restarts the calculator into recovery mode**, ready for the next
-//! upload, in every program, unless the program turns that off with
-//! [`set_esc_restarts`]. **Holding Esc while the calculator starts** does the
-//! same for a program in the flash, and no program can turn that off: it is the
-//! way back to the computer without tweezers.
+//! - **Shift and then On turns the calculator off**: press Shift, then On, or
+//!   hold Shift and press On. On turns it on again, and the program in the
+//!   flash starts, as after RESET. See [`power_off`]. A program that wants
+//!   Shift and On for itself switches this off with
+//!   [`set_shift_on_turns_off`]`(false)`, and reads On with [`on_key_down`]. On
+//!   always turns the calculator on: then no program runs yet.
+//! - **Holding Esc while the calculator starts** leads to recovery mode, ready
+//!   for the next upload, when a program made with this crate is in the flash:
+//!   the way back to the computer without tweezers. No program can switch this
+//!   off. Otherwise Esc is a key like any other.
 //!
 //! The watchdog restarts the calculator when a task runs for 5 seconds without
 //! an `.await`. A program that needs longer can raise the limit with
 //! [`set_watchdog_timeout`].
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 
 use critical_section::Mutex;
-use embassy_time::{Duration, Timer, block_for};
+use embassy_time::{Duration, Instant, Timer, block_for};
 
-use crate::keypad;
-use crate::mmio::{SRC, WDOG1, WDOG2, WDOG3, modify, read, write, write16};
+use crate::display;
+use crate::keypad::{self, Key};
+use crate::mmio::{SNVS, SRC, WDOG1, WDOG2, WDOG3, modify, read, write, write16};
 use crate::pmic;
 
 pub use crate::pmic::Error as PowerError;
@@ -57,9 +63,6 @@ const FLAGS: u16 = 1 << 5 // active low: leave the external reset pin alone
     | SOFTWARE_RESET
     | 1 << 2; // enable, can't be undone
 
-static ESC_RESTARTS: AtomicBool = AtomicBool::new(true);
-/// Set when Esc restarts are switched on: the next restart needs a new press.
-static ESC_REARMED: AtomicBool = AtomicBool::new(false);
 /// The watchdog control register, see `control_value`.
 static CONTROL: AtomicU16 = AtomicU16::new(control_value(5));
 static LCD_POWER: Mutex<Cell<Option<PowerError>>> = Mutex::new(Cell::new(None));
@@ -100,7 +103,7 @@ pub fn restart() -> ! {
 }
 
 /// Restart the calculator into recovery mode, also when the program was started
-/// from the flash. Esc does this.
+/// from the flash. Esc held at the start does this.
 pub fn restart_into_recovery() -> ! {
     if !restarts_into_recovery() {
         write(GPR9, SD_CARD);
@@ -127,30 +130,120 @@ pub fn restarts_into_recovery() -> bool {
 /// Go to recovery mode if Esc is down while a program in the flash starts.
 /// Called once at startup, before anything that could hang.
 pub(crate) fn check_esc_at_start() {
-    // After an upload nothing changes: there, Esc only counts once it was
-    // released, see `supervise`.
+    // After an upload, the program came from recovery mode: nothing to do.
     if restarts_into_recovery() {
         return;
     }
     // Contacts bounce: two scans in a row.
-    if keypad::esc_down() {
+    if keypad::key_down(Key::Esc) {
         block_for(Duration::from_millis(10));
-        if keypad::esc_down() {
+        if keypad::key_down(Key::Esc) {
             restart_into_recovery();
         }
     }
 }
 
-/// Whether pressing Esc restarts the calculator. On by default. When switched
-/// on, a press that is still going on does not count.
-pub fn set_esc_restarts(on: bool) {
-    ESC_RESTARTS.store(on, Relaxed);
-    ESC_REARMED.store(true, Relaxed);
+// Turning off
+//
+// The On key is not part of the keypad. It reaches the processor's power button
+// input (SNVS), which shows it in SNVS_HPSR, and the power chip. Turning off
+// works like Linux's `snvs_poweroff`: the processor stops asking the power chip
+// for power (SNVS_LPCR: DP_EN and TOP). The power chip is set up first so that it
+// then goes fully off, and so that On turns it on again, as Lefony OS does on a
+// G2 (see `pmic`). After that the calculator starts like after RESET. This works
+// on a real G2.
+
+const SNVS_HPSR: usize = SNVS + 0x14;
+/// In HPSR: whether the On key is down.
+const ON_KEY: u32 = 1 << 6;
+const SNVS_LPCR: usize = SNVS + 0x38;
+/// In LPCR: "dumb" power chip mode (DP_EN), and turn off power (TOP).
+const TURN_OFF: u32 = 1 << 5 | 1 << 6;
+/// How long after Shift the On key still turns off.
+const AFTER_SHIFT: Duration = Duration::from_secs(2);
+
+static SHIFT_ON_TURNS_OFF: AtomicBool = AtomicBool::new(true);
+static OFF_KEYS: Mutex<RefCell<OffKeys>> = Mutex::new(RefCell::new(OffKeys::NEW));
+
+/// Watches for Shift and then On.
+struct OffKeys {
+    /// When Shift was last seen down.
+    shift_at: Option<Instant>,
+    /// Starts as `true`: an On press that is already going on doesn't count.
+    on_was_down: bool,
 }
 
-/// See [`set_esc_restarts`].
-pub fn esc_restarts() -> bool {
-    ESC_RESTARTS.load(Relaxed)
+impl OffKeys {
+    const NEW: OffKeys = OffKeys {
+        shift_at: None,
+        on_was_down: true,
+    };
+}
+
+/// Whether Shift and then On turns the calculator off. On by default. A
+/// program that needs Shift and On for itself switches it off; it can still
+/// call [`power_off`] itself. When switched on, a press of On that is still
+/// going on doesn't count. On the panic screen it always works.
+pub fn set_shift_on_turns_off(on: bool) {
+    critical_section::with(|cs| {
+        SHIFT_ON_TURNS_OFF.store(on, Relaxed);
+        *OFF_KEYS.borrow_ref_mut(cs) = OffKeys::NEW;
+    });
+}
+
+/// See [`set_shift_on_turns_off`].
+pub fn shift_on_turns_off() -> bool {
+    SHIFT_ON_TURNS_OFF.load(Relaxed)
+}
+
+/// Whether the On key is down right now. It is not part of the keypad, so
+/// [`crate::keypad::Keypad`] doesn't report it.
+pub fn on_key_down() -> bool {
+    read(SNVS_HPSR) & ON_KEY != 0
+}
+
+/// Turn off if Shift and then On were pressed, and the program didn't switch
+/// that off. The framework calls this about every 10 ms, also while Python
+/// runs.
+pub(crate) fn check_off_keys() {
+    if shift_on_turns_off() && off_keys_pressed() {
+        power_off();
+    }
+}
+
+/// Look at Shift and On: whether On was just pressed, at most two seconds after
+/// Shift.
+pub(crate) fn off_keys_pressed() -> bool {
+    let now = Instant::now();
+    critical_section::with(|cs| {
+        let mut keys = OFF_KEYS.borrow_ref_mut(cs);
+        if keypad::key_down(Key::Shift) {
+            keys.shift_at = Some(now);
+        }
+        let on = on_key_down();
+        let pressed = on && !keys.on_was_down;
+        keys.on_was_down = on;
+        pressed && keys.shift_at.is_some_and(|at| now - at <= AFTER_SHIFT)
+    })
+}
+
+/// Turn the calculator off. On turns it on again, and then the program in the
+/// flash starts. A program that was uploaded is gone then: it only lived in
+/// RAM. Shift and then On does this, see [`set_shift_on_turns_off`].
+pub fn power_off() -> ! {
+    aarch32_cpu::interrupt::disable();
+    display::backlight_off();
+    // The press that turned it off must not turn it on again.
+    while on_key_down() {
+        feed_watchdog();
+        block_for(Duration::from_millis(10));
+    }
+    let _ = pmic::prepare_power_off();
+    modify(SNVS_LPCR, 0, TURN_OFF);
+    // The power is gone within milliseconds. Should it stay on, start again
+    // rather than sit there with a dark screen.
+    block_for(Duration::from_secs(2));
+    restart()
 }
 
 /// How long a task may run without an `.await` before the watchdog restarts
@@ -182,27 +275,13 @@ pub(crate) fn set_lcd_power(result: Result<(), pmic::Error>) {
     critical_section::with(|cs| LCD_POWER.borrow(cs).set(result.err()));
 }
 
-/// Feeds the watchdog as long as the executor runs, and restarts on Esc.
+/// Feeds the watchdog as long as the executor runs, and turns the calculator
+/// off on Shift and then On.
 #[embassy_executor::task]
 pub(crate) async fn supervise() {
-    // Esc being down at the start only counts after it was released.
-    let mut released = false;
-    let mut down_for = 0;
     loop {
         Timer::after_millis(10).await;
         feed_watchdog();
-        if ESC_REARMED.swap(false, Relaxed) {
-            released = false;
-        }
-        if !keypad::esc_down() {
-            released = true;
-            down_for = 0;
-        } else if released {
-            // Contacts bounce: only two scans in a row count.
-            down_for += 1;
-            if down_for >= 2 && ESC_RESTARTS.load(Relaxed) {
-                restart_into_recovery();
-            }
-        }
+        check_off_keys();
     }
 }

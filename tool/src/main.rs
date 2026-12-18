@@ -40,8 +40,8 @@ prime: back up and restore the HP Prime G2, and start programs on it
       RESET the calculator starts it by itself. Make a backup first:
       `prime restore BACKUP` brings the HP system back.
 
-The calculator has to be in recovery mode: press Esc in a program that was
-started with `prime flash` or `cargo run`, or use the tweezers (README.md).
+The calculator has to be in recovery mode: use the tweezers (README.md), or,
+with a program from `prime install` in the flash, hold Esc while pressing RESET.
 Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install
 download a helper Linux (35 MiB) once, see README.md.
 ";

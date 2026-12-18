@@ -208,8 +208,7 @@ impl Script {
         self.line(format!("FBK[-t {LONG}]: ucmd {command}"))
     }
 
-    /// Restart the calculator. It comes back in recovery mode, like after Esc
-    /// in a program. See `RESTART_SH`.
+    /// Restart the calculator. See `RESTART_SH`.
     pub fn restart(&mut self) -> &mut Script {
         self.line("FBK: acmd sh /tmp/restart.sh".into())
     }
@@ -292,9 +291,10 @@ if [ -n "$3" ]; then
 fi
 "#;
 
-/// Restart through the watchdog, the same reset as Esc in a program: the
-/// calculator comes back in recovery mode. The helper Linux has no `reboot`
-/// command. Its command server (`ufb`) answers an `acmd` 50 ms after starting
+/// Restart through the watchdog. The framework's restart, the same reset, comes
+/// back in recovery mode; after the helper Linux, a real G2 doesn't: its screen
+/// stays black until RESET, and why is not known. The helper Linux has no
+/// `reboot` command. Its command server (`ufb`) answers an `acmd` 50 ms after starting
 /// it, and fails it if it has already ended; the pause makes sure that the
 /// answer gets to uuu before the USB connection goes away.
 const RESTART_SH: &str = r#"# Written by `prime`. Usage: sh restart.sh

@@ -179,8 +179,8 @@ Keys in the editor
  Shift Enter or Run  run the program
  Bar at the bottom   symbols, Tab: 4 spaces
 
-While the program runs, Esc stops it. Esc at any
-other time restarts the calculator, and the
+While the program runs, Esc stops it. Shift,
+then On turns the calculator off, and the
 program is lost: it only lives in RAM.
 
 Help: back";

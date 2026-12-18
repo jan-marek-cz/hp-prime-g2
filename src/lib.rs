@@ -22,7 +22,9 @@
 //! for [`embassy_time`], the interrupts, a heap for `alloc` and the screen.
 //!
 //! Also running in the background, for every program:
-//! - **Esc** restarts the calculator, see [`system`].
+//! - **Shift, then On** turns the calculator off (a program can switch that
+//!   off), and **Esc held while it starts** leads to recovery mode, see
+//!   [`system`].
 //! - A watchdog restarts the calculator if the program hangs for 5 seconds,
 //!   that is, if a task runs that long without an `.await`.
 //! - A panic shows its message on a red screen.

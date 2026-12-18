@@ -15,6 +15,7 @@ pub const WDOG1: usize = 0x020B_C000;
 pub const WDOG2: usize = 0x020C_0000;
 pub const CCM: usize = 0x020C_4000;
 pub const ANATOP: usize = 0x020C_8000;
+pub const SNVS: usize = 0x020C_C000;
 pub const SRC: usize = 0x020D_8000;
 pub const IOMUXC: usize = 0x020E_0000;
 pub const I2C1: usize = 0x021A_0000;

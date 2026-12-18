@@ -1,5 +1,5 @@
-//! Shows the panic message on the screen until Esc is pressed. If the screen is
-//! not up yet, at least the green LED stays on.
+//! Shows the panic message on the screen, until RESET or Shift and then On. If
+//! the screen is not up yet, at least the green LED stays on.
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
@@ -13,7 +13,7 @@ use embedded_graphics::{
 };
 use heapless::String;
 
-use crate::{display::Display, keypad, system};
+use crate::{display::Display, system};
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
@@ -25,7 +25,7 @@ fn panic(info: &PanicInfo) -> ! {
             out: &mut message,
             column: 0
         },
-        "{info}\n\nEsc: restart into recovery mode"
+        "{info}\n\nShift, then On: turn off"
     );
 
     // Safety: interrupts are off and we never return, so nobody else draws.
@@ -38,11 +38,15 @@ fn panic(info: &PanicInfo) -> ! {
     )
     .draw(&mut display);
 
-    while !keypad::esc_down() {
+    // The program has stopped: Shift and On turn off even if it had switched
+    // that off.
+    loop {
         system::feed_watchdog();
-        block_for(Duration::from_millis(20));
+        if system::off_keys_pressed() {
+            system::power_off();
+        }
+        block_for(Duration::from_millis(10));
     }
-    system::restart_into_recovery()
 }
 
 /// Breaks lines at the width of the screen.
