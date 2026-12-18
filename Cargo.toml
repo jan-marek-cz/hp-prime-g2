@@ -49,6 +49,8 @@ required-features = ["python"]
 
 [workspace]
 members = ["macros"]
+# The `prime` tool runs on the computer, it has its own workspace.
+exclude = ["tool"]
 
 [profile.dev]
 opt-level = 1

@@ -213,6 +213,97 @@ program and passes on what it prints. Esc stops a running Python program with
 `KeyboardInterrupt`, instead of restarting. Python has `math` and `gc`, but no
 files, `time` or `random`; `import` finds only these built-in modules.
 
+## The prime tool
+
+`tool/` holds `prime`, a small program for the computer:
+
+| Command | What it does |
+|---|---|
+| `prime flash [EXAMPLE \| FILE]` | Builds an example and starts it, like `cargo run`. Or starts a finished `.imx` boot image or ELF file. Without a name it shows a list to choose from |
+| `prime backup [FILE]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data |
+| `prime restore FILE` | Writes such a backup back to the calculator |
+
+Install it once, from this folder:
+
+```sh
+cargo install --path tool
+```
+
+Or run it without installing: `cd tool && cargo run --release -- backup`.
+
+Every command needs the calculator in recovery mode (black screen): press Esc
+in a running program, or use the tweezers as in step 2 above. `prime` uses `uuu`
+like `cargo run` does, so on macOS it asks for your password. After `backup`
+and `restore`, the calculator restarts into recovery mode again. Press RESET
+for the HP firmware.
+
+### Backup
+
+The boot ROM can load programs into RAM but cannot read the flash. So `backup`
+and `restore` first start a small helper Linux on the calculator. It comes from
+the [prinux](https://github.com/zephray/prinux) project by Wenting Zhang (release
+v0.1). `prime` downloads it once (35 MiB) into `~/.cache/hp-prime-g2` and checks
+it against fixed SHA-256 sums. The helper reads the flash with `nanddump`, and
+`uuu` copies it to the computer in parts of 32 MiB, each checked with SHA-256.
+
+```sh
+prime backup
+```
+
+This writes `hp-prime-backup-<date>-<time>.bin`, 528 MiB in size. It holds the
+4096 blocks of 128 KiB, plus the 64 spare bytes of each 2 KiB page, exactly as
+they are on the chip: with no error correction applied, bad blocks included. The
+first 4 KiB are a text header: `head -c 4096 FILE` shows the date, the sizes,
+the SHA-256 of the data and the chip's ID. Nothing is written to the calculator.
+The computer needs about 1.1 GB of free disk space while it runs.
+
+Make a backup once and keep it somewhere safe.
+
+### Restore
+
+Try it with `--dry-run` first:
+
+```sh
+prime restore hp-prime-backup-2026-12-18-1430.bin --dry-run
+```
+
+This reads the flash again and compares it with the backup, block by block. It
+lists the blocks that differ, and writes nothing. Right after a backup, it should
+find no differences. Without `--dry-run`, it then asks. If you type `yes`, it
+erases and writes only the blocks that differ, then reads them back to check.
+
+- **Another calculator:** a backup from another calculator is refused, because
+  the chip ID differs and the backup holds that calculator's data.
+  `--other-calculator` allows it.
+- **One or two changed bits** in a page are normal for flash memory. The
+  firmware's error correction fixes them, so the restore leaves such pages alone.
+- **Stuck blocks:** the helper Linux will not erase a block that is marked bad.
+  The restore lists such blocks as "stay as they are". On a healthy calculator,
+  these are only the blocks that came bad from the factory, and they are bad in
+  the backup too.
+
+### Why not prinux's own backup script
+
+prinux comes with its own `backup_nand.uu`, but it starts Linux with a device
+tree that contains `nand-on-flash-bbt`. With it, Linux writes a bad-block table
+into the last blocks of the flash, over HP's data, before the backup even
+starts. `prime` instead uses `imx6ull-14x14-prime-nobbt.dtb` from the same
+release, which differs only in that one line. As a second check, `prime` stops
+before reading anything if the kernel log says a table was written.
+
+### Settings
+
+| Variable | |
+|---|---|
+| `PRIME_UUU` | Path to `uuu`, if it is not on the `PATH` |
+| `PRIME_SUDO` | `1`: run `uuu` with `sudo`; `0`: without. By default it uses `sudo` on macOS, unless you are root. On Linux, `uuu` without root needs udev rules: `uuu -udev` prints them |
+| `PRIME_CACHE` | Folder for the helper Linux and the temporary parts; default `~/.cache/hp-prime-g2` |
+
+If macOS reports a disk that is not readable while the helper Linux runs, click
+**Ignore**. If something goes wrong halfway, press RESET on the calculator and
+run the command again. A restore that was interrupted can simply be run again:
+it writes the blocks that still differ.
+
 ## Troubleshooting
 
 | What you see | Likely cause |
@@ -248,6 +339,7 @@ The green LED goes on as soon as the program starts, before the screen.
 | `macros/` | The `#[hp_prime_g2::main]` attribute |
 | `memory.x` | Memory layout, used by the linker script from `aarch32-rt` |
 | `tools/run.sh` | ELF to `.imx` boot image, then upload with `uuu` |
+| `tool/` | The `prime` program for the computer: flash, backup, restore |
 
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
@@ -262,6 +354,11 @@ watchdog. For `python` the simulation uses MicroPython compiled for the Mac; the
 parts that only exist on the calculator (MicroPython compiled for the Cortex-A7,
 its assembly code for exceptions) were only checked by reading the machine
 code. Nothing has run on a real calculator yet.
+
+The `prime` tool was tested with a stand-in for `uuu` that runs its scripts
+against a simulated flash chip, and its `uuu` scripts were checked with the
+real `uuu -dry`. Its `flash` command creates the same images as `tools/run.sh`.
+It has not yet run against a real calculator.
 
 ## Sources and licenses
 
