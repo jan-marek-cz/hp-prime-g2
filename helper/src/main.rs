@@ -26,7 +26,8 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use hp_prime_g2::leds::{Led, Leds};
 use hp_prime_g2::{Board, Spawner, system};
 use prime_protocol::device::{
-    Buffers, Done, Event, Finish, Kind, Link, LinkError, NandError, REPLY_LEN, RawNand, Ui, serve,
+    Buffers, Done, Event, Finish, Kind, Link, LinkError, NandError, REPLY_LEN, RawNand, Ui, Wait,
+    serve,
 };
 use prime_protocol::{Geometry, Info, Status, VERSION};
 
@@ -194,8 +195,8 @@ async fn main(_spawner: Spawner, board: Board) {
 struct Paced(usb::Usb);
 
 impl Link for Paced {
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
-        let result = self.0.receive(buf).await;
+    async fn receive(&mut self, buf: &mut [u8], wait: Wait) -> Result<usize, LinkError> {
+        let result = self.0.receive(buf, wait).await;
         if result.is_err() {
             Timer::after(RETRY).await;
         }
@@ -210,8 +211,8 @@ impl Link for Paced {
         result
     }
 
-    async fn send(&mut self, data: &[u8]) -> Result<(), LinkError> {
-        self.0.send(data).await
+    async fn send(&mut self, data: &[u8], wait: Wait) -> Result<(), LinkError> {
+        self.0.send(data, wait).await
     }
 }
 

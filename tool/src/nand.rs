@@ -1,4 +1,5 @@
-//! The page formats of the NAND, for `prime install`.
+//! The page formats of the NAND, and the boot ROM's tables, for `prime
+//! install` and `prime restore --rust`.
 //!
 //! One 2112-byte page has three views:
 //!
@@ -17,7 +18,7 @@
 //! against HP's spare boot program on the calculator first.
 
 use crate::Result;
-use crate::format::Geometry;
+use crate::format::{FCB_BLOCKS, Geometry};
 
 /// Bits are numbered from the lowest bit of the first byte on, as the BCH
 /// engine and Linux count them.
@@ -371,6 +372,109 @@ impl Fcb {
             layout,
         })
     }
+
+    /// Where the DBBT's search area starts: a block, one of 4-7, and the page
+    /// in it with the header. The table has to be in the same block.
+    pub fn dbbt_place(&self, geometry: &Geometry) -> Result<(u32, u32)> {
+        let per_block = geometry.pages_per_block();
+        let (block, page) = (self.dbbt_page / per_block, self.dbbt_page % per_block);
+        if !(FCB_BLOCKS.end..TABLE_BLOCKS).contains(&block) || page + DBBT_TABLE >= per_block {
+            return Err("the boot table points to an unexpected place for the DBBT".into());
+        }
+        Ok((block, page))
+    }
+
+    /// The blocks of the boot program (0) or its spare copy (1), as the
+    /// boot table gives them.
+    pub fn firmware_blocks(&self, which: usize, geometry: &Geometry) -> std::ops::Range<u32> {
+        let per_block = geometry.pages_per_block();
+        let (first, pages) = self.firmware[which];
+        first / per_block..(first + pages).div_ceil(per_block)
+    }
+
+    /// Whether a boot program with this first page (data, decoded) is HP's:
+    /// it fills exactly the pages the boot table gives it. None: it is none
+    /// that the boot ROM could start.
+    pub fn is_hps(&self, first_page: &[u8], geometry: &Geometry) -> Option<bool> {
+        let length = boot_length(first_page)?;
+        Some(length.div_ceil(geometry.page_size as usize) == self.firmware[0].1 as usize)
+    }
+}
+
+/// Page `page` of `data` (whole pages in Linux's raw view), as it is on the
+/// chip.
+pub fn physical_page(geometry: &Geometry, data: &[u8], page: u32) -> Vec<u8> {
+    let raw_page = geometry.raw_page();
+    LINUX.physical_from_raw(
+        &data[page as usize * raw_page..][..raw_page],
+        geometry.page_size as usize,
+    )
+}
+
+/// The boot table (FCB) in `data`, blocks 0-3 in Linux's raw view. Like the
+/// boot ROM: the first copy that reads.
+pub fn boot_table(geometry: &Geometry, data: &[u8]) -> Result<Fcb> {
+    let mut fcb = Err("no copy".into());
+    for copy in FCB_BLOCKS {
+        let page = copy * geometry.pages_per_block();
+        fcb = Fcb::parse(&physical_page(geometry, data, page), geometry);
+        if fcb.is_ok() {
+            break;
+        }
+    }
+    fcb.map_err(|e| format!("the boot table in blocks 0-3 can't be read: {e}").into())
+}
+
+/// The bad blocks in one copy of the DBBT, whose header is page `page` of
+/// `block` (a block in Linux's raw view).
+pub fn bad_blocks(fcb: &Fcb, geometry: &Geometry, block: &[u8], page: u32) -> Result<Vec<u32>> {
+    let data = |page| fcb.layout.decode(&physical_page(geometry, block, page));
+    dbbt_bad_blocks(&data(page), &data(page + DBBT_TABLE))
+}
+
+/// The table of a DBBT comes this many pages after its header.
+const DBBT_TABLE: u32 = 4;
+
+/// The boot ROM's tables are in the blocks before this one: the FCB in 0-3,
+/// the list of bad blocks (DBBT) in 4-7, four copies of each.
+pub const TABLE_BLOCKS: u32 = 8;
+
+/// What the boot ROM's tables say.
+#[derive(Debug)]
+pub struct Tables {
+    pub fcb: Fcb,
+    /// The bad blocks, sorted: what any copy of the DBBT lists. They are read
+    /// without their ECC here, so that a flipped bit could hide a block from
+    /// one copy, but hardly from all.
+    pub bad: Vec<u32>,
+}
+
+impl Tables {
+    /// From `data`, blocks 0 to [`TABLE_BLOCKS`] - 1 in Linux's raw view.
+    pub fn read(geometry: &Geometry, data: &[u8]) -> Result<Tables> {
+        let fcb = boot_table(geometry, data)?;
+        let (first, page) = fcb.dbbt_place(geometry)?;
+        let mut bad = Vec::new();
+        let mut read = Err("no copy".into());
+        for copy in data
+            .chunks(geometry.raw_block())
+            .take(TABLE_BLOCKS as usize)
+            .skip(first as usize)
+        {
+            match bad_blocks(&fcb, geometry, copy, page) {
+                Ok(blocks) => {
+                    bad.extend(blocks);
+                    read = Ok(());
+                }
+                Err(e) if read.is_err() => read = Err(e),
+                Err(_) => {}
+            }
+        }
+        read?;
+        bad.sort_unstable();
+        bad.dedup();
+        Ok(Tables { fcb, bad })
+    }
 }
 
 /// Which data bit lies on physical byte `page_size`, the bad block marker:
@@ -504,18 +608,40 @@ pub fn encode_firmware(fcb: &Fcb, image: &[u8], geometry: &Geometry) -> Result<(
     Ok((first_page / per_block, raw))
 }
 
+/// A small NAND as HP's firmware leaves it, for the tests of `install` and
+/// `restore`: [`BLOCKS`] blocks with the boot ROM's tables, a boot program of
+/// a few blocks in HP's page format and its spare copy, some data, and a
+/// block that came bad from the factory.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub mod testing {
+    use std::io::Cursor;
+    use std::sync::OnceLock;
 
-    const G: Geometry = Geometry {
+    use prime_protocol::fake::FakeChip;
+
+    use super::*;
+    use crate::format::{Backup, Header};
+
+    pub const BLOCKS: u32 = 32;
+
+    pub const G: Geometry = Geometry {
         page_size: 2048,
         oob_size: 64,
         block_size: 128 * 1024,
-        blocks: 4096,
+        blocks: BLOCKS,
     };
 
-    fn layout() -> FirmwareLayout {
+    /// The boot program: blocks 12-15, and its spare copy: block 20.
+    pub const FIRMWARE: [(u32, u32); 2] = [(768, 200), (1280, 10)];
+
+    /// The block that the factory marked bad. The DBBT lists it.
+    pub const BAD: u32 = 25;
+
+    /// The chip ID in [`backup`], and of the calculator in `rust_helper`'s
+    /// tests.
+    pub const CHIP_ID: &str = "0123456789ABCDEF";
+
+    pub fn layout() -> FirmwareLayout {
         FirmwareLayout {
             metadata: 36,
             chunk: 512,
@@ -527,7 +653,7 @@ mod tests {
         }
     }
 
-    fn noise(len: usize, seed: u32) -> Vec<u8> {
+    pub fn noise(len: usize, seed: u32) -> Vec<u8> {
         let mut x = seed;
         (0..len)
             .map(|_| {
@@ -537,6 +663,274 @@ mod tests {
                 x as u8
             })
             .collect()
+    }
+
+    /// A block, in Linux's raw view, with these physical pages from page
+    /// `first` on; the others are erased.
+    fn block(pages: &[(usize, Vec<u8>)]) -> Vec<u8> {
+        let mut raw = vec![0xFF; G.raw_block()];
+        for (n, physical) in pages {
+            raw[n * 2112..][..2112].copy_from_slice(&LINUX.raw_from_physical(physical, 2048));
+        }
+        raw
+    }
+
+    /// A block of the boot table (FCB), as HP wrote it, with these boot
+    /// programs. The ECC bytes are missing.
+    pub fn boot_table_block(firmware: [(u32, u32); 2]) -> Vec<u8> {
+        boot_table_with_list_at(256, firmware)
+    }
+
+    /// The same, with the list of bad blocks from page `dbbt_page` on.
+    pub fn boot_table_with_list_at(dbbt_page: u32, firmware: [(u32, u32); 2]) -> Vec<u8> {
+        let mut fcb = [0u8; 2 * FCB_CHUNK];
+        let mut put = |at: usize, value: u32| fcb[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        put(4, u32::from_le_bytes(*b"FCB "));
+        for (at, value) in [
+            (8, 0x0100_0000),
+            (20, 2048),
+            (24, 2112),
+            (28, 64),
+            (44, 2),
+            (48, 512),
+            (52, 512),
+            (56, 2),
+            (60, 36),
+            (64, 3),
+            (104, firmware[0].0),
+            (108, firmware[1].0),
+            (112, firmware[0].1),
+            (116, firmware[1].1),
+            (120, dbbt_page),
+            (124, 1992),
+            (128, 4),
+            (132, 2048),
+            (136, 0),
+            (172, 0),
+            (176, 34),
+        ] {
+            put(at, value);
+        }
+        let sum: u32 = fcb[4..].iter().map(|&b| b as u32).sum();
+        fcb[..4].copy_from_slice(&(!sum).to_le_bytes());
+        let mut page = vec![0; 2112];
+        for (k, chunk) in fcb.chunks(FCB_CHUNK).enumerate() {
+            let at = FCB_METADATA + k * (FCB_CHUNK + FCB_PARITY);
+            page[at..at + FCB_CHUNK].copy_from_slice(chunk);
+        }
+        block(&[(0, page)])
+    }
+
+    /// A block with one copy of the list of bad blocks (DBBT).
+    pub fn bad_block_list(bad: &[u32]) -> Vec<u8> {
+        let mut header = vec![0; 2048];
+        header[4..8].copy_from_slice(b"DBBT");
+        header[8..12].copy_from_slice(&[0, 0, 0, 1]);
+        header[16] = 1;
+        let mut table = vec![0; 2048];
+        table[4] = bad.len() as u8;
+        for (entry, block) in table[8..].chunks_mut(4).zip(bad) {
+            entry.copy_from_slice(&block.to_le_bytes());
+        }
+        let encode = |data: &[u8]| layout().encode(data, 2112);
+        block(&[(0, encode(&header)), (4, encode(&table))])
+    }
+
+    /// A boot program of `pages` pages, as [`firmware_image`] makes one.
+    pub fn program(pages: usize, seed: u32) -> Vec<u8> {
+        let mut image = noise(pages * 2048, seed);
+        image[..0x400].fill(0xFF);
+        let mut put = |at: usize, value: u32| {
+            image[IVT_OFFSET + at..][..4].copy_from_slice(&value.to_le_bytes())
+        };
+        put(0, 0x4020_00D1);
+        put(0x10, 0x8000_0420);
+        put(0x14, 0x8000_0400);
+        put(0x20, 0x8000_0000);
+        put(0x24, (pages * 2048) as u32);
+        image
+    }
+
+    /// The blocks of `program`, in Linux's raw view, as `install` writes
+    /// them to the boot program's place.
+    pub fn installed(program: &[u8]) -> Vec<u8> {
+        encoded(FIRMWARE, program)
+    }
+
+    fn encoded(firmware: [(u32, u32); 2], program: &[u8]) -> Vec<u8> {
+        let fcb = Fcb {
+            firmware,
+            dbbt_page: 256,
+            layout: layout(),
+        };
+        encode_firmware(&fcb, program, &G).unwrap().1
+    }
+
+    /// Made-up data in a block's first `pages` pages, as HP's file system
+    /// leaves it: the other pages are erased.
+    pub fn data_block(pages: usize, seed: u32) -> Vec<u8> {
+        let mut raw = noise(pages * 2112, seed);
+        for page in raw.chunks_mut(2112) {
+            page[2048] = 0xFF;
+        }
+        raw.resize(G.raw_block(), 0xFF);
+        raw
+    }
+
+    /// The whole NAND, in Linux's raw view, as a backup holds it.
+    pub fn nand() -> Vec<u8> {
+        static NAND: OnceLock<Vec<u8>> = OnceLock::new();
+        NAND.get_or_init(|| {
+            let mut raw = vec![0xFF; G.raw_size() as usize];
+            let mut set = |first: u32, data: &[u8]| set_block(&mut raw, first, data);
+            for n in 0..4 {
+                set(n, &boot_table_block(FIRMWARE));
+                set(4 + n, &bad_block_list(&[BAD]));
+            }
+            set(12, &installed(&program(200, 1)));
+            let [boot, spare] = FIRMWARE;
+            set(20, &encoded([spare, boot], &program(10, 2)));
+            for (n, pages) in [(16, 64), (17, 64), (18, 14), (26, 64), (30, 1)] {
+                set(n, &data_block(pages, n));
+            }
+            let mut bad = vec![0xFF; G.raw_block()];
+            bad[..2 * 2112].fill(0);
+            set(BAD, &bad);
+            raw
+        })
+        .clone()
+    }
+
+    /// Puts whole blocks into a NAND in Linux's raw view, from `first` on.
+    pub fn set_block(raw: &mut [u8], first: u32, data: &[u8]) {
+        raw[first as usize * G.raw_block()..][..data.len()].copy_from_slice(data);
+    }
+
+    /// Block `n` of a NAND in Linux's raw view.
+    pub fn get_block(raw: &[u8], n: u32) -> &[u8] {
+        &raw[n as usize * G.raw_block()..][..G.raw_block()]
+    }
+
+    /// The calculator's chip with `raw` in its first blocks. It is as large
+    /// as the G2's: the helper knows the chip by its ID.
+    pub fn chip(raw: &[u8]) -> FakeChip {
+        let mut chip = FakeChip::new();
+        for (n, page) in raw.chunks(2112).enumerate() {
+            if page.iter().any(|&b| b != 0xFF) {
+                chip.set_page(n as u32, &LINUX.physical_from_raw(page, 2048));
+            }
+        }
+        chip.mark_factory_bad(BAD);
+        chip
+    }
+
+    /// What is in the chip's first blocks now, in Linux's raw view.
+    pub fn on_chip(chip: &FakeChip) -> Vec<u8> {
+        (0..BLOCKS * 64)
+            .flat_map(|n| LINUX.raw_from_physical(&chip.page(n), 2048))
+            .collect()
+    }
+
+    /// A backup of `raw`.
+    pub fn backup(raw: &[u8]) -> Backup<Cursor<Vec<u8>>> {
+        let header = Header {
+            geometry: G,
+            created: "2026-12-19 12:00 UTC".into(),
+            soc_uid: Some(CHIP_ID.into()),
+            sha256: String::new(),
+            notes: vec![],
+        };
+        let file = [header.to_bytes(), raw.to_vec()].concat();
+        Backup::new(Cursor::new(file), header)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{layout, noise};
+    use super::*;
+
+    const G: Geometry = Geometry {
+        page_size: 2048,
+        oob_size: 64,
+        block_size: 128 * 1024,
+        blocks: 4096,
+    };
+
+    /// The model's tables, and one thing wrong at a time.
+    #[test]
+    fn tables() {
+        use super::testing::{
+            BAD, FIRMWARE, G, bad_block_list, boot_table_block, boot_table_with_list_at, nand,
+            set_block,
+        };
+        let read = |raw: &[u8]| Tables::read(&G, &raw[..8 * G.raw_block()]);
+        let raw = nand();
+        let tables = read(&raw).unwrap();
+        assert_eq!(tables.fcb.firmware, FIRMWARE);
+        assert_eq!(tables.fcb.firmware_blocks(0, &G), 12..16);
+        assert_eq!(tables.fcb.firmware_blocks(1, &G), 20..21);
+        assert_eq!(tables.fcb.dbbt_place(&G).unwrap(), (4, 0));
+        assert_eq!(tables.bad, [BAD]);
+
+        // Copies that don't read are passed over.
+        let erased = vec![0xFF; G.raw_block()];
+        let mut some = raw.clone();
+        for n in [0, 1, 2, 4, 5, 7] {
+            set_block(&mut some, n, &erased);
+        }
+        assert_eq!(read(&some).unwrap().bad, [BAD]);
+        // What any copy of the list names counts, once, and in order.
+        let mut lists = raw.clone();
+        set_block(&mut lists, 5, &bad_block_list(&[30, BAD]));
+        set_block(&mut lists, 7, &bad_block_list(&[7]));
+        assert_eq!(read(&lists).unwrap().bad, [7, BAD, 30]);
+
+        let error = |raw: &[u8]| read(raw).unwrap_err().to_string();
+        let mut none = raw.clone();
+        for n in 0..4 {
+            set_block(&mut none, n, &erased);
+        }
+        assert_eq!(
+            error(&none),
+            "the boot table in blocks 0-3 can't be read: block 0 holds no boot table (FCB) of \
+             the known kind"
+        );
+        let mut none = raw.clone();
+        for n in 4..8 {
+            set_block(&mut none, n, &erased);
+        }
+        assert!(error(&none).contains("(DBBT)"), "{}", error(&none));
+
+        // The list starts in one of blocks 4-7, the table in the same block.
+        let list_at = |page| {
+            let mut raw = raw.clone();
+            set_block(&mut raw, 0, &boot_table_with_list_at(page, FIRMWARE));
+            set_block(&mut raw, 5, &bad_block_list(&[9]));
+            raw
+        };
+        assert_eq!(read(&list_at(5 * 64)).unwrap().bad, [9, BAD]);
+        assert_eq!(read(&list_at(6 * 64)).unwrap().bad, [BAD]);
+        for page in [0, 3 * 64, 4 * 64 + 60, 4 * 64 + 63, 8 * 64, u32::MAX] {
+            assert_eq!(
+                error(&list_at(page)),
+                "the boot table points to an unexpected place for the DBBT",
+                "{page}"
+            );
+        }
+        let last = error(&list_at(4 * 64 + 59));
+        assert!(last.starts_with("no list of bad blocks"), "{last}");
+
+        // HP's program fills what the boot table gives it, others don't.
+        let page = |raw: &[u8], n| tables.fcb.layout.decode(&physical_page(&G, raw, n));
+        assert_eq!(tables.fcb.is_hps(&page(&raw, 768), &G), Some(true));
+        assert_eq!(tables.fcb.is_hps(&page(&raw, 1280), &G), Some(false));
+        assert_eq!(tables.fcb.is_hps(&page(&raw, 1024), &G), None);
+        let shorter = boot_table_block([(768, 199), FIRMWARE[1]]);
+        let mut other = raw.clone();
+        set_block(&mut other, 0, &shorter);
+        let fcb = read(&other).unwrap().fcb;
+        assert_eq!(fcb.is_hps(&page(&raw, 768), &G), Some(false));
     }
 
     #[test]
@@ -682,6 +1076,17 @@ mod tests {
         };
         let bad = dbbt_bad_blocks(&data(&mut file, 256), &data(&mut file, 260)).unwrap();
         assert_eq!(bad, [1215, 1664, 3159, 3592]);
+        // The same from all copies of both tables.
+        let mut first = vec![0; TABLE_BLOCKS as usize * G.raw_block()];
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        file.read_exact(&mut first).unwrap();
+        let tables = Tables::read(&G, &first).unwrap();
+        assert_eq!((tables.fcb.firmware, tables.bad), (fcb.firmware, bad));
+        for copy in 4..8 {
+            let block = &first[copy * G.raw_block()..][..G.raw_block()];
+            let bad = bad_blocks(&fcb, &G, block, 0).unwrap();
+            assert_eq!(bad, [1215, 1664, 3159, 3592], "copy {copy}");
+        }
         for (first, count) in fcb.firmware {
             for n in first..first + count {
                 let raw = page(&mut file, n);

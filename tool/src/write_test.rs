@@ -25,11 +25,12 @@ use prime_protocol::{
 };
 
 use crate::Result;
-use crate::format::{block_list, parse_block_list};
+use crate::format::{block_list, consecutive, parse_block_list};
 use crate::rust_helper::{
-    self, Advice, NandRefused, ReadFailed, RustHelper, Transport, status_text,
+    self, Advice, NandRefused, ReadFailed, RustHelper, Transport, failure, status_text,
 };
 use crate::session::RECOVERY_STEPS;
+use crate::util::{plural, times, wrapped};
 use crate::uuu;
 
 const USAGE: &str = "usage: prime write-test BLOCKS --check-only, or prime write-test BLOCK";
@@ -58,9 +59,7 @@ run the same command.";
 /// block (`main` adds it, in place of `rust_helper::AFTER_ERROR`). Not RESET:
 /// an earlier run may have left the test pattern in the block, and the same
 /// command is what erases it.
-pub const AFTER_ERROR: &str = "\
-Run the same command again. If the helper no longer runs on the calculator
-(its screen says so), put the calculator into recovery mode first.";
+pub const AFTER_ERROR: &str = rust_helper::SAME_COMMAND;
 
 pub fn run(args: &[String]) -> Result<()> {
     // Nothing was started yet: no advice about the helper.
@@ -135,7 +134,7 @@ fn check<T: Transport>(
     }
     writeln!(out, "\nThe helper's check of each block:")?;
     let (mut good, mut marked, mut fcb, mut other) = (vec![], vec![], vec![], vec![]);
-    for (first, count) in consecutive(blocks) {
+    for (first, count) in consecutive(blocks, u32::MAX) {
         for result in helper.check_blocks(first, count)? {
             writeln!(out, "  block {:>4}: {}", result.block, describe(&result))?;
             match result.status {
@@ -165,18 +164,6 @@ fn check<T: Transport>(
         helper.nand_status()
     )?;
     Ok(())
-}
-
-/// Sorted blocks as runs of consecutive ones: first and count.
-fn consecutive(blocks: &[u32]) -> Vec<(u32, u32)> {
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for &block in blocks {
-        match runs.last_mut() {
-            Some((first, count)) if *first + *count == block => *count += 1,
-            _ => runs.push((block, 1)),
-        }
-    }
-    runs
 }
 
 /// A block's marks and what the helper makes of them.
@@ -212,42 +199,6 @@ fn write_and_erase<T: Transport>(
             text.into()
         }
     })
-}
-
-/// `text` as `main` prints an error (after "Error: "), in a terminal of 80
-/// columns: a line too wide for it is broken at spaces, and goes on
-/// indented as it was, 2 more if it was indented.
-fn wrapped(text: &str) -> String {
-    const WIDTH: usize = 80;
-    let mut wrapped = String::new();
-    let mut width = WIDTH - "Error: ".len();
-    for (n, line) in text.split('\n').enumerate() {
-        if n > 0 {
-            wrapped.push('\n');
-        }
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let more = if indent > 0 { indent + 2 } else { 0 };
-        let mut column = 0;
-        for (i, word) in line[indent..].split(' ').enumerate() {
-            let len = word.chars().count();
-            if i == 0 {
-                wrapped.push_str(&line[..indent]);
-                column = indent;
-            } else if column + 1 + len > width {
-                wrapped.push('\n');
-                wrapped.push_str(&" ".repeat(more));
-                column = more;
-                width = WIDTH;
-            } else {
-                wrapped.push(' ');
-                column += 1;
-            }
-            wrapped.push_str(word);
-            column += len;
-        }
-        width = WIDTH;
-    }
-    wrapped
 }
 
 /// [`write_and_erase`], its errors as they come.
@@ -704,15 +655,6 @@ fn differences(found: &[u8], expected: &[u8], g: NandGeometry) -> Option<String>
     ))
 }
 
-/// "1 byte", "2 bytes".
-fn plural(n: usize, what: &str) -> String {
-    if n == 1 {
-        format!("1 {what}")
-    } else {
-        format!("{n} {what}s")
-    }
-}
-
 /// The raw pages of `block`, in the order they are on the chip.
 fn read_block<T: Transport>(helper: &mut RustHelper<T>, block: u32) -> Result<Vec<u8>> {
     let mut pages = Vec::new();
@@ -739,43 +681,6 @@ fn done(result: &BlockResult) -> String {
         result.nand_status,
         times(result.erases)
     )
-}
-
-/// A block that failed, in words.
-fn failure(result: &BlockResult) -> String {
-    let mut details = Vec::new();
-    if let Some(page) = result.page {
-        details.push(format!("page {page}"));
-    }
-    // The chip's status wherever it was asked, 0x00 too.
-    let asked = matches!(
-        result.status,
-        Status::EraseFailed | Status::ProgramFailed | Status::VerifyFailed | Status::WriteProtect
-    );
-    if asked || result.nand_status != 0 {
-        details.push(format!("NAND status {:#04x}", result.nand_status));
-    }
-    if result.error != 0 {
-        details.push(format!("the helper's NAND error {}", result.error));
-    }
-    details.push(format!(
-        "erased {} since the helper started",
-        times(result.erases)
-    ));
-    let what = if result.status == Status::MarkedBad && result.bits & RESULT_UNREADABLE != 0 {
-        "page 0 or 1 could not be read for the bad-block mark".to_owned()
-    } else {
-        status_text(result.status)
-    };
-    format!("{what} ({})", details.join(", "))
-}
-
-/// "once", "2 times".
-fn times(n: u8) -> String {
-    match n {
-        1 => "once".to_owned(),
-        n => format!("{n} times"),
-    }
 }
 
 /// The error for a block the helper could not erase or write. `pattern`:
@@ -810,26 +715,13 @@ fn stopped(block: u32, doing: &str, result: &BlockResult, pattern: bool) -> Box<
 mod tests {
     use std::mem;
 
+    use prime_protocol::Info;
     use prime_protocol::fake::{FakeChip, G2_BAD, Op};
-    use prime_protocol::{Info, VERSION};
 
     use super::*;
-    use crate::rust_helper::testing::{Chip, TestLink, calculator_with};
-    use crate::rust_helper::{HELPER_BUILD, Origin};
-
-    /// What the helper reports on a Prime G2.
-    fn info() -> Info {
-        Info {
-            version: VERSION,
-            nand_id: [0xad, 0xdc, 0x90, 0x95, 0x56, 0, 0, 0],
-            geometry: FakeChip::new().geometry,
-            nand_status: 0x60,
-            ocotp_cfg0: 0x89AB_CDEF,
-            ocotp_cfg1: 0x0123_4567,
-            build: HELPER_BUILD,
-            ..Info::default()
-        }
-    }
+    use crate::rust_helper::Origin;
+    use crate::rust_helper::testing::{Chip, TestLink, calculator_with, g2_info as info};
+    use crate::util::testing::{args, flat, narrow};
 
     type Helper = RustHelper<TestLink>;
 
@@ -879,10 +771,6 @@ mod tests {
         ops.extend((0..PATTERN_PAGES as u32).map(|n| Op::Program(page(n))));
         ops.push(Op::Erase(BLOCK));
         ops
-    }
-
-    fn args(text: &str) -> Vec<String> {
-        text.split_whitespace().map(str::to_owned).collect()
     }
 
     #[test]
@@ -981,19 +869,6 @@ mod tests {
         )
     }
 
-    /// No line wider than a terminal of 80 columns.
-    fn narrow(text: &str) {
-        for line in text.lines() {
-            assert!(line.chars().count() <= 80, "{line}\n{text}");
-        }
-    }
-
-    /// `text` on one line, its spaces and line breaks one space each: for
-    /// what [`wrapped`] may break.
-    fn flat(text: &str) -> String {
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
     /// Before the write: a NAND that is not the one test A found stops the
     /// tests; an error of the connection says to run the same command.
     #[test]
@@ -1049,39 +924,6 @@ mod tests {
     }
 
     #[test]
-    fn wrapping() {
-        let narrow_enough = "first line\n  an item\nlast line";
-        assert_eq!(wrapped(narrow_enough), narrow_enough);
-        // The first line comes after "Error: ": 73 columns.
-        let fits = format!("{} {}", "a".repeat(70), "bb");
-        assert_eq!(wrapped(&fits), fits);
-        let first = format!("{} {}", "a".repeat(71), "bb");
-        assert_eq!(wrapped(&first), format!("{}\nbb", "a".repeat(71)));
-        // The others have 80.
-        let second = format!("x\n{} {}", "a".repeat(77), "bb");
-        assert_eq!(wrapped(&second), second);
-        let second = format!("x\n{} {}", "a".repeat(78), "bb");
-        assert_eq!(wrapped(&second), format!("x\n{}\nbb", "a".repeat(78)));
-        // 2 + 60 + 1 + 18 columns: too many.
-        let item = format!("start\n  {} {} end", "c".repeat(60), "d".repeat(18));
-        assert_eq!(
-            wrapped(&item),
-            format!("start\n  {}\n    {} end", "c".repeat(60), "d".repeat(18))
-        );
-        // A word too long for a line stays whole, on a line of its own.
-        let long = format!("x\nshort {} short", "e".repeat(90));
-        assert_eq!(
-            wrapped(&long),
-            format!("x\nshort\n{}\nshort", "e".repeat(90))
-        );
-        // Spaces as they were, where no line breaks.
-        assert_eq!(wrapped("a  b \n"), "a  b \n");
-        for text in [first, item, long] {
-            assert_eq!(flat(&wrapped(&text)), flat(&text));
-        }
-    }
-
-    #[test]
     fn test_b() {
         let ran = with_helper(FakeChip::g2(), |helper, out| {
             write_and_erase(helper, BLOCK, out)
@@ -1118,14 +960,6 @@ mod tests {
         let mut other = data.clone();
         other[at] = 0;
         assert_eq!(foreign(&other, &data), Some(at));
-    }
-
-    #[test]
-    fn runs_of_blocks() {
-        assert_eq!(
-            consecutive(&[0, 1, 2, 3, 1215, 1664, 1665, 4095]),
-            [(0, 4), (1215, 1), (1664, 2), (4095, 1)]
-        );
     }
 
     /// Test B takes a block that the backups show empty and test A good:

@@ -10,6 +10,7 @@ mod install;
 mod nand;
 mod restore;
 mod rust_helper;
+mod rust_write;
 mod session;
 mod tree;
 mod usb;
@@ -36,16 +37,20 @@ prime: back up and restore the HP Prime G2, and start programs on it
       helper Linux. Being tested; check its backup with `prime compare`.
 
   prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]
+                [--rust [--only BLOCKS] [--skip BLOCKS]]
       Write the backup back: only the blocks that differ, after asking. That
       includes the boot ROM's table in blocks 0-3. --dry-run only compares.
       --yes does not ask. --rewrite 0-3 writes those blocks even if they are
-      the same.
+      the same. --rust: with prime's own helper, which does not write blocks
+      0-3 yet. Being tested. With it, --only 12-13 looks at no other blocks,
+      and --skip leaves some as they are.
 
-  prime install [EXAMPLE | FILE] [--ask]
+  prime install [EXAMPLE | FILE] [--ask] [--rust]
       Put a program into the flash, in place of HP's boot program: after
       RESET the calculator starts it by itself. Make a backup first:
       `prime restore BACKUP` brings the HP system back. Writes without
-      asking; --ask asks first.
+      asking; --ask asks first. --rust: with prime's own helper. Being
+      tested.
 
   prime compare OLD NEW
       Compare two backup files block by block, allowing for the odd flipped
@@ -59,9 +64,9 @@ prime: back up and restore the HP Prime G2, and start programs on it
 
 The calculator has to be in recovery mode: use the tweezers (README.md), or,
 with a program from `prime install` in the flash, hold Esc while pressing RESET.
-Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install
-download a helper Linux (35 MiB) once, see README.md. The Rust helper of
-`backup --rust` is built into prime. It needs no sudo, only uuu does; on
+Needs NXP's uuu; on macOS it runs with sudo. Without --rust, backup, restore
+and install download a helper Linux (35 MiB) once, see README.md. The Rust
+helper of --rust is built into prime. It needs no sudo, only uuu does; on
 Linux it needs a udev rule for its USB ID 1209:0001 (for now pid.codes'
 shared ID for tests), see README.md.
 ";
@@ -145,6 +150,10 @@ fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String 
         } else {
             (!advice).then_some(rust_helper::AFTER_ERROR)
         }
+    } else if matches!(command, Some("restore" | "install")) && has("--rust") {
+        // From the helper's start on, their errors are advice. Before that,
+        // nothing was done on the calculator.
+        None
     } else if matches!(command, Some("backup" | "restore" | "install")) {
         Some(
             "If the helper Linux still runs on the calculator, the same command\n\

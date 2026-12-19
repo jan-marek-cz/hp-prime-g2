@@ -240,8 +240,8 @@ The calculator did not restart: the helper Linux still runs on it.
 back: the calculator then starts the program in its flash.";
 
 const RUST_NOT_RESTARTED: &str = "\
-The calculator did not restart: the Rust helper still runs on it.
-`prime backup --rust` uses it as it is. Press RESET on its back: the
+The calculator did not restart: the Rust helper still runs on it, and the
+commands with --rust use it as it is. Press RESET on its back: the
 calculator then starts the program in its flash.";
 
 pub const IF_STUCK: &str = "\

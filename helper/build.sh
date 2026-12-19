@@ -16,10 +16,13 @@
 #
 # The build starts from nothing, in a folder of its own: cargo tells changed
 # files by their times only, so a build that reuses older output could miss
-# a file put back with an older time.
+# a file put back with an older time. CARGO_BUILD_BUILD_DIR: all of it there,
+# whatever a cargo config says (build.build-dir), as in tool/install.sh.
 #
 # Needs the target once: rustup target add armv7a-none-eabihf
 set -e
+# A CDPATH could take the cd below to another folder of the same name.
+unset CDPATH
 cd "$(dirname "$0")/.."
 
 if command -v sha256sum > /dev/null; then
@@ -31,7 +34,8 @@ hash=$(sh helper/sources.sh)
 
 dir=target/prime-helper-image
 rm -rf "$dir"
-PRIME_HELPER_SOURCES="$hash" cargo build --release -p prime-helper --target-dir "$dir"
+PRIME_HELPER_SOURCES="$hash" CARGO_BUILD_BUILD_DIR="$dir" \
+    cargo build --release -p prime-helper --target-dir "$dir"
 elf=$dir/armv7a-none-eabihf/release/prime-helper
 tools/run.sh --no-upload "$elf"
 # The build can change Cargo.lock, and a file can change meanwhile: then the

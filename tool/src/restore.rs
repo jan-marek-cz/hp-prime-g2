@@ -1,5 +1,8 @@
 //! `prime restore`: write a backup back, but only the blocks that changed.
 //!
+//! With the helper Linux, as follows; `rust.rs` does it with the Rust helper
+//! (`--rust`).
+//!
 //! 1. Check the backup file (its SHA-256).
 //! 2. Start the helper Linux and copy the NAND as it is now.
 //! 3. Compare block by block. Show what differs and ask.
@@ -11,6 +14,8 @@
 //! Linux starts (see `Session::start_scrubbing`); then they are written like
 //! the others. Other bad blocks are never touched; if one differs, it is
 //! reported.
+
+mod rust;
 
 use std::fs;
 use std::path::PathBuf;
@@ -24,6 +29,7 @@ use crate::session::{IF_STUCK, RECOVERY_STEPS, RESTART_TIMEOUT, Session, report_
 use crate::util::{ask, mib};
 use crate::uuu::{self, Mode, Script};
 
+#[derive(Default)]
 struct Options {
     file: PathBuf,
     dry_run: bool,
@@ -31,26 +37,27 @@ struct Options {
     other_calculator: bool,
     /// Blocks to write even if they are the same as in the backup.
     rewrite: Vec<u32>,
+    /// With the Rust helper instead of the helper Linux.
+    rust: bool,
+    /// Only with `rust`: look at no other blocks than these.
+    only: Option<Vec<u32>>,
+    /// Only with `rust`: leave these blocks as they are.
+    skip: Vec<u32>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
-    let mut options = Options {
-        file: PathBuf::new(),
-        dry_run: false,
-        yes: false,
-        other_calculator: false,
-        rewrite: Vec::new(),
-    };
+    let mut options = Options::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        let mut list = || parse_block_list(args.next().ok_or(USAGE)?);
         match arg.as_str() {
             "--dry-run" => options.dry_run = true,
             "--yes" => options.yes = true,
             "--other-calculator" => options.other_calculator = true,
-            "--rewrite" => {
-                let list = args.next().ok_or(USAGE)?;
-                options.rewrite = parse_block_list(list)?;
-            }
+            "--rewrite" => options.rewrite = list()?,
+            "--rust" => options.rust = true,
+            "--only" => options.only = Some(list()?),
+            "--skip" => options.skip = list()?,
             file if !file.starts_with('-') && options.file.as_os_str().is_empty() => {
                 options.file = file.into()
             }
@@ -60,11 +67,59 @@ fn options(args: &[String]) -> Result<Options> {
     if options.file.as_os_str().is_empty() {
         return Err(USAGE.into());
     }
+    if options.rust {
+        options.check_rust()?;
+    } else if options.only.is_some() || !options.skip.is_empty() {
+        return Err("--only and --skip work only with the Rust helper: add --rust".into());
+    }
     Ok(options)
 }
 
-const USAGE: &str =
-    "usage: prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]";
+impl Options {
+    /// What the Rust helper's way does not do, and what makes no sense.
+    fn check_rust(&self) -> Result<()> {
+        let only = self.only.as_deref().unwrap_or_default();
+        for (option, blocks) in [("--rewrite", &self.rewrite[..]), ("--only", only)] {
+            if blocks.iter().any(|block| FCB_BLOCKS.contains(block)) {
+                return Err(format!(
+                    "{option}: blocks 0-3 hold the boot ROM's table, which the Rust helper\n\
+                     does not write yet. `prime restore` without --rust does."
+                )
+                .into());
+            }
+        }
+        let outside = |block: &&u32| self.only.is_some() && !only.contains(block);
+        if let Some(block) = self.rewrite.iter().find(outside) {
+            return Err(format!("--rewrite: block {block} is not in --only").into());
+        }
+        if let Some(block) = self.rewrite.iter().find(|block| self.skip.contains(block)) {
+            return Err(format!("block {block} is both in --rewrite and in --skip").into());
+        }
+        Ok(())
+    }
+
+    /// The blocks given must be on the NAND.
+    fn check_blocks(&self, geometry: &Geometry) -> Result<()> {
+        let only = self.only.as_deref().unwrap_or_default();
+        for (option, blocks) in [
+            ("--rewrite", &self.rewrite[..]),
+            ("--only", only),
+            ("--skip", &self.skip),
+        ] {
+            // Sorted: the last one is the largest.
+            if blocks.last().is_some_and(|&block| block >= geometry.blocks) {
+                return Err(
+                    format!("{option}: the NAND has blocks 0 to {}", geometry.blocks - 1).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+const USAGE: &str = "\
+usage: prime restore FILE [--dry-run] [--yes] [--other-calculator]
+         [--rewrite BLOCKS] [--rust [--only BLOCKS] [--skip BLOCKS]]";
 
 /// Compare what the calculator has now (in `parts`) with the backup.
 struct Comparison {
@@ -111,23 +166,11 @@ fn compare(
 
 pub fn run(args: &[String]) -> Result<()> {
     let options = options(args)?;
-    let mut backup = Backup::open(&options.file)?;
-    let geometry: Geometry = backup.header.geometry;
-    if let Some(&block) = options.rewrite.last()
-        && block >= geometry.blocks
-    {
-        return Err(format!(
-            "--rewrite: the NAND has blocks 0 to {}",
-            geometry.blocks - 1
-        )
-        .into());
+    if options.rust {
+        return rust::run(&options);
     }
-    println!(
-        "Checking {} (made {}) ...",
-        options.file.display(),
-        backup.header.created
-    );
-    backup.check()?;
+    let mut backup = open_backup(&options)?;
+    let geometry: Geometry = backup.header.geometry;
 
     println!(
         "\nRestore: the calculator's NAND is compared with the backup, and only\n\
@@ -136,14 +179,7 @@ pub fn run(args: &[String]) -> Result<()> {
         uuu::sudo_note()
     );
     let session = Session::start()?;
-    check_calculator(
-        &session,
-        &backup.header,
-        options.other_calculator.then_some(()).ok_or(
-            "Restoring it here also copies that calculator's data. If you really want\n\
-             that, add --other-calculator.",
-        ),
-    )?;
+    check_calculator(&session, &backup.header, options.other_calculator)?;
 
     println!(
         "\nReading the NAND to compare ({}) ...",
@@ -229,38 +265,72 @@ pub fn run(args: &[String]) -> Result<()> {
     write(&session, &mut backup, changed)
 }
 
-/// Whether the backup is from this calculator. If not, the helper Linux is
-/// left and an error returned, unless `other` is Ok. Its Err says why not.
-fn check_calculator(
-    session: &Session,
+/// The backup file, checked against its SHA-256, with the blocks given on the
+/// command line on its NAND.
+fn open_backup(options: &Options) -> Result<Backup> {
+    let mut backup = Backup::open(&options.file)?;
+    options.check_blocks(&backup.header.geometry)?;
+    println!(
+        "Checking {} (made {}) ...",
+        options.file.display(),
+        backup.header.created
+    );
+    backup.check()?;
+    Ok(backup)
+}
+
+/// Whether the backup is from this calculator, which has the chip ID
+/// `soc_uid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Calculator {
+    Same,
+    Other,
+    /// The backup or the calculator gives no chip ID.
+    Unknown,
+}
+
+/// Compares the calculator with the one in the backup. An error if the NAND
+/// is another, or, unless `other` allows it, if the calculator is.
+fn compare_calculators(
+    geometry: &Geometry,
+    soc_uid: Option<&str>,
     header: &Header,
-    other: std::result::Result<(), &str>,
-) -> Result<()> {
-    if session.geometry != header.geometry {
-        session.finish();
+    other: bool,
+) -> Result<Calculator> {
+    if *geometry != header.geometry {
         return Err(format!(
-            "this calculator's NAND ({:?}) is not the one in the backup ({:?})",
-            session.geometry, header.geometry
+            "this calculator's NAND ({geometry:?}) is not the one in the backup ({:?})",
+            header.geometry
         )
         .into());
     }
-    match (session.info.soc_uid(), header.soc_uid.as_deref()) {
-        (Some(now), Some(then)) if now != then => match other {
-            Ok(()) => Ok(()),
-            Err(why) => {
-                session.finish();
-                Err(format!(
-                    "the backup was made on another calculator (chip ID {then}, this one is {now}).\n{why}"
-                )
-                .into())
-            }
-        },
-        (None, _) | (_, None) => {
-            println!("Note: can't tell whether the backup is from this calculator.");
-            Ok(())
-        }
-        _ => Ok(()),
+    match (soc_uid, header.soc_uid.as_deref()) {
+        (Some(now), Some(then)) if now == then => Ok(Calculator::Same),
+        (Some(_), Some(_)) if other => Ok(Calculator::Other),
+        (Some(now), Some(then)) => Err(format!(
+            "the backup was made on another calculator (chip ID {then}, this one is {now}).\n\
+             Restoring it here also copies that calculator's data. If you really want\n\
+             that, add --other-calculator."
+        )
+        .into()),
+        _ => Ok(Calculator::Unknown),
     }
+}
+
+const UNKNOWN_CALCULATOR: &str = "Note: can't tell whether the backup is from this calculator.";
+
+/// [`compare_calculators`] for the helper Linux, which is left on an error.
+fn check_calculator(session: &Session, header: &Header, other: bool) -> Result<()> {
+    let compared = compare_calculators(&session.geometry, session.info.soc_uid(), header, other);
+    match compared {
+        Ok(Calculator::Unknown) => println!("{UNKNOWN_CALCULATOR}"),
+        Ok(_) => {}
+        Err(e) => {
+            session.finish();
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Restart into recovery mode and start the helper again, U-Boot erasing

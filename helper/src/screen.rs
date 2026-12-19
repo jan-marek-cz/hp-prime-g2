@@ -725,27 +725,49 @@ impl Session {
 
 // Line 1 of the Error row for a block that failed, "block 4095: " and its
 // `refusal`, has to fit the row: a line that ends with "\n" is cut
-// (`split_line`).
+// (`split_line`). Checked for every status there is.
 const _: () = {
     let advance = FONT_7X13.character_size.width + FONT_7X13.character_spacing;
     let columns = (WIDTH as i32 - MARGIN - TOPIC_X) / advance as i32;
-    let failed = [
-        Status::MarkedBad,
-        Status::BadTransfer,
-        Status::EraseFailed,
-        Status::ProgramFailed,
-        Status::VerifyFailed,
-        Status::TooManyErases,
-        Status::Unknown,
-        Status::WriteProtect,
-        Status::Reserved,
-    ];
     let mut n = 0;
-    while n < failed.len() {
-        assert!("block 4095: ".len() + refusal(failed[n]).len() <= columns as usize);
+    loop {
+        let status = Status::from_u32(n);
+        if matches!(status, Status::Other(_)) {
+            break;
+        }
+        if fails_a_block(status) {
+            assert!("block 4095: ".len() + refusal(status).len() <= columns as usize);
+        }
         n += 1;
     }
+    // Not stopped by a gap in the numbers.
+    assert!(n == 16);
 };
+
+/// Whether a block of a command can fail with this status
+/// ([`BlockResult::status`]). Without a wildcard: a new status does not
+/// compile until it has its place here.
+const fn fails_a_block(status: Status) -> bool {
+    match status {
+        Status::MarkedBad
+        | Status::BadTransfer
+        | Status::EraseFailed
+        | Status::ProgramFailed
+        | Status::VerifyFailed
+        | Status::TooManyErases
+        | Status::Unknown
+        | Status::WriteProtect
+        | Status::Reserved => true,
+        Status::Ok
+        | Status::BadCommand
+        | Status::OutOfRange
+        | Status::NoNand
+        | Status::Internal
+        | Status::Locked
+        | Status::Unfinished
+        | Status::Other(_) => false,
+    }
+}
 
 /// Why `serve` refused a command, or a block failed: short, for the Error
 /// row.
