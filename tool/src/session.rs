@@ -237,12 +237,12 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const NOT_RESTARTED: &str = "\
 The calculator did not restart: the helper Linux still runs on it.
 `prime backup` and `prime restore` use it as it is. Press RESET on its
-back for the HP firmware.";
+back: the calculator then starts the program in its flash.";
 
 const RUST_NOT_RESTARTED: &str = "\
 The calculator did not restart: the Rust helper still runs on it.
-`prime backup --rust` uses it as it is. Press RESET on its back for the
-HP firmware.";
+`prime backup --rust` uses it as it is. Press RESET on its back: the
+calculator then starts the program in its flash.";
 
 pub const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.

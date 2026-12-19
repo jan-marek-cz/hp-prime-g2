@@ -1,9 +1,9 @@
 #!/bin/sh
 # Prints the SHA-256 of the sources the helper's image is built from: one
 # "<hash>  <path>" line per file, sorted by path, then the hash of those
-# lines. helper/build.sh records it next to the image; tool/build.rs computes
-# the same from the same list (SOURCES there), and a test in tool checks that
-# the two agree.
+# lines. helper/build.sh records it next to the image; tool/src/tree.rs
+# computes the same from the same list (HELPER there), for tool/build.rs and
+# for prime, and a test in tool checks that the two agree.
 #
 # The list is everything that goes into the image. Left out: files and
 # folders whose names start with a dot (.DS_Store), and the image and its

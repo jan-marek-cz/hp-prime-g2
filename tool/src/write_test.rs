@@ -25,7 +25,7 @@ use prime_protocol::{
 
 use crate::Result;
 use crate::format::{block_list, parse_block_list};
-use crate::rust_helper::{self, Advice, RustHelper, Transport, status_text};
+use crate::rust_helper::{self, Advice, ReadFailed, RustHelper, Transport, status_text};
 use crate::session::RECOVERY_STEPS;
 use crate::uuu;
 
@@ -51,6 +51,14 @@ const RESTART: &str = "\
 Press RESET on the calculator's back, put it into recovery mode again, and
 run the same command.";
 
+/// What to do after an error of test B that says nothing itself about the
+/// block (`main` adds it, in place of `rust_helper::AFTER_ERROR`). Not RESET:
+/// an earlier run may have left the test pattern in the block, and the same
+/// command is what erases it.
+pub const AFTER_ERROR: &str = "\
+Run the same command again. If the helper no longer runs on the calculator
+(its screen says so), put the calculator into recovery mode first.";
+
 pub fn run(args: &[String]) -> Result<()> {
     // Nothing was started yet: no advice about the helper.
     let (blocks, check_only) = parse_args(args).map_err(|e| Advice(e.to_string()))?;
@@ -67,6 +75,8 @@ pub fn run(args: &[String]) -> Result<()> {
         check(&mut helper, &blocks, &mut out)?;
     } else {
         let block = blocks[0];
+        // Test B writes with this prime's code, and its helper.
+        rust_helper::check_build()?;
         println!(
             "Test of writing with the Rust helper: block {block} gets a test pattern, is\n\
              read back, erased, and read back again. Nothing else is written.\n\n\
@@ -74,7 +84,7 @@ pub fn run(args: &[String]) -> Result<()> {
             uuu::sudo_note(),
             rust_helper::IF_STUCK
         );
-        let mut helper = rust_helper::start()?;
+        let mut helper = rust_helper::start().map_err(nothing_written)?;
         write_and_erase(&mut helper, block, &mut out)?;
     }
     println!("\n{STILL_RUNS}");
@@ -211,20 +221,44 @@ fn write_and_erase<T: Transport>(
 
     // The block must be good, and erased, or hold only parts of the pattern.
     let check = only(helper.check_blocks(block, 1).map_err(nothing_written)?)?;
+    // A block this helper erased before may hold the pattern from an earlier
+    // run: then nothing below sends the user away from it.
+    let earlier = (check.erases > 0).then(|| earlier_run(block, check.erases));
     if check.status != Status::Ok || check.bits != 0 {
+        let next = match &earlier {
+            Some(earlier) => format!("{earlier}\nStop the tests here and keep this output."),
+            None => "Choose another one. Nothing was written.".to_owned(),
+        };
         return Err(Advice(format!(
-            "block {block} is {}: choose another one. Nothing was written.",
+            "the helper's check of block {block}:\n  {}\n{next}",
             describe(&check)
         ))
         .into());
     }
-    let now = read_block(helper, block).map_err(nothing_written)?;
+    let now = match read_block(helper, block) {
+        Ok(now) => now,
+        // The NAND or its driver failed, not the connection.
+        Err(e) if e.is::<ReadFailed>() => {
+            let earlier = earlier.unwrap_or_else(|| "Nothing was written in this run.".to_owned());
+            return Err(Advice(format!(
+                "{e}\n{earlier}\nStop the tests here and keep this output."
+            ))
+            .into());
+        }
+        Err(e) => return Err(nothing_written(e)),
+    };
     let empty = now.iter().all(|&byte| byte == 0xFF);
     if !empty && let Some(at) = foreign(&now, &pattern) {
         let (page, byte) = (at / g.raw_page(), at % g.raw_page());
+        let next = match &earlier {
+            Some(earlier) => format!(
+                "The test pattern can't leave that there.\n{earlier}\n\
+                 Stop the tests here and keep this output."
+            ),
+            None => "Choose an empty block. Nothing was written.".to_owned(),
+        };
         return Err(Advice(format!(
-            "block {block} is not empty: page {page}, byte {byte} reads {:#04x}.\n\
-             Choose an empty block. Nothing was written.",
+            "block {block} is not empty: page {page}, byte {byte} reads {:#04x}.\n{next}",
             now[at]
         ))
         .into());
@@ -236,7 +270,7 @@ fn write_and_erase<T: Transport>(
     if empty {
         if left < 2 {
             return Err(Advice(format!(
-                "{} Nothing was written.\n{RESTART}",
+                "{}\nNothing was written.\n{RESTART}",
                 erased_too_often(block, check.erases)
             ))
             .into());
@@ -250,7 +284,7 @@ fn write_and_erase<T: Transport>(
         )?;
         if left == 0 {
             return Err(Advice(format!(
-                "{} It still holds part of the test pattern: the same command then erases it.\n\
+                "{}\nIt still holds part of the test pattern: the same command then erases it.\n\
                  {RESTART}",
                 erased_too_often(block, check.erases)
             ))
@@ -269,16 +303,23 @@ fn write_and_erase<T: Transport>(
     finish(helper, block, &pattern, out)
 }
 
-/// An error before anything was written: the same command can run again.
+/// An error of the connection before this run wrote anything: the same
+/// command can run again ([`AFTER_ERROR`]).
 fn nothing_written(e: Box<dyn Error>) -> Box<dyn Error> {
     if e.is::<Advice>() {
         return e;
     }
-    Advice(format!(
-        "{e}\nNothing was written. {}",
-        rust_helper::AFTER_ERROR
-    ))
-    .into()
+    Advice(format!("{e}\nNothing was written in this run.\n{AFTER_ERROR}")).into()
+}
+
+/// For a block that this helper erased before: an earlier run of test B may
+/// have left the pattern in it.
+fn earlier_run(block: u32, erases: u8) -> String {
+    format!(
+        "Nothing was written in this run. But the helper erased block {block} {}\n\
+         since it started, so an earlier run may have left the test pattern there.",
+        times(erases)
+    )
 }
 
 /// How far the end of test B got, for the advice after an error.
@@ -291,8 +332,9 @@ struct Progress {
     erased: bool,
 }
 
-/// What to do when `block` may hold the test pattern after an error that
-/// was not the chip's.
+/// What to do when `block` may hold the test pattern after an error of the
+/// connection: not the chip's, nor its driver's (those are problems of the
+/// test, or come as [`Advice`] from [`stopped`]).
 fn again(block: u32) -> String {
     format!(
         "Block {block} may hold the test pattern now. Run the same command and do what\n\
@@ -330,8 +372,9 @@ fn finish<T: Transport>(
         return Ok(());
     }
     Err(Advice(format!(
-        "test B failed on block {block}:\n  {}\nThe block was erased at the end. Stop the tests here and keep this output.\n\
-         {STILL_RUNS}",
+        "test B failed on block {block}:\n  {}\n\
+         The block was erased at the end, and the helper checked that it reads 0xFF.\n\
+         Stop the tests here and keep this output.\n{STILL_RUNS}",
         progress.problems.join("\n  ")
     ))
     .into())
@@ -346,7 +389,6 @@ fn write_and_check<T: Transport>(
     out: &mut impl Write,
     progress: &mut Progress,
 ) -> Result<()> {
-    let g = helper.info.geometry;
     writeln!(
         out,
         "Writing the test pattern into block {block}, pages 0-{} ...",
@@ -364,17 +406,14 @@ fn write_and_check<T: Transport>(
         _ => return Err(stopped(block, "writing", &written, true)),
     }
 
-    writeln!(out, "Reading it back ...")?;
-    let back = read_block(helper, block)?;
-    match differences(&back, pattern, g) {
-        None => writeln!(out, "  the same as written, bit for bit.")?,
-        Some(what) => {
-            let what = format!("read back after writing: {what}");
-            writeln!(out, "  {what}")?;
-            progress.problems.push(what);
-        }
-    }
-
+    read_back(
+        helper,
+        block,
+        pattern,
+        ("after writing", "the same as written, bit for bit."),
+        out,
+        progress,
+    )?;
     erase(helper, block, out, progress)
 }
 
@@ -430,16 +469,18 @@ fn clean_up<T: Transport>(
 ) -> Result<()> {
     let mut progress = Progress::default();
     let not_run = format!(
-        "test B did not run: the helper erases a block at most {MAX_ERASES} times until it\n\
-         starts again, and the test needs 2 more.\n{RESTART}"
+        "test B did not run:\n\
+         the helper erases a block at most {MAX_ERASES} times until it starts again, and the\n\
+         test needs 2 more.\n{RESTART}"
     );
     let advice = match erase(helper, block, out, &mut progress) {
         Ok(()) if progress.problems.is_empty() => {
             format!("block {block} is erased again, but {not_run}")
         }
         Ok(()) => format!(
-            "block {block}: {}\nStop the tests here and keep this output.",
-            progress.problems.join("\n")
+            "block {block} was erased again, and the helper checked that it reads 0xFF.\n\
+             But:\n  {}\nStop the tests here and keep this output.",
+            progress.problems.join("\n  ")
         ),
         Err(e) if e.is::<Advice>() => return Err(e),
         Err(e) if progress.erased => format!(
@@ -468,15 +509,46 @@ fn erase<T: Transport>(
     }
     progress.erased = true;
     writeln!(out, "  {}", done(&result))?;
+    read_back(
+        helper,
+        block,
+        &vec![0xFF; g.raw_block()],
+        ("after erasing", "erased: every byte reads 0xFF."),
+        out,
+        progress,
+    )
+}
 
+/// Reads `block` back, for a check of test B, and compares it with
+/// `expected`. A byte that differs, or a page the helper could not read (the
+/// NAND or its driver failed), is a problem of the test; an error of the
+/// connection ends the steps. `(when, same)`: which read back it is, and
+/// what it says when all is well.
+fn read_back<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    expected: &[u8],
+    (when, same): (&str, &str),
+    out: &mut impl Write,
+    progress: &mut Progress,
+) -> Result<()> {
     writeln!(out, "Reading it back ...")?;
-    let back = read_block(helper, block)?;
-    match differences(&back, &vec![0xFF; g.raw_block()], g) {
-        None => writeln!(out, "  erased: every byte reads 0xFF.")?,
-        Some(what) => {
-            let what = format!("read back after erasing: {what}");
-            writeln!(out, "  {what}")?;
-            progress.problems.push(what);
+    let problem = match read_block(helper, block) {
+        Ok(found) => differences(&found, expected, helper.info.geometry),
+        Err(e) => match e.downcast::<ReadFailed>() {
+            Ok(failed) => Some(format!(
+                "page {} could not be read (the helper's NAND error {})",
+                failed.page, failed.code
+            )),
+            Err(e) => return Err(e),
+        },
+    };
+    match problem {
+        None => writeln!(out, "  {same}")?,
+        Some(problem) => {
+            let problem = format!("read back {when}: {problem}");
+            writeln!(out, "  {problem}")?;
+            progress.problems.push(problem);
         }
     }
     Ok(())
