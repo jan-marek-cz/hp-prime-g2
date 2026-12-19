@@ -82,12 +82,14 @@ pub fn run(args: &[String]) -> Result<()> {
         rust_helper::check_build()?;
         println!(
             "Test of writing with the Rust helper: block {block} gets a test pattern, is\n\
-             read back, erased, and read back again. Nothing else is written.\n\n\
+             read back, erased, and read back again. Nothing else is written.\n\
+             This prime may write: {}\n\n\
              {RECOVERY_STEPS}{}{}",
+            rust_helper::installed(),
             uuu::sudo_note(),
             rust_helper::IF_STUCK
         );
-        let mut helper = rust_helper::start().map_err(nothing_written)?;
+        let mut helper = rust_helper::start().map_err(|e| nothing_written(block, e))?;
         write_and_erase(&mut helper, block, &mut out)?;
     }
     println!("\n{STILL_RUNS}");
@@ -267,9 +269,10 @@ fn try_write_and_erase<T: Transport>(
     if helper.info.nand_status & 0xC0 != 0x40 {
         return Err(Advice(format!(
             "the NAND's status when the helper started:\n  {}\n\
-             Test B needs 0x60, as test A showed it. Nothing was written in this run.\n\
+             Test B needs 0x60, as test A showed it.\n{}\n\
              Stop the tests here and keep this output.",
-            helper.nand_status()
+            helper.nand_status(),
+            not_written(block)
         ))
         .into());
     }
@@ -280,11 +283,15 @@ fn try_write_and_erase<T: Transport>(
     // anything else stops them, for a look at what the helper or the NAND
     // did there. A block this helper erased before may hold the pattern
     // from an earlier run.
-    let check = only(helper.check_blocks(block, 1).map_err(nothing_written)?)?;
+    let check = only(
+        helper
+            .check_blocks(block, 1)
+            .map_err(|e| nothing_written(block, e))?,
+    )?;
     let stop = format!(
         "{}\nStop the tests here and keep this output.",
         match check.erases {
-            0 => "Nothing was written in this run.".to_owned(),
+            0 => not_written(block),
             erases => earlier_run(block, erases),
         }
     );
@@ -299,7 +306,7 @@ fn try_write_and_erase<T: Transport>(
         Ok(now) => now,
         // The NAND or its driver failed, not the connection.
         Err(e) if e.is::<ReadFailed>() => return Err(Advice(format!("{e}\n{stop}")).into()),
-        Err(e) => return Err(nothing_written(e)),
+        Err(e) => return Err(nothing_written(block, e)),
     };
     let empty = now.iter().all(|&byte| byte == 0xFF);
     if !empty && let Some(at) = foreign(&now, &pattern) {
@@ -351,20 +358,43 @@ fn try_write_and_erase<T: Transport>(
     finish(helper, block, &pattern, out)
 }
 
-/// An error before this run wrote anything. Of the connection: the same
-/// command can run again ([`AFTER_ERROR`]). The helper's NAND not the one
-/// test A found ([`NandRefused`]): stop.
-fn nothing_written(e: Box<dyn Error>) -> Box<dyn Error> {
+/// An error before this run wrote anything to `block`, as test B gives it:
+/// [`Advice`], each line fitting a terminal ([`wrapped`]). Advice passes as
+/// it is. The helper's NAND not the one test A found ([`NandRefused`]):
+/// stop, and keep what the calculator's screen says, which RESET would
+/// clear. Any other error is the connection's: the same command can run
+/// again ([`AFTER_ERROR`]), and finds whatever is in the block.
+fn nothing_written(block: u32, e: Box<dyn Error>) -> Box<dyn Error> {
     if e.is::<Advice>() {
         return e;
     }
-    if e.is::<NandRefused>() {
-        return Advice(format!("{e}\nStop the tests here and keep this output.")).into();
-    }
-    Advice(format!(
-        "{e}\nNothing was written in this run.\n{AFTER_ERROR}"
-    ))
-    .into()
+    let text = if e.is::<NandRefused>() {
+        // It ends with "Nothing was read or written."
+        format!(
+            "{e}\n{}\nTake a photo of the calculator's screen too: it shows what the helper \
+             found.\nStop the tests here and keep this output.",
+            still_may(block)
+        )
+    } else {
+        format!("{e}\nNothing was written in this run.\n{AFTER_ERROR}")
+    };
+    Advice(wrapped(&text)).into()
+}
+
+/// For a stop before this run wrote anything to `block`, which this helper
+/// did not erase yet (see [`earlier_run`] for one it did). Its lines may be
+/// too long: test B's errors are [`wrapped`].
+fn not_written(block: u32) -> String {
+    format!("Nothing was written in this run. {}", still_may(block))
+}
+
+/// What runs of test B before the helper last started left in `block`, the
+/// helper can't tell: its erase counts started at 0.
+fn still_may(block: u32) -> String {
+    format!(
+        "If an earlier run of test B said that block {block} may hold the test pattern, it \
+         still may."
+    )
 }
 
 /// For a block that this helper erased before: an earlier run of test B may
@@ -504,8 +534,8 @@ fn finish_failed(block: u32, e: Box<dyn Error>, progress: &Progress) -> Box<dyn 
         )
     } else {
         format!(
-            "{e}\nBlock {block} may still hold the test pattern. Stop the tests here and keep\n\
-             this output."
+            "{e}\nBlock {block} may still hold the test pattern.\n\
+             Stop the tests here and keep this output."
         )
     };
     Advice(format!(
@@ -758,15 +788,15 @@ fn stopped(block: u32, doing: &str, result: &BlockResult, pattern: bool) -> Box<
     };
     let next = match result.status {
         Status::TooManyErases => format!(
-            "{holds} The helper erases a block at most {MAX_ERASES} times until it\n\
-             starts again. {RESTART}"
+            "{holds}\nThe helper erases a block at most {MAX_ERASES} times until it starts \
+             again.\n{RESTART}"
         ),
         Status::BadTransfer => {
-            format!("The helper did nothing to the block. {holds}\nThe same command tries again.")
+            format!("The helper did nothing to the block.\n{holds}\nThe same command tries again.")
         }
         _ => format!(
-            "{holds} Stop the tests here and keep this output. The helper\n\
-             still runs on the calculator: its screen says more."
+            "{holds}\nStop the tests here and keep this output. The helper still runs on the\n\
+             calculator: its screen says more."
         ),
     };
     Advice(format!(
@@ -929,16 +959,26 @@ mod tests {
             write_and_erase(helper, BLOCK, out)
         });
         let e = ran.result.unwrap_err();
+        let text = e.to_string();
         assert!(
-            e.to_string().contains(
+            text.contains(
                 "the helper's check of block 2000:\n  marked bad: page 0 or 1 could not be \
-                 read (the helper's NAND error 7)\nNothing was written in this run.\n\
-                 Stop the tests here and keep this output."
+                 read (the helper's NAND error 7)\n"
             ),
-            "{e}"
+            "{text}"
         );
+        assert!(flat(&text).ends_with(&stop(BLOCK)), "{text}");
         narrow(&printed(e.as_ref()));
         assert_eq!(ran.chip.changes(), []);
+    }
+
+    /// How test B stops before it wrote anything, on one line ([`flat`]).
+    fn stop(block: u32) -> String {
+        format!(
+            "Nothing was written in this run. If an earlier run of test B said that block \
+             {block} may hold the test pattern, it still may. Stop the tests here and keep \
+             this output."
+        )
     }
 
     /// No line wider than a terminal of 80 columns.
@@ -958,22 +998,53 @@ mod tests {
     /// tests; an error of the connection says to run the same command.
     #[test]
     fn before_the_write() {
-        let refused = NandRefused("the helper could not set up the NAND".to_owned());
-        let e = nothing_written(refused.into());
-        assert!(e.is::<Advice>(), "{e}");
-        assert_eq!(
-            printed(e.as_ref()),
-            "\nError: the helper could not set up the NAND\n\
-             Stop the tests here and keep this output.\n"
+        // No RESET: it would clear the calculator's screen.
+        let refused = NandRefused(
+            "the helper could not set up the NAND: error code 3\n\
+             (NAND ID ad dc 90 95 56 00 00 00). The calculator's screen says more.\n\
+             Nothing was read or written."
+                .to_owned(),
         );
-        let e = nothing_written("no answer".into());
+        let e = nothing_written(BLOCK, refused.into());
+        assert!(e.is::<Advice>(), "{e}");
+        let text = printed(e.as_ref());
+        assert!(
+            text.starts_with(
+                "\nError: the helper could not set up the NAND: error code 3\n\
+                 (NAND ID ad dc 90 95 56 00 00 00). The calculator's screen says more.\n\
+                 Nothing was read or written.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            flat(&text).ends_with(
+                "Nothing was read or written. If an earlier run of test B said that block \
+                 2000 may hold the test pattern, it still may. Take a photo of the \
+                 calculator's screen too: it shows what the helper found. Stop the tests here \
+                 and keep this output."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("RESET"), "{text}");
+
+        let e = nothing_written(BLOCK, "no answer".into());
         assert!(e.is::<Advice>(), "{e}");
         assert_eq!(
             printed(e.as_ref()),
             format!("\nError: no answer\nNothing was written in this run.\n{AFTER_ERROR}\n")
         );
+        // Too long for a line: wrapped, like test B's other errors.
+        let long = format!("no answer: {}", "word ".repeat(20).trim_end());
+        let e = nothing_written(BLOCK, long.clone().into());
+        let text = printed(e.as_ref());
+        assert_eq!(
+            flat(&text),
+            flat(&format!(
+                "Error: {long} Nothing was written in this run. {AFTER_ERROR}"
+            ))
+        );
         // Advice says itself what to do.
-        let e = nothing_written(Advice("as it is".to_owned()).into());
+        let e = nothing_written(BLOCK, Advice("as it is".to_owned()).into());
         assert_eq!(printed(e.as_ref()), "\nError: as it is\n");
     }
 
@@ -1072,14 +1143,12 @@ mod tests {
             assert_eq!(text, format!("\nError: {e}\n"));
             e.to_string()
         };
-        let stop = "\nNothing was written in this run.\nStop the tests here and keep this output.";
         let e = refused(FakeChip::g2(), G2_BAD[0]);
         assert!(
-            e.ends_with(&format!(
-                "check of block 1215:\n  marked bad (marks 00 00){stop}"
-            )),
+            e.starts_with("the helper's check of block 1215:\n  marked bad (marks 00 00)\n"),
             "{e}"
         );
+        assert!(flat(&e).ends_with(&stop(G2_BAD[0])), "{e}");
         let e = refused(FakeChip::g2(), 4088);
         assert!(e.contains("from 8 to 4087. Nothing was written."), "{e}");
 
@@ -1089,12 +1158,13 @@ mod tests {
         chip.set_block(BLOCK, &data);
         let e = refused(chip, BLOCK);
         assert!(
-            e.ends_with(&format!(
-                "not empty: page 3, byte 7 reads 0x00, which the\n\
-                 test pattern can't leave there.{stop}"
-            )),
+            e.starts_with(
+                "block 2000 is not empty: page 3, byte 7 reads 0x00, which the\n\
+                 test pattern can't leave there.\n"
+            ),
             "{e}"
         );
+        assert!(flat(&e).ends_with(&stop(BLOCK)), "{e}");
 
         // Like the pattern, but with a 0 bit where the pattern has a 1.
         let mut chip = FakeChip::g2();
@@ -1104,7 +1174,10 @@ mod tests {
         chip.set_block(BLOCK, &data);
         let e = refused(chip, BLOCK);
         let place = format!("not empty: page 5, byte {} reads 0x00", at - 5 * 2112);
-        assert!(e.contains(&place) && e.ends_with(stop), "{e}");
+        assert!(
+            e.contains(&place) && flat(&e).ends_with(&stop(BLOCK)),
+            "{e}"
+        );
     }
 
     /// A test that stopped half way left part of the pattern: the same
@@ -1231,7 +1304,7 @@ mod tests {
         );
         assert!(e.contains("the helper's NAND error 83, erased once"), "{e}");
         assert!(
-            e.contains("may still hold the test pattern. Stop the tests"),
+            e.contains("may still hold the test pattern.\nStop the tests"),
             "{e}"
         );
         assert_eq!(ran.chip.changes(), [Op::Erase(BLOCK)]);
@@ -1293,12 +1366,19 @@ mod tests {
     /// not a way on.
     #[test]
     fn failed_then_lost() {
-        // The last read back's block, or the last erase's result, is damaged.
-        for (damage, erased) in [(14, true), (12, false)] {
+        // The last read back's block, or the last erase's result, is damaged
+        // (the helper's result then says what failed), or that result is
+        // cut short: an error of the connection, which says nothing itself.
+        for (damage, cut, erased) in [
+            (Some(14), None, true),
+            (Some(12), None, false),
+            (None, Some(12), false),
+        ] {
             let mut chip = FakeChip::g2();
             chip.weak.insert(page(3));
             let (mut link, _thread, chip) = calculator_with(info(), chip);
-            link.damage = Some(damage);
+            link.damage = damage;
+            link.cut = cut;
             let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
             let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
             let text = printed(e.as_ref());
@@ -1309,11 +1389,20 @@ mod tests {
             assert!(!text.contains("only the computer's"), "{text}");
             assert!(!text.contains("Run the same command"), "{text}");
             let stands = if erased {
-                "The block was erased at the end"
+                "\nThe block was erased at the end, and the helper checked that it reads 0xFF.\n"
             } else {
-                "Block 2000 may still hold the test pattern"
+                "\nBlock 2000 may still hold the test pattern.\n"
             };
-            assert!(text.contains(stands), "{damage}: {text}");
+            assert!(text.contains(stands), "{damage:?} {cut:?}: {text}");
+            if damage != Some(12) {
+                // Where the block stands, in finish_failed's words.
+                assert!(
+                    text.ends_with(&format!(
+                        "{stands}Stop the tests here and keep this output.\n"
+                    )),
+                    "{text}"
+                );
+            }
             helper.restart().unwrap();
             assert!(taken(&chip).erased(BLOCK));
         }
@@ -1424,10 +1513,10 @@ mod tests {
             let text = printed(e.as_ref());
             assert!(text.contains(&format!("started:\n  {words}")), "{text}");
             assert!(
-                text.ends_with(
-                    "Nothing was written in this run.\n\
-                     Stop the tests here and keep this output.\n"
-                ),
+                flat(&text).ends_with(&format!(
+                    "Test B needs 0x60, as test A showed it. {}",
+                    stop(BLOCK)
+                )),
                 "{text}"
             );
             helper.restart().unwrap();
@@ -1513,7 +1602,7 @@ mod tests {
         for part in [
             "test B failed on block 2000:\n  read back after writing: the helper could not read \
              page 0 (NAND error 70)\nThen erasing block 2000:",
-            "Block 2000 may still hold the test pattern. Stop the tests here",
+            "Block 2000 may still hold the test pattern.\nStop the tests here",
         ] {
             assert!(text.contains(part), "{text}");
         }
@@ -1551,14 +1640,48 @@ mod tests {
         assert!(e.is::<Advice>(), "{e}");
         let text = printed(e.as_ref());
         assert!(
-            text.contains(
-                "the helper's NAND error 52. The calculator's screen may say more.\n\
-                 Nothing was written in this run.\nStop the tests here"
-            ),
+            flat(&text).ends_with(&format!(
+                "the helper's NAND error 52. The calculator's screen may say more. {}",
+                stop(BLOCK)
+            )),
             "{text}"
         );
         assert!(!text.contains("same command"), "{text}");
         assert_eq!(ran.chip.changes(), []);
+        assert_eq!(ran.restart, Ok(()));
+    }
+
+    /// A run lost its connection after the write, and the helper started
+    /// again: the block holds the pattern, but the fresh helper did not
+    /// erase it, and can't tell. A stop says that the pattern of an earlier
+    /// run may still be there.
+    #[test]
+    fn lost_then_restarted() {
+        // As in `after_a_lost_run`.
+        const LOST: usize = 9;
+        let (mut link, _thread, chip) = calculator_with(info(), FakeChip::g2());
+        link.damage = Some(LOST);
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
+        assert!(
+            flat(&printed(e.as_ref())).contains("Block 2000 may hold the test pattern now"),
+            "{e}"
+        );
+        helper.restart().unwrap();
+        let mut chip = taken(&chip);
+        let mut written = whole_test();
+        written.pop();
+        assert_eq!(chip.changes(), written);
+
+        // The block's page 1 can't be read now: a fresh helper stops.
+        chip.read_errors.insert(page(1), (0, u32::MAX, 7));
+        let ran = with_helper(chip, |helper, out| write_and_erase(helper, BLOCK, out));
+        let e = ran.result.unwrap_err();
+        assert!(e.is::<Advice>(), "{e}");
+        let text = printed(e.as_ref());
+        assert!(text.contains("could not be read"), "{text}");
+        assert!(flat(&text).ends_with(&stop(BLOCK)), "{text}");
+        assert_eq!(ran.chip.changes(), written);
         assert_eq!(ran.restart, Ok(()));
     }
 
@@ -1702,6 +1825,12 @@ mod tests {
             crc: 0,
             error: 51,
         };
+        // Its own lines fit; the first, with the failure, is wrapped
+        // (write_and_erase) like all of test B's errors.
+        let own_lines = |e: &str| {
+            narrow(&format!("Error: {}", wrapped(e)));
+            narrow(&e.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        };
         let e = stopped(BLOCK, "erasing", &unreadable, true).to_string();
         assert!(
             e.contains(
@@ -1710,12 +1839,28 @@ mod tests {
             ),
             "{e}"
         );
-        // As write_and_erase gives it.
-        narrow(&format!("Error: {}", wrapped(&e)));
+        own_lines(&e);
         assert!(
-            e.contains("Block 2000 may still hold the test pattern. Stop the tests here"),
+            e.contains(
+                "\nBlock 2000 may still hold the test pattern.\nStop the tests here and keep \
+                 this output. The helper still runs on the\ncalculator: its screen says more."
+            ),
             "{e}"
         );
+
+        let used_up = BlockResult {
+            status: Status::TooManyErases,
+            ..unreadable
+        };
+        let e = stopped(BLOCK, "erasing", &used_up, true).to_string();
+        assert!(
+            e.ends_with(&format!(
+                "\nBlock 2000 may still hold the test pattern.\nThe helper erases a block at \
+                 most {MAX_ERASES} times until it starts again.\n{RESTART}"
+            )),
+            "{e}"
+        );
+        own_lines(&e);
 
         let short = BlockResult {
             status: Status::BadTransfer,
@@ -1726,8 +1871,14 @@ mod tests {
         };
         let e = stopped(BLOCK, "writing", &short, false).to_string();
         assert!(e.contains("did not arrive whole"), "{e}");
-        assert!(e.contains("Nothing was written to block 2000."), "{e}");
-        assert!(e.contains("The same command tries again."), "{e}");
+        assert!(
+            e.ends_with(
+                "\nThe helper did nothing to the block.\nNothing was written to block \
+                 2000.\nThe same command tries again."
+            ),
+            "{e}"
+        );
+        own_lines(&e);
 
         // A status of 0x00 shows too.
         let protected = BlockResult {

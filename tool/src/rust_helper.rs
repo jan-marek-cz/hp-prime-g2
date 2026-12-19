@@ -100,7 +100,10 @@ impl std::error::Error for Advice {}
 
 /// What the helper found of the NAND rules it out: it could not set the
 /// NAND up, or it is another chip, or another layout, than the Prime G2's.
-/// Says itself what to do, like [`Advice`]; a test that writes stops there.
+/// Ends with "Nothing was read or written."; what to do next depends on the
+/// command. `main` adds [`AFTER_NAND_REFUSED`]; a test that writes stops
+/// there, and keeps what the calculator's screen shows (RESET would clear
+/// it).
 #[derive(Debug)]
 pub struct NandRefused(pub String);
 
@@ -188,9 +191,8 @@ impl<T: Transport> RustHelper<T> {
         if header.length as usize != INFO_LEN || reply.len() != HEADER_LEN + INFO_LEN {
             return Err(not_the_helper(&reply).into());
         }
-        let expected = !matches!(origin, Origin::Custom(_));
-        if expected && (info.build != HELPER_BUILD || info.build == [0; 8]) {
-            return Err(other_build(&info.build, origin).into());
+        if let Some(refusal) = build_refusal(&info.build, &HELPER_BUILD, origin) {
+            return Err(refusal.into());
         }
         let geometry = geometry(&info)?;
         Ok(RustHelper {
@@ -637,10 +639,40 @@ pub fn build_hex(build: &[u8; 8]) -> String {
     build.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Why a helper of the right protocol version but another build can't be
-/// used ([`RustHelper::connect`]), and what to do.
-fn other_build(build: &[u8; 8], origin: &Origin) -> Advice {
-    let (theirs, ours) = (build_hex(build), build_hex(&HELPER_BUILD));
+/// Why [`RustHelper::connect`] can't use a helper of the right protocol
+/// version that reports the build `build`, when `prime` carries the build
+/// `expected` ([`HELPER_BUILD`]), and what to do. Any build goes for one to
+/// try out ([`Origin::Custom`]). A helper built without `helper/build.sh`
+/// reports zeros, never the build of one that `prime` carries.
+fn build_refusal(build: &[u8; 8], expected: &[u8; 8], origin: &Origin) -> Option<Advice> {
+    if matches!(origin, Origin::Custom(_)) {
+        None
+    } else if *expected == [0; 8] {
+        Some(unknown_build())
+    } else {
+        (build != expected).then(|| other_build(build, expected, origin))
+    }
+}
+
+/// `prime` was built while its helper image did not match the image's
+/// record: it carries no build ID ([`HELPER_BUILD`] is zeros), so it can't
+/// tell its own helper from another one.
+fn unknown_build() -> Advice {
+    Advice(format!(
+        "this prime can't tell which helper it carries: when it was built,\n\
+         {} was not the image its record\n\
+         ({}) describes. Run `sh helper/build.sh`, then\n\
+         `sh tool/install.sh`. Nothing was read or written. Press RESET on the\n\
+         calculator's back: it then starts the program in its flash.",
+        tree::IMAGE,
+        tree::RECORD
+    ))
+}
+
+/// Why a helper of the right protocol version but another build than
+/// `expected` can't be used, and what to do.
+fn other_build(build: &[u8; 8], expected: &[u8; 8], origin: &Origin) -> Advice {
+    let (theirs, ours) = (build_hex(build), build_hex(expected));
     Advice(match origin {
         Origin::Started => format!(
             "the helper prime started (the one built into prime) reports the build\n\
@@ -681,8 +713,7 @@ fn geometry(info: &Info) -> Result<Geometry> {
         return Err(NandRefused(format!(
             "the helper could not set up the NAND: error code {}\n\
              (NAND ID {id}). The calculator's screen says more.\n\
-             Nothing was read or written. Press RESET on its back: the calculator then\n\
-             starts the program in its flash.",
+             Nothing was read or written.",
             info.nand_error
         ))
         .into());
@@ -693,9 +724,7 @@ fn geometry(info: &Info) -> Result<Geometry> {
              like the Prime G2's Hynix H27U4G8F2DTR. prime knows in which order the\n\
              helper Linux gives the bytes of a raw page only for that chip, so with this\n\
              one the Rust helper could read and write other bytes than the helper Linux.\n\
-             Nothing was read or written. Press RESET on the calculator's back: it\n\
-             then starts the program in its flash. For a backup, use `prime backup`\n\
-             without --rust."
+             For a backup, use `prime backup` without --rust. Nothing was read or written."
         ))
         .into());
     }
@@ -705,8 +734,7 @@ fn geometry(info: &Info) -> Result<Geometry> {
             "the helper reports a NAND layout that does not fit its chip\n\
              (ID {id}):\n  \
              {} pages of {} + {} bytes in a block, {} blocks.\n\
-             Nothing was read or written. Press RESET on the calculator's back: it then\n\
-             starts the program in its flash.",
+             Nothing was read or written.",
             g.pages_per_block, g.page_size, g.oob_size, g.blocks
         ))
         .into());
@@ -796,6 +824,15 @@ struct Build<'a> {
     fresh: bool,
     /// Whether `PRIME_HELPER_IMAGE` is set.
     custom: bool,
+}
+
+/// What `prime` says when [`check_build`] lets it write: which sources it
+/// was built from. "tool/install.sh installed it from the sources in ...".
+pub fn installed() -> String {
+    format!(
+        "tool/install.sh installed it from the sources in\n  {}\nas they are now.",
+        repo().display()
+    )
 }
 
 /// [`check_build`] for `prime`.
@@ -927,6 +964,10 @@ const HELPER_LINUX_RUNS: &str = "\
 the helper Linux runs on the calculator, not the Rust helper. Nothing was
 read or written. Press RESET on its back, put it into recovery mode again,
 and run the same command.";
+
+/// What to do after a [`NandRefused`], but in test B (`main` adds it).
+pub const AFTER_NAND_REFUSED: &str =
+    "Press RESET on the calculator's back: it then starts the program in its flash.";
 
 /// For the start of a command, like `session::IF_STUCK`.
 pub const IF_STUCK: &str = "\
@@ -1449,6 +1490,16 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("run the same command") && advice, "{e}");
+        // A helper of protocol 3 sends no build: its version is what tells.
+        let older = Info {
+            version: 3,
+            build: [0; 8],
+            ..info()
+        };
+        let (e, advice) = refusal(older, Origin::Running);
+        assert!(e.contains("it speaks protocol 3, this"), "{e}");
+        assert!(e.contains("Press RESET") && !e.contains("build"), "{e}");
+        assert!(advice);
     }
 
     /// Only the helper built into `prime`: one of the same protocol version
@@ -1497,6 +1548,37 @@ mod tests {
         }
     }
 
+    /// A `prime` built while its image did not match the image's record
+    /// carries no build ID: it takes no helper but one to try out, not even
+    /// one that reports no build either.
+    #[test]
+    fn unknown_build() {
+        let custom = Origin::Custom("/tmp/helper.elf".to_owned());
+        for build in [HELPER_BUILD, [0; 8]] {
+            for origin in [Origin::Running, Origin::Started] {
+                let e = build_refusal(&build, &[0; 8], &origin).unwrap().0;
+                assert!(
+                    e.starts_with("this prime can't tell which helper it carries"),
+                    "{e}"
+                );
+                assert!(
+                    e.contains("helper/prime-helper.imx was not the image its record"),
+                    "{e}"
+                );
+                assert!(
+                    e.contains("Nothing was read or written. Press RESET"),
+                    "{e}"
+                );
+                narrow(&e);
+            }
+            assert!(build_refusal(&build, &[0; 8], &custom).is_none());
+        }
+        // prime's own build goes, whoever started the helper.
+        for origin in [Origin::Running, Origin::Started, custom] {
+            assert!(build_refusal(&HELPER_BUILD, &HELPER_BUILD, &origin).is_none());
+        }
+    }
+
     /// `connect` expects the build ID that `helper/build.sh` recorded for
     /// the image built into `prime`.
     #[test]
@@ -1507,6 +1589,52 @@ mod tests {
         assert_eq!(HELPER_BUILD, build_id(Some(sources)));
         assert_ne!(HELPER_BUILD, [0; 8]);
         assert_eq!(build_hex(&HELPER_BUILD), sources[..16]);
+    }
+
+    /// The helper in [`IMAGE`] reports [`HELPER_BUILD`]: it puts the two
+    /// words of it into `Info::build` with `movw` and `movt` (A32), so both
+    /// pairs, or the words or bytes themselves, must be in the image. A helper
+    /// built without `PRIME_HELPER_SOURCES` (`helper/build.sh`) reports
+    /// zeros, and `connect` would refuse prime's own helper.
+    #[test]
+    fn image_reports_helper_build() {
+        let words: Vec<u32> = IMAGE
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect();
+        // The 16-bit immediate of `movw`/`movt`: imm4 (bits 19-16), imm12.
+        let imm = |w: u32| (w >> 4 & 0xf000) | (w & 0xfff);
+        // A32, not unconditional (0xF: other instructions).
+        let is = |w: u32, op: u32| w >> 28 != 0xf && w & 0x0ff0_0000 == op;
+        let (movw, movt) = (0x0300_0000, 0x0340_0000);
+        // `movw rd, #low` and, within 16 words after it, `movt rd, #high`.
+        let pair = |value: u32| {
+            words.iter().enumerate().any(|(i, &w)| {
+                is(w, movw)
+                    && imm(w) == value & 0xffff
+                    && words[i + 1..(i + 16).min(words.len())].iter().any(|&t| {
+                        is(t, movt) && t >> 12 & 0xf == w >> 12 & 0xf && imm(t) == value >> 16
+                    })
+            })
+        };
+        let halves: Vec<u32> = HELPER_BUILD
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&h| u32::from_le_bytes(h))
+            .collect();
+        let as_bytes = IMAGE.windows(8).any(|w| w == HELPER_BUILD);
+        let as_pairs = halves.iter().all(|&v| pair(v));
+        let as_words = halves.iter().all(|v| words.contains(v));
+        assert_ne!(HELPER_BUILD, [0; 8]);
+        assert!(
+            as_bytes || as_pairs || as_words,
+            "helper/prime-helper.imx does not report the build {}: does helper/build.sh \
+             hand PRIME_HELPER_SOURCES to the build?",
+            build_hex(&HELPER_BUILD)
+        );
     }
 
     /// Only the Prime G2's own chip: for another one, the helper Linux would
@@ -1565,22 +1693,31 @@ mod tests {
     }
 
     /// The error `connect` gives for a NAND that `prime` does not take: a
-    /// [`NandRefused`], which says itself what to do, as `main` prints it.
+    /// [`NandRefused`], which leaves what to do next to the command. `main`
+    /// says to press RESET (test B, which stops, makes it [`Advice`]).
     fn nand_refusal(info: Info) -> String {
         let e = refused(info, Origin::Running);
         assert!(e.is::<NandRefused>(), "{e}");
-        let e = e.to_string();
-        assert!(e.contains("Nothing was read or written. Press"), "{e}");
-        narrow(&e);
+        let text = e.to_string();
+        assert!(text.ends_with("Nothing was read or written."), "{text}");
+        assert!(!text.contains("RESET"), "{text}");
+        narrow(&text);
         for command in ["backup --rust", "write-test 1-3 --check-only"] {
             let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
-            let e: Box<dyn std::error::Error> = NandRefused(e.clone()).into();
-            assert_eq!(
-                crate::error_text(&args, e.as_ref()),
-                format!("\nError: {e}\n")
-            );
+            let printed = crate::error_text(&args, e.as_ref());
+            assert_eq!(printed, format!("\nError: {text}\n{AFTER_NAND_REFUSED}\n"));
+            for line in printed.lines() {
+                assert!(line.chars().count() <= 80, "{line}");
+            }
         }
-        e
+        // Test B makes it advice of its own (`write_test::nothing_written`).
+        // Should one get past that: nothing about RESET.
+        let args = ["write-test", "2400"].map(str::to_owned);
+        assert_eq!(
+            crate::error_text(&args, e.as_ref()),
+            format!("\nError: {text}\n")
+        );
+        text
     }
 
     /// The helper's answer to `Info`.

@@ -265,8 +265,8 @@ It builds `prime` from nothing, in `target/prime-install`, and installs it as
 (see "Backup with the Rust helper"). Or run it without installing, for
 anything else: `cd tool && cargo run --release -- backup`.
 
-Every command but `compare` needs the calculator in recovery mode (black
-screen): use the tweezers as in step 2 above, or hold Esc while pressing RESET
+Every command but `compare` and `version` needs the calculator in recovery
+mode (black screen): use the tweezers as in step 2 above, or hold Esc while pressing RESET
 once a program of yours is in the flash. `prime` uses `uuu` like `cargo run`
 does, so on macOS it asks for your password. At the end of `backup`, `restore`
 and `install`, `prime` restarts the calculator and says what it sees. After Esc
@@ -368,7 +368,7 @@ the two backups, it may have changed a few blocks.
 - **Before it writes** (so far only `prime write-test BLOCK`), `prime` checks
   that `tool/install.sh` installed it from the sources as they are now, and
   if not, says what to do. `prime version` tells the same without a
-  calculator.
+  calculator, and names the folder of those sources.
 - **To try out a changed helper** without reinstalling, see
   `PRIME_HELPER_IMAGE` under "Settings".
 

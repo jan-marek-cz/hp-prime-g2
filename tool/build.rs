@@ -18,6 +18,7 @@
 //!   a folder of its own. Only such a `prime` writes to the calculator: cargo
 //!   tells changes by file times only, so a build that reuses older output
 //!   (plain `cargo install`) could miss a file put back with an older time.
+//!   The build stops if cargo builds outside that folder.
 //!
 //! Cargo runs this on every build, for the same reason.
 
@@ -45,7 +46,21 @@ fn main() {
         "cargo:rustc-env=PRIME_HELPER_BUILD={}",
         tree::image_sources(repo)
     );
-    let fresh = if fresh(Path::new(&out)) { "yes" } else { "no" };
+    let fresh = match env::var_os(FRESH).filter(|dir| !dir.is_empty()) {
+        None => "no",
+        Some(dir) if inside(Path::new(&out), Path::new(&dir)) => "yes",
+        // Something builds elsewhere: a `prime` that tool/install.sh
+        // installs must not say "not installed by tool/install.sh".
+        Some(dir) => {
+            eprintln!(
+                "error: {FRESH} is {}, but cargo builds outside it, in {out}. \
+                 tool/install.sh sets it to the folder it builds in, and has cargo \
+                 build there (--target-dir, build.build-dir): run it as it is.",
+                Path::new(&dir).display()
+            );
+            process::exit(1);
+        }
+    };
     println!("cargo:rustc-env=PRIME_FRESH={fresh}");
     if tree::helper_image(repo).1 {
         return;
@@ -68,12 +83,9 @@ fn main() {
 /// first.
 const FRESH: &str = "PRIME_FRESH_INSTALL";
 
-/// Whether this build is `tool/install.sh`'s: [`FRESH`] names a folder, and
-/// cargo builds in it (`out`, this build's own folder, is inside).
-fn fresh(out: &Path) -> bool {
-    let Some(dir) = env::var_os(FRESH).filter(|dir| !dir.is_empty()) else {
-        return false;
-    };
+/// Whether `out`, this build's own folder, is inside `dir`, both as they are
+/// on disk.
+fn inside(out: &Path, dir: &Path) -> bool {
     match (fs::canonicalize(dir), fs::canonicalize(out)) {
         (Ok(dir), Ok(out)) => out.starts_with(dir),
         _ => false,
