@@ -1,9 +1,11 @@
 //! The USB device on the USB OTG1 controller, a ChipIdea core: a small
 //! driver of its own that polls, without interrupts (research report usb.md).
-//! Whenever [`Link::receive`] or [`Link::send`] waits, it looks at the
-//! controller: bus resets, the speed, a pulled cable, the control endpoint
-//! (enumeration and the vendor reset request), and the bulk transfer it
-//! waits for. What happens shows on the screen's USB row, problems on its
+//! Whenever [`Link::receive`], [`Link::receive_block`] or [`Link::send`]
+//! waits, it looks at the controller: bus resets, the speed, a pulled
+//! cable, the control endpoint (enumeration and the vendor reset request),
+//! and the bulk transfer it waits for. Between those calls nothing is
+//! looked at: while the helper erases or writes a block, a request from the
+//! computer waits. What happens shows on the screen's USB row, problems on its
 //! error row.
 //!
 //! - `bringup`: taking the controller over from the boot ROM, stopping it;
@@ -57,6 +59,11 @@ const SETUP_TRIES: usize = 16;
 /// after a whole packet, the transfer is over at the next short packet, or
 /// when no packet came for this long.
 const TRANSFER_GAP: Duration = Duration::from_millis(100);
+/// How long the transfer of one block of a write may take to arrive. The
+/// computer sends it right after the result of the block before, and gives
+/// up itself after 2 s (`SEND_TIMEOUT` in `tool/src/usb.rs`). After this the
+/// command ends, so that the helper locks again and Shift+On works again.
+const BLOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// There is one controller, so one `Usb`.
 static TAKEN: AtomicBool = AtomicBool::new(false);
@@ -683,6 +690,18 @@ impl Usb {
         self.command_primed = false;
     }
 
+    /// Cancels what is primed on the bulk OUT endpoint.
+    fn cancel_out(&mut self) {
+        if !queue::flush(EP1_OUT) {
+            show(
+                Row::Error,
+                format_args!("USB: bulk OUT endpoint does not stop"),
+            );
+        }
+        regs::write(ENDPTCOMPLETE, EP1_OUT);
+        self.command_primed = false;
+    }
+
     fn prime_command(&mut self) {
         regs::write(ENDPTCOMPLETE, EP1_OUT);
         if !self.queue.prime_command(self.packet) {
@@ -716,7 +735,7 @@ impl Usb {
                     format_args!("USB: receiving failed, dTD token {token:08X}"),
                 );
                 self.cancel_bulk();
-                Some(Err(LinkError::Reset))
+                Some(Err(LinkError::Failed))
             }
         }
     }
@@ -783,13 +802,87 @@ impl Link for Usb {
         }
     }
 
+    /// One block of a write, by DMA straight into `buf`, which has to be in
+    /// `.dma` (`PLAN.md` rule 8). The endpoint is primed for it only now,
+    /// with dTDs for exactly `buf.len()` bytes, and is idle again on return.
+    /// A transfer that a short packet ends early returns its length; the
+    /// dTDs after it are cancelled, so that they don't take the next one.
+    /// Waits at most [`BLOCK_WAIT`]. Its own failures are
+    /// [`LinkError::Failed`], with the details on the screen.
+    async fn receive_block(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
+        if !queue::in_dma(buf) {
+            show(Row::Error, format_args!("USB: block buffer is not in .dma"));
+            return Err(LinkError::Failed);
+        }
+        self.poll();
+        self.ready()?;
+        if self.command_primed {
+            // Not expected: the command endpoint is primed only while a
+            // command is awaited. What came there already is not taken for
+            // a part of the block.
+            let came = self.queue.command_done(self.packet).is_some();
+            self.cancel_out();
+            if came {
+                return Ok(0);
+            }
+        }
+        regs::write(ENDPTCOMPLETE, EP1_OUT);
+        let Some((mut batch, primed)) = self.queue.prime_bulk_out(buf) else {
+            show(Row::Error, format_args!("USB: block too long for its dTDs"));
+            return Err(LinkError::Failed);
+        };
+        if !primed {
+            show(
+                Row::Error,
+                format_args!("USB: bulk OUT endpoint does not start"),
+            );
+        }
+        let started = Instant::now();
+        loop {
+            self.poll();
+            // `abort` has cancelled the dTDs already.
+            if let Some(error) = self.lost.take() {
+                return Err(error);
+            }
+            match self.queue.bulk_out_done(&mut batch) {
+                None if started.elapsed() >= BLOCK_WAIT => {
+                    show(
+                        Row::Error,
+                        format_args!(
+                            "USB: no block from the computer for {} s",
+                            BLOCK_WAIT.as_secs()
+                        ),
+                    );
+                    self.cancel_out();
+                    return Err(LinkError::Failed);
+                }
+                None => yield_now().await,
+                Some(Ok(received)) => {
+                    if received.early {
+                        self.cancel_out();
+                    }
+                    regs::write(ENDPTCOMPLETE, EP1_OUT);
+                    return Ok(received.length);
+                }
+                Some(Err(token)) => {
+                    show(
+                        Row::Error,
+                        format_args!("USB: receiving a block failed, dTD token {token:08X}"),
+                    );
+                    self.cancel_bulk();
+                    return Err(LinkError::Failed);
+                }
+            }
+        }
+    }
+
     async fn send(&mut self, data: &[u8]) -> Result<(), LinkError> {
         // The controller reads `data` by DMA, as it is; that needs memory
         // without a cache in between, like serve's buffer in `.dma`. (A
         // zero-length packet reads nothing.)
         if !data.is_empty() && !queue::in_dma(data) {
             show(Row::Error, format_args!("USB: data to send is not in .dma"));
-            return Err(LinkError::Reset);
+            return Err(LinkError::Failed);
         }
         self.poll();
         self.ready()?;
@@ -818,7 +911,7 @@ impl Link for Usb {
                             format_args!("USB: sending failed, dTD token {token:08X}"),
                         );
                         self.cancel_bulk();
-                        return Err(LinkError::Reset);
+                        return Err(LinkError::Failed);
                     }
                 }
             }

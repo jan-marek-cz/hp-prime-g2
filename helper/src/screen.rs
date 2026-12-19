@@ -7,20 +7,20 @@
 //!  USB   <what USB is doing>
 //!  NAND  <ID and status>
 //!        <layout, or why it can't be used>
-//!  Task  <waiting, reading, restarting>
-//!  Read  <block, how far>
+//!  Task  <waiting, reading, writing, restarting>
+//!  Block <read, checked, erased or written: which, how far>
 //!  Error <the last error,
 //!        on two lines>
 //!  ------------------------------------------
 //!  <six small lines: register values>
-//!  Shift, then On: turn off
+//!  Shift, then On: turn off (or why it doesn't)
 //! ```
 //!
 //! The drivers call [`show`] from deep inside their code, so the screen lives
 //! in a global, behind a critical section. Drawing is slow (pixel by pixel
 //! into uncached memory, roughly a millisecond for a line), so a row is only
-//! drawn when its text changes, and [`ScreenUi`] draws the progress of a read
-//! at most every 100 ms.
+//! drawn when its text changes, and [`ScreenUi`] draws the progress of a
+//! command at most every 100 ms.
 
 use core::fmt::{self, Arguments, Write};
 
@@ -37,8 +37,8 @@ use embedded_graphics::{
     text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
 use hp_prime_g2::display::{Display, WIDTH};
-use prime_protocol::device::{Event, LinkError, NandError, Ui};
-use prime_protocol::{Status, Trailer, VERSION};
+use prime_protocol::device::{Event, Kind, LinkError, NandError, Ui};
+use prime_protocol::{BlockResult, RESULT_FCB, RESULT_UNREADABLE, Status, Trailer, VERSION};
 
 use crate::nand;
 
@@ -53,7 +53,7 @@ pub enum Row {
     Nand,
     /// The current command from the computer.
     Command,
-    /// Reading: block n of m.
+    /// The block a command got to: read n of m, written, ...
     Progress,
     /// The last error. Two lines.
     Error,
@@ -64,6 +64,9 @@ pub enum Row {
     /// fails after the NAND did, those USB registers and the NAND's findings
     /// take turns on rows 0 to 3 ([`DebugRows`]).
     Debug(u8),
+    /// The bottom line: how to turn the calculator off, and while the
+    /// helper is unlocked for writing, that Shift+On doesn't.
+    Hint,
 }
 
 const BACKGROUND: Rgb888 = Rgb888::BLACK;
@@ -86,12 +89,19 @@ const MARGIN: i32 = 4;
 
 /// The rows with a label, in order from the top.
 const TOPICS: [Row; 5] = [Row::Usb, Row::Nand, Row::Command, Row::Progress, Row::Error];
-/// The debug rows come after the title and the topics.
+/// The debug rows come after the title and the topics, the hint last.
 const DEBUG_SLOT: usize = 6;
 const DEBUG_ROWS: usize = 6;
-const ROWS: usize = DEBUG_SLOT + DEBUG_ROWS;
+const HINT_SLOT: usize = DEBUG_SLOT + DEBUG_ROWS;
+const ROWS: usize = HINT_SLOT + 1;
+// The debug rows are the slots up to the hint's ([`DebugRows`]).
+const _: () = assert!(DEBUG_SLOT + DEBUG_ROWS == HINT_SLOT);
 
-/// How often [`ScreenUi`] draws the progress of a read, at most.
+/// The hint, and what it says while Shift+On is off (`PLAN.md` rule 3).
+const TURN_OFF: &str = "Shift, then On: turn off";
+const NO_TURN_OFF: &str = "Shift+On is off while the helper writes";
+
+/// How often [`ScreenUi`] draws the progress of a command, at most.
 const REDRAW: Duration = Duration::from_millis(100);
 
 /// Where a row is on the screen and how it looks.
@@ -155,7 +165,7 @@ fn place(row: Row) -> Option<Place> {
         Row::Usb => topic(1, "USB", 32, 1),
         Row::Nand => topic(2, "NAND", 48, 2),
         Row::Command => topic(3, "Task", 80, 1),
-        Row::Progress => topic(4, "Read", 96, 1),
+        Row::Progress => topic(4, "Block", 96, 1),
         Row::Error => Place {
             color: ERROR,
             ..topic(5, "Error", 112, 2)
@@ -173,6 +183,18 @@ fn place(row: Row) -> Option<Place> {
             label: "",
         },
         Row::Debug(_) => return None,
+        Row::Hint => Place {
+            slot: HINT_SLOT,
+            x: MARGIN,
+            y: HINT_Y,
+            lines: 1,
+            pitch: 12,
+            right: WIDTH as i32 - MARGIN,
+            font: &FONT_6X10,
+            color: DIM,
+            background: BACKGROUND,
+            label: "",
+        },
     })
 }
 
@@ -266,7 +288,7 @@ struct Screen {
 static SCREEN: Mutex<CriticalSectionRawMutex, Option<Screen>> = Mutex::new(None);
 
 impl Screen {
-    /// Everything that never changes: title bar, labels, rule, hint.
+    /// Everything that never changes: title bar, labels, rule.
     fn draw_frame(&mut self) {
         let display = &mut self.display;
         let Ok(()) = display.clear(BACKGROUND);
@@ -295,10 +317,6 @@ impl Screen {
             Size::new(WIDTH as u32 - 2 * MARGIN as u32, 1),
         );
         let Ok(()) = display.fill_solid(&rule, DIM);
-        let style = MonoTextStyle::new(&FONT_6X10, DIM);
-        let hint = "Shift, then On: turn off";
-        let corner = Point::new(MARGIN, HINT_Y);
-        let Ok(_) = Text::with_baseline(hint, corner, style, Baseline::Top).draw(display);
     }
 
     /// Draws `text` at `place`, unless it is there already. The characters
@@ -345,6 +363,7 @@ pub fn init(display: Display) {
     screen.draw_frame();
     let _ = SCREEN.try_lock(|slot| *slot = Some(screen));
     show(Row::Title, format_args!("prime helper"));
+    show(Row::Hint, format_args!("{TURN_OFF}"));
 }
 
 /// Replaces the text of `row`. Text that doesn't fit is cut off; "\n" starts
@@ -381,7 +400,7 @@ impl DebugRows {
         let mut rows = [RowText::EMPTY; DEBUG_ROWS];
         let _ = SCREEN.try_lock(|screen| {
             if let Some(screen) = screen {
-                rows.copy_from_slice(&screen.shown[DEBUG_SLOT..]);
+                rows.copy_from_slice(&screen.shown[DEBUG_SLOT..HINT_SLOT]);
             }
         });
         DebugRows(rows)
@@ -436,6 +455,10 @@ struct Session {
     failure: (u32, u32),
     failure_pending: bool,
     failure_due: Instant,
+    /// The next command may erase or write.
+    unlocked: bool,
+    /// When the progress of a check, erase or write may be drawn again.
+    block_due: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +479,8 @@ static SESSION: Mutex<CriticalSectionRawMutex, Session> = Mutex::new(Session {
     failure: (0, 0),
     failure_pending: false,
     failure_due: Instant::MIN,
+    unlocked: false,
+    block_due: Instant::MIN,
 });
 
 impl Session {
@@ -519,6 +544,91 @@ impl Session {
                 self.flush(now);
                 show(Row::Command, format_args!("restarting"));
             }
+            Event::Unlocked => {
+                self.answered();
+                self.unlocked = true;
+                show(Row::Hint, format_args!("{NO_TURN_OFF}"));
+            }
+            Event::Locked => {
+                self.unlocked = false;
+                show(Row::Hint, format_args!("{TURN_OFF}"));
+            }
+            Event::Block {
+                kind,
+                first,
+                count,
+                result,
+            } => self.block(kind, first, count, result, now),
+        }
+    }
+
+    /// A block of a check, erase or write is done.
+    fn block(&mut self, kind: Kind, first: u32, count: u32, result: BlockResult, now: Instant) {
+        let (verb, doing) = match kind {
+            Kind::Check => ("checked", "checking"),
+            Kind::Erase => ("erased", "erasing"),
+            Kind::Write => ("written", "writing"),
+        };
+        let block = result.block;
+        let last = first.saturating_add(count.saturating_sub(1));
+        if block == first {
+            self.answered();
+            show(
+                Row::Command,
+                format_args!("{doing} blocks {first} to {last}"),
+            );
+        }
+        let done = block.wrapping_sub(first).saturating_add(1);
+        // A check that finds a mark has done its job.
+        let found = kind == Kind::Check && result.status == Status::MarkedBad;
+        if result.status != Status::Ok && !found {
+            let status = result.nand_status;
+            let page = result.page.map_or(-1, i32::from);
+            show(
+                Row::Progress,
+                format_args!("{block} not {verb}, {done} of {count}"),
+            );
+            // For an erase or a program, the NAND row says what the error
+            // code means; for a read, it shows the code of each page that
+            // failed (`nand::describe` has them all).
+            let mut error = RowText::EMPTY;
+            if result.error != 0 {
+                let _ = write!(error, ", error {}", result.error);
+            }
+            show(
+                Row::Error,
+                format_args!(
+                    "block {block}: {}\npage {page}, status {status:02x}, erases {}{}",
+                    refusal(result.status),
+                    result.erases,
+                    error.as_str()
+                ),
+            );
+            return;
+        }
+        if block < last && now < self.block_due {
+            return;
+        }
+        self.block_due = now + REDRAW;
+        if kind == Kind::Check {
+            let what = if result.bits & RESULT_UNREADABLE != 0 {
+                "unreadable"
+            } else if result.bits & RESULT_FCB != 0 {
+                "an FCB"
+            } else if found {
+                "marked bad"
+            } else {
+                "good"
+            };
+            show(
+                Row::Progress,
+                format_args!("{block} is {what}, {done} of {count}"),
+            );
+        } else {
+            show(
+                Row::Progress,
+                format_args!("{block} {verb}, {done} of {count}"),
+            );
         }
     }
 
@@ -532,6 +642,8 @@ impl Session {
         match self.lost {
             Some(LinkError::Reset) => "reset by the computer, waiting",
             Some(LinkError::Disconnected) => "computer gone, waiting for it",
+            Some(LinkError::Failed) => "transfer failed, waiting",
+            None if self.unlocked => "unlocked: the next command writes",
             None if self.connected => "connected, waiting for a command",
             None => "waiting for the computer",
         }
@@ -566,13 +678,13 @@ impl Session {
             let percent = percent(done, count);
             show(
                 Row::Progress,
-                format_args!("block {block}, {done} of {count} ({percent} %)"),
+                format_args!("read {block}, {done} of {count} ({percent} %)"),
             );
         } else {
             let (blocks, percent) = (self.blocks, percent(block.saturating_add(1), self.blocks));
             show(
                 Row::Progress,
-                format_args!("block {block} of {blocks} ({percent} %)"),
+                format_args!("read {block} of {blocks} ({percent} %)"),
             );
         }
     }
@@ -611,14 +723,50 @@ impl Session {
     }
 }
 
-/// Why `serve` refused a command.
-fn refusal(status: Status) -> &'static str {
+// Line 1 of the Error row for a block that failed, "block 4095: " and its
+// `refusal`, has to fit the row: a line that ends with "\n" is cut
+// (`split_line`).
+const _: () = {
+    let advance = FONT_7X13.character_size.width + FONT_7X13.character_spacing;
+    let columns = (WIDTH as i32 - MARGIN - TOPIC_X) / advance as i32;
+    let failed = [
+        Status::MarkedBad,
+        Status::BadTransfer,
+        Status::EraseFailed,
+        Status::ProgramFailed,
+        Status::VerifyFailed,
+        Status::TooManyErases,
+        Status::Unknown,
+        Status::WriteProtect,
+        Status::Reserved,
+    ];
+    let mut n = 0;
+    while n < failed.len() {
+        assert!("block 4095: ".len() + refusal(failed[n]).len() <= columns as usize);
+        n += 1;
+    }
+};
+
+/// Why `serve` refused a command, or a block failed: short, for the Error
+/// row.
+const fn refusal(status: Status) -> &'static str {
     match status {
         Status::Ok => "no reason",
         Status::BadCommand => "not a command this helper knows",
         Status::OutOfRange => "blocks outside the NAND",
         Status::NoNand => "the NAND can't be read",
         Status::Internal => "a block is too big for the buffer",
+        Status::Locked => "locked",
+        Status::MarkedBad => "marked bad",
+        Status::BadTransfer => "data did not arrive whole",
+        Status::EraseFailed => "erase failed",
+        Status::ProgramFailed => "program failed",
+        Status::VerifyFailed => "did not read back right",
+        Status::TooManyErases => "erased too often",
+        Status::Unknown => "failed, state unknown",
+        Status::WriteProtect => "WP# not working: no writes",
+        Status::Reserved => "FCB block: not like this",
+        Status::Unfinished => "a write did not finish: no restart",
         Status::Other(_) => "unknown reason",
     }
 }

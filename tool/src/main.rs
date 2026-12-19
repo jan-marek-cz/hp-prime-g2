@@ -14,6 +14,7 @@ mod session;
 mod usb;
 mod util;
 mod uuu;
+mod write_test;
 
 use std::env;
 use std::process::ExitCode;
@@ -68,6 +69,8 @@ fn main() -> ExitCode {
         Some("restore") => restore::run(&args[1..]),
         Some("install") => install::run(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
+        // Not in USAGE: for the tests of PLAN.md, 2.7.
+        Some("write-test") => write_test::run(&args[1..]),
         None | Some("help" | "-h" | "--help") => {
             print!("{USAGE}");
             Ok(())
@@ -77,19 +80,30 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("\nError: {e}");
-            if command == Some("backup") && args.iter().any(|a| a == "--rust") {
-                // An error with advice of its own says what to do instead.
-                if !e.is::<rust_helper::Advice>() {
-                    eprintln!("{}", rust_helper::AFTER_ERROR);
-                }
-            } else if matches!(command, Some("backup" | "restore" | "install")) {
-                eprintln!(
-                    "If the helper Linux still runs on the calculator, the same command\n\
-                     uses it again. Or press RESET on its back for the HP firmware."
-                );
-            }
+            eprint!("{}", error_text(&args, e.as_ref()));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// What `prime` prints for an error of the command in `args`: the error,
+/// then what to do next, unless the error says that itself.
+fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String {
+    let command = args.first().map(String::as_str);
+    let rust = command == Some("backup") && args.iter().any(|a| a == "--rust");
+    let next = if rust || command == Some("write-test") {
+        // An error with advice of its own says what to do instead.
+        (!e.is::<rust_helper::Advice>()).then_some(rust_helper::AFTER_ERROR)
+    } else if matches!(command, Some("backup" | "restore" | "install")) {
+        Some(
+            "If the helper Linux still runs on the calculator, the same command\n\
+             uses it again. Or press RESET on its back for the HP firmware.",
+        )
+    } else {
+        None
+    };
+    match next {
+        Some(next) => format!("\nError: {e}\n{next}\n"),
+        None => format!("\nError: {e}\n"),
     }
 }

@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(header.sha256, hex(&Sha256::digest(&raw)));
         assert_eq!(summary.sha256, header.sha256);
         let keys: Vec<&str> = header.notes.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["made-by", "helper", "nand-id"]);
+        assert_eq!(keys, ["made-by", "helper", "nand-id", "nand-status"]);
         assert!(header.notes[1].1.contains("Rust"));
         assert_eq!(header.notes[2].1, "ad dc 90 95 56 00 00 00");
 

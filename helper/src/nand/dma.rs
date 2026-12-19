@@ -9,22 +9,13 @@ use core::mem;
 use embassy_time::Duration;
 
 use super::registers::*;
-use super::{Failure, Opcode, poll, wait_until};
+use super::transfer::Step;
+use super::{Failure, poll, wait_until};
 use crate::regs::{clear, dmb, dsb, read, set, write};
 
-/// One descriptor of a chain.
-pub enum Step<'a> {
-    /// Sends `Opcode` with CLE, then the address bytes with ALE.
-    Command(Opcode, &'a [u8]),
-    /// Reads `buf.len()` bytes from the chip into `buf`. It has to lie in the
-    /// uncached `.dma` section ([`holds`]): the DMA goes past the cache.
-    Read(&'a mut [u8]),
-    /// Reads that many bytes into the driver's own buffer, see [`reply`].
-    Reply(u16),
-}
-
-/// The longest chain: a command and its answer.
-const STEPS: usize = 2;
+/// The longest chain: PROGRAM's command and address, its page, and its
+/// confirmation.
+const STEPS: usize = 3;
 
 /// What the DMA reads for one step.
 #[repr(C, align(64))]
@@ -148,7 +139,11 @@ pub async fn run(steps: &mut [Step<'_>], timeout: Duration) -> Result<(), Failur
     let total = steps.len();
     for (index, step) in steps.iter_mut().enumerate() {
         let last = index + 1 == total;
-        let (direction, buffer, ctrl0, count) = match step {
+        // Whether the bytes go out as a command, an address or data, and
+        // how many, is decided in `transfer` only (rule 9).
+        let count = step.count();
+        let (direction, ctrl0) = step.transfer();
+        let buffer = match step {
             Step::Command(opcode, address) => {
                 let mut bytes = EMPTY_LINE;
                 bytes.0[0] = *opcode as u8;
@@ -156,26 +151,25 @@ pub async fn run(steps: &mut [Step<'_>], timeout: Duration) -> Result<(), Failur
                 let line = command_line(index);
                 // Safety: the driver's own memory, and the channel is idle.
                 unsafe { line.write_volatile(bytes) };
-                let count = 1 + address.len() as u32;
-                (
-                    CMD_COMMAND_DMA_READ,
-                    line as u32,
-                    gpmi_ctrl0_command(count),
-                    count,
-                )
+                line as u32
             }
             Step::Read(buf) => {
                 assert!(buf.len() <= u16::MAX as usize);
-                let count = buf.len() as u32;
                 // From the `&mut`: the DMA writes through this address.
-                let to = buf.as_mut_ptr() as u32;
-                (CMD_COMMAND_DMA_WRITE, to, gpmi_ctrl0_read(count), count)
+                buf.as_mut_ptr() as u32
+            }
+            Step::Write(data) => {
+                assert!(data.len() <= u16::MAX as usize);
+                data.as_ptr() as u32
             }
             Step::Reply(length) => {
-                let count = u32::from(*length);
-                assert!(count as usize <= size_of::<Line>());
-                let to = reply_line() as u32;
-                (CMD_COMMAND_DMA_WRITE, to, gpmi_ctrl0_read(count), count)
+                assert!(usize::from(*length) <= size_of::<Line>());
+                let line = reply_line();
+                // Zeros first: a reply that the DMA did not write reads as
+                // status 0x00, busy, which never passes for a finished erase
+                // or program. Safety: as above.
+                unsafe { line.write_volatile(EMPTY_LINE) };
+                line as u32
             }
         };
         let value = Descriptor {

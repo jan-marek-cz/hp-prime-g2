@@ -1,9 +1,25 @@
 # Plan: replacing the helper Linux with the Rust helper
 
 This file says where `prime` stands and how to go on. It was written on
-2026-12-18, after step 1 worked on the calculator. Do the steps in order. Each
-one ends with a test on the real G2 before the next one starts. Anything that
-writes the NAND in a new way needs the project owner's go first.
+2026-12-18, after step 1 worked on the calculator. It was updated on
+2026-12-19 after an independent check of the plan against the code, the
+datasheet and the backups.
+
+Do the steps in order. Each one ends with a test on the real G2 before the
+next one starts. Anything that writes the NAND in a new way needs the project
+owner's go first.
+
+## Before anything else: keep the 1116 backup safe
+
+`hp-prime-backup-2026-12-18-1116.bin` is the only copy of the start of HP's
+boot program. Keep it, and a second copy of it somewhere else, such as an
+external disk. Without it the HP system can't come back.
+- HP's boot program (FW1) fills blocks 12-73.
+- `prime install` has put framework programs into blocks 12-13 since that
+  backup was made. Block 12 holds `flight`, and block 13 the tail of an earlier
+  `python` install.
+- Blocks 14-73 still hold the rest of HP's program.
+- The 0848 backup holds HP's start too, if you still have it.
 
 ## Where it stands
 
@@ -11,10 +27,10 @@ writes the NAND in a new way needs the project owner's go first.
 
 **The helper Linux.** This is zephray's prinux, which `prime` downloads and
 caches. `backup`, `restore` and `install` drive `nanddump`, `flash_erase` and
-`nandwrite` through uuu scripts. It is proven on the G2, but two extra pieces
-are needed around it:
-- Restoring blocks 0-3 (the boot ROM's FCB) needs a patched U-Boot that scrubs
-  those blocks first.
+`nandwrite` through uuu scripts. It is proven on the G2. Two extra pieces are
+needed around it:
+- A patched U-Boot scrubs blocks 0-3 (the boot ROM's FCB) before they can be
+  restored.
 - `tool/mem32` clears the boot-mode override before Linux restarts.
 
 **The Rust helper** (`helper/`). This repository's own program for the
@@ -35,10 +51,30 @@ from RAM, the same way `prime flash` starts a program.
 - The calculator restarted by itself at the end (as far as the user saw).
 - macOS asked whether to allow the new USB accessory.
 
-## Step 1b: loose ends of step 1 (small, read-only)
+**Step 2, milestones 2a and 2b: written; tests 0 and A passed on the
+calculator** (2026-12-19). Test B (2.7) comes next: the first erase and write.
+- The helper erases and writes (protocol version 3). WP# goes high only for
+  each erase or program.
+- `prime write-test` (hidden) drives tests A and B.
+- Tests on the computer: the helper's command loop against a fake NAND
+  (`tool/protocol/src/fake.rs`), and `prime write-test` against the same loop
+  on a thread.
+- Three independent reviews (2026-12-19) found nothing that could damage
+  the NAND. What they did find is fixed: rules 4, 9, 10, 13 and 15 below say
+  how, and so do 2.4, 2.5 and 2.7. Still open: the waits in rule 11.
+
+## Step 1b: loose ends of step 1 (read-only)
 
 - [x] Commit step 1. Done: "removing linux as dependency" and "tested",
   2026-12-18.
+- [x] Read the NAND status byte: the chip's READ STATUS after its reset. Bit 7
+  is 1 only when the chip is *not* write-protected.
+  - The helper shows it on its screen (NAND row, `status xx`).
+  - `prime backup --rust` prints it and writes it into the backup header as
+    `nand-status`, and test A (2.7) prints it.
+  - `60` means WP# is wired, and the helper holds it low, as intended.
+    `e0` would have meant that the pin does nothing on the G2.
+  - **Result (2026-12-19, tests 0 and A): `60`.** WP# reaches the chip.
 - [ ] Try the error paths on the calculator, each with
   `prime backup --rust x.bin`:
   - Ctrl-C in the middle, then the same command again. It should reuse the
@@ -49,193 +85,528 @@ from RAM, the same way `prime flash` starts a program.
     land in recovery mode again, with a black screen. RESET then starts the
     program in flash. This is expected: after the tweezers, the boot mode stays
     latched until RESET or power-off.
-- [ ] Read the NAND status byte. The helper shows it on its screen (NAND row,
-  `status xx`) and sends it in `Info`. It is the chip's READ STATUS after its
-  reset; bit 7 is 1 only when the chip is *not* write-protected.
-  - `60` means WP# is wired and held low by the helper, as intended.
-  - `e0` means the pin does nothing on the G2. Then rule 1 of step 2 protects
-    nothing, and rule 2 matters all the more.
-  - Worth printing in `prime`'s output and the backup header too, which today
-    show only the NAND ID.
-- [ ] Re-run the independent review of the helper. It was cut off by a usage
-  limit before it returned anything.
-  - Lenses: USB, NAND, runtime, host, and the whole run end to end.
-  - A skeptic checks each finding.
-  - Fix what is confirmed.
-- [ ] Speed: optional at this point. See "Later" below.
+- [x] The independent review of the helper's step-1 code was cut off by a usage
+  limit. Done within the two reviews of step 2 (2026-12-19), which went
+  through the same files: the USB and NAND drivers and the command loop.
 
 ## Step 2: writing through the Rust helper
 
 **Goal:** `prime install --rust` and `prime restore --rust`, with no helper
 Linux, no U-Boot scrub and no mem32.
 
-This is the risky part.
-- A bug can damage what is in the NAND. That can be repaired from a backup,
-  because recovery mode is in the boot ROM and always works.
-- A bug can also erase factory bad-block marks. That can never be repaired.
+**What can and can't be repaired.** Anything in the NAND can be repaired from
+a backup, under two conditions:
+- Recovery mode is entered with the tweezers. Esc+RESET needs a working
+  program of this framework in FW1, which a failed write may break.
+- The restore uses a way proven on this G2. For blocks 0-3 that is today only
+  the Linux one, with the U-Boot scrub.
 
-So the safety rules come first. Before any write test, make a fresh backup and
-check it with `prime compare` against a second one.
+A backup can't repair:
+- the factory's bad-block marks of blocks that are not on record. The four
+  known ones are recorded in HP's DBBT and in the backups, so they could be
+  marked again, but don't rely on that;
+- blocks worn out by repeated erases;
+- HP data written after the backup;
+- anything locked by the chip's undocumented non-volatile protection commands
+  (see rule 9).
 
-### 2.1 Safety rules (settle these before writing code)
+Before any write test, make a fresh backup and check it with `prime compare`
+against a second one. Write only with a charged battery or with USB power.
 
-1. **WP# is low except during one erase or program operation.**
-   - The driver raises it (GPMI CTRL1 DEV_RESET = 1) right before the
-     operation and lowers it right after, on every error path too.
-   - READ STATUS bit 7 shows the pin: check that it is 1 while writing and 0
-     afterwards. This also tests how WP# is wired, at no cost.
-2. **The helper refuses every write until the computer unlocks it** with the
-   chip's unique ID (a new command, such as `Unlock { soc_uid }`).
-   - A stray or garbled command then can't write.
-   - A session can't write a calculator other than the one `prime` checked.
-   - A backup never unlocks.
-3. **Factory bad blocks are never erased or programmed.**
-   - Their mark is a byte other than 0xFF in physical byte 2048 (the first
-     spare byte) of page 0 or page 1 (`docs/research/nand.md`, from the Hynix
-     datasheet).
-   - Erasing such a block loses the mark for good.
-   - Linux reported blocks 1215, 1664, 3159 and 3592 on this G2. Check them
-     again from a backup.
-   - The helper checks the mark itself before it erases, whatever the computer
-     asks.
-4. **Blocks 0-3 (the FCB) need an explicit flag.**
-   - The boot ROM's FCB has a 0x00 where the factory mark would be, so rule 3
-     would refuse these blocks.
-   - The flag allows them. `prime` sets it only when it restores FCB blocks
-     (what `--rewrite 0-3` and the U-Boot scrub do today).
-   - Decide: should the helper also require that the data for those blocks
-     parses as an FCB?
-5. **Every write is checked before the next one.**
-   - After every erase, the block must read back as all 0xFF.
-   - After every program, the page must read back exactly as sent.
-   - Any difference stops the run, and the page is reported. `prime` never
-     goes on to the next block.
-6. **Pages of a block are programmed in order, 0 to 63.** The NAND requires
-   this.
-7. **Decide: one helper image or two.** Two images would be a read-only one
-   for `backup` and a writing one for `install`/`restore`, chosen by a cargo
-   feature. Two images mean a bug in a backup cannot write anything. One image
-   is simpler.
-   - Suggested: one image, with rule 2 as the guard.
+### 2.1 Safety rules (settled before code is written)
 
-### 2.2 NAND driver (`helper/src/nand/`)
+**A. Write protection and locking**
 
-- **PROGRAM:** 0x80, 5 address bytes, 2112 data bytes, 0x10, wait for ready,
-  then READ STATUS (bit 0 = failed).
-- **ERASE:** 0x60, 3 row address bytes, 0xD0, wait for ready, then READ
-  STATUS.
-- Timeouts come from the Hynix datasheet, with a margin (see
-  `docs/research/nand.md`): tPROG is at most 700 µs, tBERS at most 10 ms.
-  After WP# goes high, wait at least tWW (100 ns) before the command.
-- The data goes out by DMA from the buffer in `.dma`, memory to GPMI. That is
-  the opposite direction from reads.
-- Make WP# a guard type that lowers the pin when it is dropped. Keep the list
-  of opcodes short and documented: today it has only read opcodes, on purpose.
+1. **WP# timing.** WP# is high only around one erase or program operation:
+   1. Raise it (GPMI CTRL1 DEV_RESET = 1).
+   2. Wait at least tWW (100 ns).
+   3. Run the operation.
+   4. Wait until the chip is ready (R/B# high).
+   5. Lower WP#.
 
-### 2.3 USB: large transfers from the computer (`helper/src/usb.rs`, `usb/queue.rs`)
+   Never lower WP# while the chip is busy. That aborts the operation, like a
+   RESET, and leaves the cells half written (datasheet §4.3).
+   - **Ready timeout** (margin above tPROG ≤ 700 µs and tBERS ≤ 10 ms): send
+     RESET, wait tRST (at most 500 µs), lower WP#, and report the block as
+     *unknown*. Such a block must be erased and rewritten. It never counts as
+     programmed.
+   - **No read retries.** Never run the read path's `recover()` or its second
+     try during a program or erase. `recover()` lowers WP# and sends RESET.
+   - **The WP# guard** covers early exits only. With `panic = "abort"`, a panic
+     leaves WP# as it is. That is harmless only because nothing drives the bus
+     afterwards.
+   - **Success** means status bit 6 = 1 and bit 0 = 0.
+   - **Bit 7:** if step 1b showed `60`, bit 7 must be 1 while WP# is high and 0
+     after it is lowered; if it does not follow the pin, the run stops. If 1b
+     showed `e0`, bit 7 is only reported.
+2. **One unlock per command.**
+   - `Unlock { soc_uid }` comes right before one write or erase command and
+     covers exactly that command.
+   - The helper locks again when that command ends, on REQUEST_RESET, on a bus
+     reset or disconnect, and on any error.
+   - So a helper left running after an interrupted restore can't be made to
+     write by a later `prime backup`.
+   - The chip ID is no secret: it is the USB serial number and is in `Info`.
+     The unlock only stops stray or garbled commands.
+   - This per-command lock is what makes one image (rule 15) safe.
+3. **No Shift+On while unlocked.** While the helper is unlocked,
+   `system::set_shift_on_turns_off(false)`, so that Shift+On can't power the
+   calculator off in the middle of a block.
 
-- Today the helper receives only 16-byte commands. It takes them one packet at
-  a time from a small buffer and copies them.
-- Writing needs whole blocks from the computer: 135 KiB plus a trailer.
-- So: prime the OUT endpoint with a chain of transfer descriptors that point
-  straight into the buffer `serve` uses. Cut it the way IN transfers are cut
-  today (`usb/chain.rs`).
-- End the transfer at its length or at a short packet.
-- Test the cutting in `tool/helper-tests`.
+**B. Bad blocks**
 
-### 2.4 Protocol (`tool/protocol`), version 2
+4. **Factory bad blocks are never erased or programmed**, except blocks 0-3
+   under rule 5.
+   - **The mark:** a byte other than 0xFF in physical byte 2048 (the first
+     spare byte) of page 0 or page 1. An erase wipes it, and after that nothing
+     on the chip remembers the block (datasheet §8.3).
+   - **Known on this G2:** blocks 1215, 1664, 3159 and 3592. Their pages 0 and
+     1 are all 0x00, and HP's DBBT lists the same four.
+   - **The helper checks the mark** by reading pages 0 and 1 right before each
+     erase, at the row address the erase will send. One function computes the
+     3 row bytes for both. A read error counts as marked. The page buffer is
+     filled with 0x00 before each of these reads, so a read that does nothing
+     counts as marked too, and never passes on the 0xFF that the block before
+     left in the buffer (found by the review of 2026-12-19, test
+     `lazy_reads_of_marks`).
+   - **`prime` keeps a deny list:**
+     - blocks marked in the backup (`format::linux_bad`; raw offset 2048 is
+       physical byte 2048);
+     - blocks in the DBBT;
+     - blocks marked now.
+   - **A block marked in the backup but not now** is reported as "mark lost".
+     Marking it again is a separate step that needs the owner's go.
+   - **With `--other-calculator`,** marked blocks and blocks 4-7 are never
+     written.
+   - **Test the rule before any erase**, with a check-only command: blocks 0-3
+     without the flag and the four factory-bad blocks must answer
+     "marked bad". Never test the rule by erasing a marked block.
+5. **Blocks 0-3 (FCB).**
+   - **What makes them look bad:** an FCB block has 0x00 at physical byte 2048
+     of page 0 only. Page 1's byte 2048 is 0xFF, pages 1-63 are erased, and
+     page 0 has `FCB ` at physical byte 36 and `00 00 00 01` at byte 40. A
+     factory-bad block has pages 0 and 1 all 0x00. The datasheet guarantees
+     only block 0.
+   - **The helper accepts the FCB flag only if all of these hold:**
+     1. the block is one of 0-3;
+     2. the command is a write of exactly one block, never an erase-only
+        command;
+     3. the block now is fully erased or has that FCB signature;
+     4. the new data's page 0 has the signature, and its pages 1-63 are 0xFF.
+   - **`prime` adds its own checks:**
+     - The new data must parse with `Fcb::parse`, with the same firmware and
+       DBBT pointers as the current FCB.
+     - It writes one copy at a time, and reads back and parses each copy before
+       it erases the next.
+6. **Grown bad blocks and wear.**
+   - **A failed erase or program** (bit 0 = 1 with bit 6 = 1) means the block
+     went bad.
+     - Report it and never mark it automatically.
+     - The user can skip it explicitly (`--skip BLOCKS`), so that the rest can
+       be restored.
+   - **Erase cap:** the helper allows 3 erases per block until it starts again
+     (`MAX_ERASES`) and refuses more. `prime write-test` checks the count
+     before it writes: test B erases its block twice.
+   - **Retries:** `prime` retries a failed block at most once, with a fresh
+     erase and a full rewrite.
+   - **The DBBT is not updated.** Restoring blocks 4-7 is refused if the
+     current DBBT lists blocks that the backup's DBBT doesn't.
+   - **Blocks marked now but not in the backup** are listed.
 
-- **`Unlock { soc_uid }`** answers with a Header.
-- **`WriteBlocks { first, count, flags }`** answers with a Header. Then, for
-  each block:
-  1. The computer sends one transfer: the raw pages in chip order, then a
-     trailer with the block number and a CRC-32.
-  2. The helper checks the CRC, then the block's mark (rules 3 and 4).
-  3. It erases, programs, reads back and compares.
-  4. It answers with a short result: the block, a status, the first failing
-     page, and the NAND status byte.
-- **Maybe `EraseBlocks`:** for blocks that are empty in the backup, an erase
-  is enough.
-- **New statuses:** Locked, MarkedBad, EraseFailed, ProgramFailed,
-  VerifyFailed.
-- **`VERSION` goes to 2.** `prime` already refuses a helper of another version
-  and says what to do.
-- **Tests:** extend the in-process harness of `device.rs` with a fake NAND
-  that can erase and program, and that can be made to fail:
-  - status "failed";
-  - a flipped bit on read-back;
-  - a marked block;
-  - a wrong CRC;
+**C. Programming**
+
+7. **Pages: in order, once each, and empty ones skipped.**
+   - **Skip all-0xFF pages.** Pages that are all 0xFF in chip order are not
+     programmed; the erase check has already shown they read 0xFF.
+     - HP leaves blocks partly written and adds pages to them later: for
+       example, block 1057 has only pages 0-13 programmed.
+     - Programming 0xFF into the rest would break the chip's rule that pages
+       are programmed in order, once HP adds a page.
+     - It would also use up one of the 4 allowed partial programs of each such
+       page.
+     - The Linux way (`nandwrite`) programs 0xFF pages too.
+   - **Order and count:** the other pages are programmed in increasing order,
+     each at most once per erase.
+   - **After a failure,** a page is never programmed again without erasing the
+     block and rewriting it from page 0.
+8. **The bytes programmed are the bytes checked.**
+   - **Whole transfers only.** A block transfer ends only at its exact length
+     or with a short packet. A transfer that is cut short, also by the 100 ms
+     gap `receive()` allows today, is refused before any erase.
+   - **The trailer names the block.** The helper writes block `first + i` only
+     if the trailer says so. The trailer's CRC-32 covers the pages, the block
+     number and the flags. A bad transfer has its own status and never leads
+     to an erase.
+   - **Optional:** the trailer also carries the CRC of the block as `prime`
+     read it, and the helper erases only if the block still reads that way.
+   - **Priming:** the OUT endpoint is primed for block data only after the
+     previous block's program and check are done and its result has been
+     sent. `prime` sends block N+1 only after it has read block N's result.
+     Double buffering needs a second buffer, never the one being programmed.
+   - **Replies never go into the block buffer during a write.** Today `serve`
+     writes every reply header into `buffer[0..16]`.
+9. **Command bytes.**
+   - **New opcodes:** exactly 0x80, 0x10, 0x60 and 0xD0, next to today's 0xFF,
+     0x90, 0x70, 0x00 and 0x30.
+   - **The data step has its own CTRL0:** WRITE, ADDRESS = DATA, 8-bit, and the
+     count (`0x0080_0840` for 2112 bytes), with const asserts like the read
+     values.
+   - **Only command steps send with CLE,** and a test checks this. The chip has
+     non-volatile protection commands that are covered by an NDA, not
+     documented, and lock data permanently. A data byte sent with CLE would be
+     taken as a command. The opcodes, the steps of a DMA chain, and which
+     step sends how are all in one place, `helper/src/nand/transfer.rs`;
+     `dma.rs` only fills in the addresses. `tool/helper-tests` tests it
+     (`known_commands_only`, `steps`, `only_commands_with_cle`).
+   - **Erase sends exactly 3 row bytes.** Unit tests: block 1 → `40 00 00`,
+     1215 → `C0 2F 01`, 4095 → `C0 FF 03`. Any block number read as a page
+     number would land in blocks 0-63.
+
+**D. Checking**
+
+10. **Every erase and program is read back.**
+    - **After an erase:** all 64 × 2112 bytes must read 0xFF, with one re-read
+      if they don't.
+    - **After a program:** the page is read back into a separate buffer in
+      `.dma`. That buffer is filled with the complement of the expected data
+      first, so that a read that does nothing can't pass. The comparison is
+      exact, with one re-read on a mismatch; after that it is VerifyFailed.
+    - **READ STATUS:** the reply's bytes are set to 0x00 before each status
+      read, so a read that does nothing reads "busy", never "done".
+    - **After page 63:** the whole block is read again, each page into a
+      buffer filled with the complement of its data first, and its CRC-32
+      must equal the trailer's.
+    - **Reads for the computer:** before each block of a `ReadBlocks`, the
+      helper changes every byte of its block buffer, and none to 0xFF (0x00
+      becomes 0x5A, any other byte its complement). So a read that does
+      nothing can't send back the block that a write left there, nor the
+      block read before, nor pass for an erased page, not even with the
+      zeros the buffer starts with. The computer's read back after a write
+      is then a check of its own (tests `reads_come_from_the_chip` and
+      `reads_that_do_nothing`; test B's own check of an empty block,
+      `lazy_reads_on_a_fresh_helper`). It costs a few milliseconds a block.
+    - **A read that fails in these checks** gives VerifyFailed with the NAND
+      driver's error code of its last try.
+    - **Before `Restart`:** `prime` reads every written block back and compares
+      it exactly.
+    - **No noise tolerance.** Written blocks and the tests below need 0
+      differing bits. The 2-bit tolerance of `compare` (`NOISE_BITS`) is only
+      for blocks that were not written. This chip has shown no raw-read noise
+      so far: the Rust and Linux backups were the same bit for bit.
+
+**E. Interruptions**
+
+11. **A started block is finished.** Once a block's erase has started, the
+    helper finishes the program and the check, whatever USB does.
+    - No NAND work runs in a `select` against USB events.
+    - The result is kept, the helper locks again, and the screen shows it.
+    - **Open (for 2c):** two waits of the helper have no time limit: for the
+      command after an `Unlock`, and for the computer to take a result. If
+      `prime` is killed right then, the helper stays unlocked, and Shift+On
+      stays off, until RESET or the next `prime` run (which resets the
+      connection first). No NAND work runs meanwhile, and the screen's bottom
+      line says that Shift+On is off. Bound both waits, and lock as soon as
+      the last block's NAND work is done.
+12. **A block with no result is unknown.** `prime` treats a block whose result
+    it did not get as unknown.
+    - The next run starts with a full comparison, then erases and rewrites
+      every block that differs.
+    - It never continues a partly programmed block.
+13. **No restart after an error.** After any error or lost link, `prime` does
+    not send `Restart`.
+    - A restart could boot a half-written FW1, and then only the tweezers
+      reach recovery mode.
+    - `prime` leaves the helper running and says to run the same command
+      again.
+    - `Restart` comes only after every block is checked.
+    - **The helper holds to it too,** block by block: it refuses `Restart`
+      (status Unfinished) while a block is unfinished. At the first erase of
+      an erase or write command, that block and all the command's blocks
+      after it become unfinished. A block stops being unfinished only when an
+      erase or write of it ends well, in that command or a later one. So a
+      half-written FW1 block keeps the helper from restarting, whatever else
+      ends well in between, and so does a write that stopped between two
+      blocks (test `unfinished_blocks`).
+14. **Power:** write only with a charged battery or with USB power.
+
+**F. The helper image**
+
+15. **One image for reading and writing,** with rule 2 as its guard.
+    - The alternative is two images: a read-only one for `backup` and a writing
+      one, chosen by a cargo feature. Then a bug in a backup could not write
+      at all.
+    - One image is simpler. Suggested: one image.
+    - **The image matches its sources.** `helper/build.sh` builds the helper
+      from nothing, in a folder of its own (cargo tells changes by file times
+      only). It writes the SHA-256 of the helper's sources
+      (`helper/sources.sh`: everything that goes into the image, `helper/`
+      and `tools/run.sh` included) and the image's own SHA-256 next to the
+      image (`helper/prime-helper.imx.sources`); if the sources changed
+      during the build (Cargo.lock), it stops. `tool/build.rs` computes both
+      again: a release build of `prime` (`cargo install`) stops while either
+      differs, and it checks on every release build; other builds warn. A
+      test checks that `helper/sources.sh` and `tool/build.rs` hash alike
+      (`sources_hashed_alike`).
+
+### 2.2 Milestones
+
+Each milestone ends with its tests on the calculator (2.7).
+
+- **2a and 2b, built together:**
+  - Protocol version 2.
+  - The NAND driver's erase and program, under rules 1, 7, 9 and 10.
+  - Large transfers from the computer (rule 8).
+  - Unlock, write, erase and a check-only command (rules 2-4, 6 and 11).
+  - A fake NAND that behaves like the chip.
+  - On the computer, a hidden `prime write-test BLOCK [--check-only]`.
+
+  Tests A (check only, nothing written) and B (one empty block).
+
+  Status: written and tested on the computer, 2026-12-19. Tests A and B on
+  the calculator are next.
+- **2c:** `prime install --rust` and `prime restore --rust`, with:
+  - the transport trait;
+  - the deny list;
+  - `--skip` and `--only`;
+  - rules 6, 12 and 13.
+
+  Tests C, D and E. Also:
+  - After a refused `Restart` (Unfinished), `backup --rust` prints "Press
+    RESET on its back for the HP firmware": for 2c that has to say that the
+    flash may hold a half-written block, and to run the same command.
+  - The test link's helper thread (`rust_helper::testing`) takes the epoch
+    when it dequeues a transfer, so a reply to a command sent before a reset
+    can land in the new epoch. The real helper drops such replies. Fix it
+    before the tests of lost transfers that 2c needs.
+- **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
+  and G.
+
+### 2.3 NAND driver (`helper/src/nand/`)
+
+- **PROGRAM:** 0x80, 5 address bytes, 2112 data bytes out, 0x10, wait for
+  ready, then READ STATUS.
+- **ERASE:** 0x60, 3 row bytes, 0xD0, wait for ready, then READ STATUS.
+- **More DMA steps.** Today a DMA chain holds at most 2 descriptors
+  (`STEPS = 2`, asserted in `run()`), and `Step` has no variant for data out.
+  PROGRAM needs 3 descriptors, or two chains.
+- **Data out goes by DMA** from a buffer in `.dma`: APBH "DMA read", memory to
+  GPMI, the opposite direction from reads.
+
+### 2.4 USB: large transfers from the computer (`helper/src/usb.rs`, `usb/queue.rs`)
+
+- **Today:** the helper receives only 16-byte commands. It takes them one
+  packet at a time from a small buffer and copies them. A transfer ends with a
+  short packet or after a 100 ms gap.
+- **Block data:** 135,168 bytes (132 KiB) plus a 16-byte trailer, 135,184
+  bytes in all. That fits the helper's 136 KiB buffer.
+- **How:** prime the OUT endpoint with a chain of transfer descriptors that
+  point straight into that buffer, cut the way IN transfers are cut today
+  (`usb/chain.rs`). Do this only when block data is expected (rule 8).
+- **Tests:** test the cutting in `tool/helper-tests`.
+- **A limit:** the helper waits at most 10 s for a block's transfer. Then the
+  command ends and the helper locks again, so that Shift+On works again. The
+  helper's own failures there (this limit, a transfer error) end the command
+  as `LinkError::Failed`, shown as "transfer failed", not as a reset by the
+  computer. The other waits: rule 11.
+
+### 2.5 Protocol (`tool/protocol`), version 2, now 3
+
+- **Commands stay 16 bytes:** the magic `PRMC`, an opcode word and two u32
+  words. `decode` refuses any other length.
+  - Flags go into the upper half of the opcode word, with the opcode in the
+    lower half.
+  - `Unlock { soc_uid }` uses both u32 words.
+- **New commands:**
+  - `Unlock { soc_uid }`;
+  - `WriteBlocks { first, count }`, with an FCB flag;
+  - `EraseBlocks { first, count }`;
+  - `CheckBlocks { first, count }`: marks only, nothing written.
+- **Per block of a write:**
+  1. The computer sends one transfer: the pages in chip order, then a trailer
+     with the block number, the flags and a CRC-32 over all three.
+  2. The helper answers with a result: the block, a status, the first failing
+     page, the NAND status byte, the block's erase count and, since version 3,
+     the NAND driver's error code when one of its calls failed: the erase or
+     program of Unknown, a read of the marks, or the last read of a check
+     (VerifyFailed). The helper's `nand::describe` table says what each code
+     means; the screen shows the code too.
+- **New statuses:**
+  - Locked;
+  - MarkedBad;
+  - BadTransfer;
+  - EraseFailed;
+  - ProgramFailed;
+  - VerifyFailed;
+  - TooManyErases;
+  - Unknown (the erase or program did not finish: the chip stayed busy, or
+    the controller or its DMA failed; the result carries the error code);
+  - WriteProtect (bit 7 of the status did not follow WP#: writing stays off
+    until the helper restarts);
+  - Reserved (the FCB flag where rule 5 does not allow it, or a block 0-3
+    without it);
+  - Unfinished (`Restart` refused, rule 13).
+- **`VERSION` goes to 2,** and to 3 with the error code (2026-12-19). `prime`
+  refuses a helper of another version and says what to do.
+- **A fake NAND that behaves like the chip,** for the tests in `device.rs`:
+  - a program only turns bits from 1 to 0;
+  - an erase sets 0xFF and records lost marks: a test fails if a block that
+    started with a mark is ever erased;
+  - pages are programmed in increasing order, at most once per erase;
+  - operations are refused while WP# is low (bit 7 = 0, no fail bit).
+- **Test cases:**
+  - the FCB flag on a block 0-3 with the factory pattern is refused;
+  - the flag is refused for blocks 4 and up (Reserved), and so is a block
+    0-3 without the flag;
+  - a link reset after the erase has started still ends with a checked block;
+  - the erase cap;
+  - a reply written into the buffer before programming is caught;
+  - a wrong CRC, or a wrong block in the trailer;
   - writing while locked.
 
-### 2.5 The computer's side (`tool/src`)
+### 2.6 The computer's side (`tool/src`)
 
-- `install.rs` and `restore.rs` read the NAND through the helper Linux today.
-  Their checks don't depend on how the bytes arrive:
-  - install: the FCB, the DBBT, HP's spare boot program, the target blocks;
-  - restore: the comparison, `--dry-run`, `--rewrite`, `--other-calculator`,
-    the question before writing.
-- Put a small trait in front of "read these blocks" and "write these blocks",
-  so that both ways use the same checks. Then add `--rust` to `install` and
-  `restore`.
-- Before sending, turn the Linux raw view into chip order with
+- **Checks that come from the Linux session today:**
+  - install refuses blocks in Linux's own bad-block list (from its messages);
+  - restore compares the geometry and the chip ID with the backup.
+
+  The trait in front of "read these blocks" and "write these blocks" must also
+  supply the geometry and the chip ID; the Rust helper's `Info` has both.
+  Linux's bad-block list is replaced by the mark check (`format::linux_bad`),
+  which finds the same 8 blocks on this G2, plus the DBBT.
+- **New options:** the deny list (rule 4), `--skip BLOCKS` (rule 6), and
+  `--only BLOCKS` for restore, to write back only some blocks (for example
+  HP's start, blocks 12-13).
+- **Chip order:** before sending, turn the Linux raw view into chip order with
   `nand::LINUX.physical_from_raw`.
-- A restore through the Rust helper needs no U-Boot: FCB blocks are written
-  with the explicit flag.
-- At the end, send `Restart` as now. The helper clears the boot override
-  itself (`system::restart_into_flash`).
+- **No U-Boot.** FCB blocks are written with the flag (milestone 2d).
+- **`Restart` only after every block is checked** (rule 13). The helper clears
+  the boot override itself (`system::restart_into_flash`).
 
-### 2.6 Tests on the calculator, in this order
+### 2.7 Tests on the calculator, in this order
 
-Do each test only after the one before it has passed.
+Do each test only after the one before it has passed. Between the backups of a
+test, the HP system must not run, because it writes its own data. That holds
+while FW1 holds a framework program.
 
-1. Make `prime backup --rust before.bin`, and a backup the Linux way as the
-   reference.
-2. **Write self-test on one block.** Pick a block that is empty (all 0xFF) in
-   `before.bin` and far from the boot area.
-   - Erase it, program a pattern, read it back, erase it again, and check it
-     reads back all 0xFF.
-   - Then run `prime backup --rust after.bin` and
-     `prime compare before.bin after.bin`: they must be the same.
-   - The self-test can be a small `prime` subcommand or a test-only option,
-     removed or hidden later.
-3. **Install.** Run `prime install --rust hello`; hello should start after the
-   restart. Compare a backup of it with one made after
-   `prime install hello` the Linux way: they must be the same.
-4. **Restore.** Run `prime restore --rust before.bin --dry-run` first, then
-   for real. The program that was there before (the HP system) should start. A
-   new backup must compare the same as `before.bin`.
-5. **FCB blocks, last:** `prime restore --rust before.bin --rewrite 0-3`. If
-   the calculator then does not start from NAND, use recovery mode (the
-   tweezers) and `prime restore` the Linux way to put it back.
+0. **Backups first:** `prime backup --rust before.bin`, and a backup the Linux
+   way as the reference.
+   **Passed 2026-12-19:** `prime compare linux.bin before.bin` found them the
+   same bit for bit, with the same chip ID; `before.bin` (protocol 2) has
+   `nand-status: 0x60`.
+1. **A: check only, nothing written** (2a).
+   `prime write-test 0-15,1215,1664,3159,3592,2398-2402 --check-only`:
+   - blocks 0-3 (without the flag) and 1215, 1664, 3159 and 3592 must answer
+     "marked bad";
+   - other blocks must answer "good";
+   - the NAND status must be `60`.
+
+   **Passed 2026-12-19,** exactly so: 0-3 marked bad (marks 00 ff) with an
+   FCB; 1215, 1664, 3159 and 3592 marked bad (00 00); 4-15 and 2398-2402
+   good; status 0x60.
+2. **B: one block written and erased** (2b). `prime write-test 2400`.
+   - **Choose the block** so that it is:
+     - empty in `before.bin` and in every older backup;
+     - between 1665 and 3158, not in the last 8 blocks;
+     - away from HP's free space at 1058-1214.
+
+     Block 2400 is erased in the 1116 backup, `linux.bin` and `nova.bin`
+     (all of 1665-3158 is), and so in `before.bin`, which test 0 found the
+     same as `linux.bin` bit for bit.
+   - **What `prime write-test` checks itself:**
+     - the block is from 8 to 4087;
+     - the NAND's status at the helper's start is `60`, as in test A;
+     - the helper finds the block good, and it reads erased, or holds only
+       parts of the test pattern from a test that stopped half way: then the
+       same command finishes it;
+     - the helper may still erase the block twice (rule 6). A helper that
+       already ran test B can't: then it says to press RESET and start again
+       from recovery mode. With one erase left it only erases the rest of a
+       pattern.
+   - **`prime write-test` leaves the helper running,** so the backup after it
+     needs no recovery mode.
+   - **The pattern** keeps 0xFF at physical byte 2048 of every page, or the
+     block would look factory-bad.
+   - **The sequence:** erase, program, read back, erase again, then check that
+     it reads all 0xFF. While the block is erased or programmed, its NAND
+     status reads 0xe0 (WP# high, no failure), unlike test A's 0x60.
+   - **Then:** `prime backup --rust after.bin` and `prime compare before.bin
+     after.bin`, which must find them the same bit for bit.
+   - **If the test stops before the last erase,** erase that block before
+     anything else: the same command does it, after RESET and recovery mode
+     if it says so. If that does not work either, a Linux-way restore of
+     `before.bin` does it.
+   - **Every error says where the block stands and what to do next,** and
+     only that (no general advice after it): nothing was written; the block
+     may hold the pattern, so run the same command; or it was erased at the
+     end and only the computer's last read back failed, so back up and
+     compare. Once the test has found a problem, any later error ends with
+     "Stop the tests here".
+3. **C: install** (2c). `prime install --rust hello`.
+   - It must report 1 block written.
+   - Its own exact read-back of block 12 must match what install computed.
+   - hello must start.
+
+   Comparing with a Linux-way `prime install hello` afterwards proves nothing.
+   That install would find hello already there and write nothing.
+4. **D: restore** (2c). `prime restore --rust before.bin --dry-run`, then the
+   same without `--dry-run`.
+   - The program that was in block 12 in `before.bin` (`flight`) must start.
+   - A new backup must be the same as `before.bin`, bit for bit.
+5. **E: interrupted on purpose** (2c). Pull the cable during a restore of a
+   few blocks, then run the same command again.
+   - It must finish.
+   - A new backup must be the same as the target, bit for bit.
+6. **F: HP's boot program back** (2d, optional). Restore only blocks 12-13 from
+   the 1116 backup (`--only 12-13`).
+   - Check the blocks exactly before the restart.
+   - The HP system must start.
+   - Then restore `before.bin` to come back, which also undoes HP's own
+     writes.
+   - A full restore of 1116 would also erase what HP has written since (blocks
+     1060-1065).
+7. **G: FCB blocks, last** (2d). `prime restore --rust before.bin --rewrite 0`
+   (one copy), check it, then do blocks 1, 2 and 3 the same way. If the
+   calculator then doesn't start from NAND, use the tweezers and the Linux way
+   of `prime restore` to put it back.
 
 ## Step 3: the Rust helper by default, the Linux way removed
 
+- [ ] **Remove the Linux way only after all of these:**
+  - tests A-G have passed bit for bit, including the interrupted write (E) and
+    HP's boot program (F);
+  - a known-good helper image (version and SHA-256) is pinned, which `prime`
+    can still start as the writer to recover with.
+
+  Until then, keep `--linux` working and tested, with the U-Boot scrub and
+  mem32.
 - [ ] `backup`, `install` and `restore` use the Rust helper by default. Keep
   `--linux` for a while as a fallback.
-- [ ] When nothing needs them any more, remove:
-  - the prinux download and cache (`tool/src/helper.rs`);
-  - the U-Boot scrub patching;
+- [ ] Move what the Rust way also uses out of `tool/src/helper.rs` and
+  `tool/src/session.rs` first: `work_dir()`, `RECOVERY_STEPS`, `IF_STUCK`,
+  `report_restart` and `report_restart_into`, with their Rust-helper messages.
+- [ ] Then remove:
+  - the prinux download and cache;
+  - the U-Boot scrub: `scrub_uboot` and `patch_env` in `helper.rs`,
+    `start_scrubbing` in `session.rs`, and its part of `restore.rs`;
   - uuu's device scripts in `tool/src/uuu.rs` (dump, write, check, restart);
   - `tool/mem32/`;
   - `tool/src/session.rs`;
-  - their sections in the README;
-  - the fake-uuu tests that only cover the Linux way.
+  - the Linux-only unit tests in `uuu.rs`, `helper.rs` and `format.rs`;
+  - the README sections about the Linux way, and the README "Status"
+    sentences about the uuu stand-in. The stand-in itself was never in the
+    repository.
 - [ ] uuu stays only to start programs over SDP, and it needs sudo on macOS.
   That changes only with "No uuu and no sudo" below.
-- [ ] README: one way to do each thing, and an updated status section.
 
 ## Later, in any order
 
-- **Speed.** Today it is 2.8 MB/s, about 47 ms per block. USB high speed
+- **Speed.** Today it is 2.8 MB/s, about 48 ms per block. USB high speed
   allows more than ten times that. Measure first: show the times per block
   (NAND, CRC, USB) on the helper's screen. The likely causes, biggest first:
-  1. **The NAND bus.** According to the comments in `nand/registers.rs`, it
-     runs at 22 MHz with 3 + 2 cycles per byte (`GPMI_TIMING0`). That is
-     225 ns a byte, about 30 ms of each block's 47 ms.
-     - The Hynix datasheet allows much shorter cycles.
-     - Faster timings, and EDO mode, need care, and a compare against a
-       known-good backup.
+  1. **The NAND bus.** It runs at 22 MHz with 3 + 2 cycles per byte
+     (`GPMI_TIMING0`), so 227 ns a byte, about 31 ms of each block's 48 ms.
+     The Hynix datasheet allows much shorter cycles. Faster timings, and EDO
+     mode, need care and a comparison against a known-good backup.
   2. **No overlap.** The next block could be read while the last one goes out
      over USB (double buffering). `.dma` has room for a second buffer.
   3. **Uncached memory.** The CRC and the copies run over uncached memory.
@@ -267,21 +638,28 @@ Do each test only after the one before it has passed.
 ## Other open items (not about the Rust helper)
 
 - **Examples.** `hello` is confirmed on the calculator: install, Shift+On to
-  turn off, On to turn on. The other examples, `flight` included, ran only in
-  the simulation, or their test on the calculator was not recorded.
+  turn off, On to turn on.
+  - `python` and then `flight` were installed on the calculator with
+    `prime install`.
+  - `flight` is in FW1 now and probably started after the step-1 restarts, but
+    no results were recorded.
+  - The other examples ran only in the simulation, or their test on the
+    calculator was not recorded.
 - **Framework changes from step 1** (`src/exceptions.rs`, the `.dma` section,
   the MMU mapping of the NAND's registers). The helper runs on them, so they
-  work. Still, run one example once (`prime flash hello`) to be sure.
+  work. The `flight` in the flash was built before them, so run one example
+  once (`prime flash hello`) to be sure.
 
 ## Where things are
 
 | What | Where |
 |---|---|
 | The helper | `helper/src/main.rs`, `usb.rs` and `usb/`, `nand/`, `screen.rs` |
-| Shared protocol | `tool/protocol/src/lib.rs` (the messages), `device.rs` (the helper's command loop) |
-| Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs` |
+| Shared protocol | `tool/protocol/src/lib.rs` (the messages), `device.rs` (the helper's command loop), `fake.rs` (the fake NAND for the tests) |
+| Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs`, `write_test.rs` (tests A and B) |
 | The Linux way (to replace) | `tool/src/session.rs`, `helper.rs`, `uuu.rs`, `install.rs`, `restore.rs`, `tool/mem32/` |
-| Formats | `tool/src/nand.rs` (page layouts, the Linux raw view), `format.rs` (the backup file) |
-| Building the helper | `helper/build.sh`, then `cargo install --path tool` (`prime` embeds the image) |
+| Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
+| Building the helper | `helper/build.sh`, then `cargo install --path tool` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own) |
 | Tests | `cd tool && cargo test --workspace` (prime, protocol, helper-tests) |
 | Research notes from step 1 | `docs/research/`: local working notes, kept out of git (USB bring-up, NAND/GPMI, USB on the computer, integration) |
+| Hynix datasheet | H27U4G8F2DTR, Rev 1.4: §3.2 page order, §3.15 RESET, §4.3 WP#, §8.2-8.3 bad blocks, Table 27 NOP = 4, Table 28 tRST |

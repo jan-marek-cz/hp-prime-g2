@@ -407,22 +407,22 @@ impl<P: Port> Transport for UsbLink<P> {
                 status: Ok(()),
                 actual_len,
                 ..
-            }) => Err(format!(
-                "the helper took {actual_len} of {} bytes of a command",
-                data.len()
-            )
-            .into()),
+            }) => Err(format!("the helper took {actual_len} of {} bytes", data.len()).into()),
             Some(Completion { status: Err(e), .. }) => {
                 if e == TransferError::Stall {
                     pipes.out.clear_halt();
                 }
-                Err(transfer_error("sending a command to the helper", e).into())
+                Err(transfer_error("sending to the helper", e).into())
             }
             None => {
                 if !drain(&mut pipes.out, timeout) {
                     self.pipes = None;
                 }
-                Err("the helper does not take commands (no answer on USB)".into())
+                Err(format!(
+                    "the helper did not take what prime sent within {} s (no answer on USB)",
+                    SEND_TIMEOUT.as_secs()
+                )
+                .into())
             }
         }
     }
@@ -788,9 +788,9 @@ mod tests {
         let e = link.send(&[1; 16]).unwrap_err().to_string();
         assert!(e.contains("took 10 of 16 bytes"), "{e}");
         let e = link.send(&[1; 16]).unwrap_err().to_string();
-        assert!(e.contains("sending a command"), "{e}");
+        assert!(e.contains("sending to the helper"), "{e}");
         let e = link.send(&[1; 16]).unwrap_err().to_string();
-        assert!(e.contains("does not take commands"), "{e}");
+        assert!(e.contains("did not take what prime sent"), "{e}");
         link.send(&[1; 16]).unwrap();
         assert_eq!(
             log(&device),

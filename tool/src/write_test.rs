@@ -1,0 +1,1277 @@
+//! `prime write-test`: the first tests of erasing and writing with the Rust
+//! helper on a calculator, tests A and B of `PLAN.md` (2.7). Not in
+//! `prime help`: it is for these tests only.
+//!
+//! - `prime write-test BLOCKS --check-only` (test A): the bad-block marks of
+//!   BLOCKS, as the helper checks them before it erases a block. Nothing is
+//!   written.
+//! - `prime write-test BLOCK` (test B): a test pattern into one empty block,
+//!   read back exactly; then the block is erased and read back as erased.
+//!   The block has to be erased, or hold only parts of the pattern from a
+//!   test that stopped half way: then the same command finishes it. The
+//!   test erases the block twice, so it runs only while the helper may
+//!   still do that (`prime_protocol::MAX_ERASES` per block until it starts
+//!   again); with one erase left, it only erases the pattern's rest.
+//!
+//! Both leave the helper running, so that the next `prime backup --rust`
+//! uses it without recovery mode.
+
+use std::error::Error;
+use std::io::{self, Write};
+
+use prime_protocol::{
+    BlockResult, Geometry as NandGeometry, MAX_ERASES, RESULT_FCB, RESULT_UNREADABLE, Status,
+};
+
+use crate::Result;
+use crate::format::{block_list, parse_block_list};
+use crate::rust_helper::{self, Advice, RustHelper, Transport, status_text};
+use crate::session::RECOVERY_STEPS;
+use crate::uuu;
+
+const USAGE: &str = "usage: prime write-test BLOCKS --check-only, or prime write-test BLOCK";
+
+/// The pages of a block that get the test pattern. The others stay erased,
+/// as in a block that HP left half written: the helper must leave them so.
+const PATTERN_PAGES: usize = 48;
+
+/// Blocks at either end that test B leaves alone: the boot ROM's FCB and
+/// DBBT blocks at the start, room for bad-block tables at the end.
+const KEEP_CLEAR: u32 = 8;
+
+/// How many differing bytes an error lists.
+const SHOWN: usize = 4;
+
+const STILL_RUNS: &str = "\
+The helper still runs on the calculator: the next `prime backup --rust` uses
+it. Or press RESET on the calculator's back.";
+
+/// For a fresh helper, whose erase counts start at 0.
+const RESTART: &str = "\
+Press RESET on the calculator's back, put it into recovery mode again, and
+run the same command.";
+
+pub fn run(args: &[String]) -> Result<()> {
+    // Nothing was started yet: no advice about the helper.
+    let (blocks, check_only) = parse_args(args).map_err(|e| Advice(e.to_string()))?;
+    let mut out = io::stdout();
+    if check_only {
+        println!(
+            "Check of the bad-block marks of blocks {}, with the Rust helper.\n\
+             Nothing is written to the calculator.\n\n{RECOVERY_STEPS}{}{}",
+            block_list(&blocks),
+            uuu::sudo_note(),
+            rust_helper::IF_STUCK
+        );
+        let mut helper = rust_helper::start()?;
+        check(&mut helper, &blocks, &mut out)?;
+    } else {
+        let block = blocks[0];
+        println!(
+            "Test of writing with the Rust helper: block {block} gets a test pattern, is\n\
+             read back, erased, and read back again. Nothing else is written.\n\n\
+             {RECOVERY_STEPS}{}{}",
+            uuu::sudo_note(),
+            rust_helper::IF_STUCK
+        );
+        let mut helper = rust_helper::start()?;
+        write_and_erase(&mut helper, block, &mut out)?;
+    }
+    println!("\n{STILL_RUNS}");
+    Ok(())
+}
+
+/// The blocks, and whether only to check them.
+fn parse_args(args: &[String]) -> Result<(Vec<u32>, bool)> {
+    let mut list = None;
+    let mut check_only = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check-only" => check_only = true,
+            other if !other.starts_with('-') && list.is_none() => list = Some(other),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let blocks = parse_block_list(list.ok_or(USAGE)?)?;
+    if !check_only {
+        match blocks[..] {
+            [block] if block >= KEEP_CLEAR => {}
+            [block] => {
+                return Err(format!(
+                    "block {block}: the test writes no block before block {KEEP_CLEAR}"
+                )
+                .into());
+            }
+            _ => return Err("the test writes one block: give one block number".into()),
+        }
+    }
+    Ok((blocks, check_only))
+}
+
+/// Test A: the marks of `blocks`, as the helper sees them, then a summary.
+fn check<T: Transport>(
+    helper: &mut RustHelper<T>,
+    blocks: &[u32],
+    out: &mut impl Write,
+) -> Result<()> {
+    let total = helper.info.geometry.blocks;
+    if let Some(&beyond) = blocks.iter().find(|&&block| block >= total) {
+        return Err(format!("block {beyond} is not on the NAND: it has {total} blocks").into());
+    }
+    writeln!(out, "\nThe helper's check of each block:")?;
+    let (mut good, mut marked, mut fcb, mut other) = (vec![], vec![], vec![], vec![]);
+    for (first, count) in consecutive(blocks) {
+        for result in helper.check_blocks(first, count)? {
+            writeln!(out, "  block {:>4}: {}", result.block, describe(&result))?;
+            match result.status {
+                Status::Ok => good.push(result.block),
+                Status::MarkedBad => marked.push(result.block),
+                _ => other.push(result.block),
+            }
+            if result.bits & RESULT_FCB != 0 {
+                fcb.push(result.block);
+            }
+        }
+    }
+    writeln!(out)?;
+    for (what, list) in [
+        ("Marked bad", &marked),
+        ("With an FCB", &fcb),
+        ("Good", &good),
+        ("Other answers", &other),
+    ] {
+        if !list.is_empty() {
+            writeln!(out, "{what}: {}.", block_list(list))?;
+        }
+    }
+    writeln!(
+        out,
+        "The NAND's status when the helper started: {}.",
+        helper.nand_status()
+    )?;
+    Ok(())
+}
+
+/// Sorted blocks as runs of consecutive ones: first and count.
+fn consecutive(blocks: &[u32]) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &block in blocks {
+        match runs.last_mut() {
+            Some((first, count)) if *first + *count == block => *count += 1,
+            _ => runs.push((block, 1)),
+        }
+    }
+    runs
+}
+
+/// A block's marks and what the helper makes of them.
+fn describe(result: &BlockResult) -> String {
+    let [a, b] = result.marks;
+    let mut text = match result.status {
+        Status::Ok => format!("good (marks {a:02x} {b:02x})"),
+        Status::MarkedBad if result.bits & RESULT_UNREADABLE != 0 => format!(
+            "marked bad: page 0 or 1 could not be read (the helper's NAND error {})",
+            result.error
+        ),
+        Status::MarkedBad => format!("marked bad (marks {a:02x} {b:02x})"),
+        status => format!("{} (marks {a:02x} {b:02x})", status_text(status)),
+    };
+    if result.bits & RESULT_FCB != 0 {
+        text.push_str(", an FCB");
+    }
+    text
+}
+
+/// Test B on `block`.
+fn write_and_erase<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    out: &mut impl Write,
+) -> Result<()> {
+    let g = helper.info.geometry;
+    let end = g.blocks.saturating_sub(KEEP_CLEAR);
+    if block < KEEP_CLEAR || block >= end {
+        return Err(Advice(format!(
+            "block {block}: the test takes a block from {KEEP_CLEAR} to {}. Nothing was written.",
+            end.saturating_sub(1)
+        ))
+        .into());
+    }
+    // What test A showed: the NAND ready, and WP# reaching it.
+    if helper.info.nand_status & 0xC0 != 0x40 {
+        return Err(Advice(format!(
+            "the NAND's status when the helper started: {}. Test B needs\n\
+             0x60, as test A showed it. Nothing was written. Stop the tests here and\n\
+             keep this output.",
+            helper.nand_status()
+        ))
+        .into());
+    }
+    let pattern = pattern(g, block);
+
+    // The block must be good, and erased, or hold only parts of the pattern.
+    let check = only(helper.check_blocks(block, 1).map_err(nothing_written)?)?;
+    if check.status != Status::Ok || check.bits != 0 {
+        return Err(Advice(format!(
+            "block {block} is {}: choose another one. Nothing was written.",
+            describe(&check)
+        ))
+        .into());
+    }
+    let now = read_block(helper, block).map_err(nothing_written)?;
+    let empty = now.iter().all(|&byte| byte == 0xFF);
+    if !empty && let Some(at) = foreign(&now, &pattern) {
+        let (page, byte) = (at / g.raw_page(), at % g.raw_page());
+        return Err(Advice(format!(
+            "block {block} is not empty: page {page}, byte {byte} reads {:#04x}.\n\
+             Choose an empty block. Nothing was written.",
+            now[at]
+        ))
+        .into());
+    }
+
+    // Rule 6: until it starts again, the helper erases a block at most
+    // MAX_ERASES times. The test takes two: the write's, and the last one.
+    let left = MAX_ERASES.saturating_sub(check.erases);
+    if empty {
+        if left < 2 {
+            return Err(Advice(format!(
+                "{} Nothing was written.\n{RESTART}",
+                erased_too_often(block, check.erases)
+            ))
+            .into());
+        }
+        writeln!(out, "\nBlock {block} is good and erased.")?;
+    } else {
+        writeln!(
+            out,
+            "\nBlock {block} holds part of the test pattern, from a test that stopped\n\
+             half way."
+        )?;
+        if left == 0 {
+            return Err(Advice(format!(
+                "{} It still holds part of the test pattern: the same command then erases it.\n\
+                 {RESTART}",
+                erased_too_often(block, check.erases)
+            ))
+            .into());
+        }
+    }
+
+    // From here on the block may hold the pattern, until the helper has
+    // erased it at the end. Every error says where the block stands.
+    if left == 1 {
+        return clean_up(helper, block, out);
+    }
+    if !empty {
+        writeln!(out, "This test finishes it.")?;
+    }
+    finish(helper, block, &pattern, out)
+}
+
+/// An error before anything was written: the same command can run again.
+fn nothing_written(e: Box<dyn Error>) -> Box<dyn Error> {
+    if e.is::<Advice>() {
+        return e;
+    }
+    Advice(format!(
+        "{e}\nNothing was written. {}",
+        rust_helper::AFTER_ERROR
+    ))
+    .into()
+}
+
+/// How far the end of test B got, for the advice after an error.
+#[derive(Default)]
+struct Progress {
+    /// What went wrong so far, in words: then test B failed.
+    problems: Vec<String>,
+    /// The helper erased the block at the end, and checked that it reads
+    /// 0xFF.
+    erased: bool,
+}
+
+/// What to do when `block` may hold the test pattern after an error that
+/// was not the chip's.
+fn again(block: u32) -> String {
+    format!(
+        "Block {block} may hold the test pattern now. Run the same command and do what\n\
+         it says: it erases the block, and runs test B again if the helper may still\n\
+         erase the block twice. If the helper no longer runs, put the calculator into\n\
+         recovery mode first."
+    )
+}
+
+/// Why the helper can't erase `block` twice more.
+fn erased_too_often(block: u32, erases: u8) -> String {
+    format!(
+        "block {block} was erased {} since the helper started, and the helper\n\
+         erases a block at most {MAX_ERASES} times until it starts again: test B needs 2 more.",
+        times(erases)
+    )
+}
+
+/// Test B from the write on: write, read back, erase, read back.
+fn finish<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    pattern: &[u8],
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut progress = Progress::default();
+    if let Err(e) = write_and_check(helper, block, pattern, out, &mut progress) {
+        return Err(finish_failed(block, e, &progress));
+    }
+    if progress.problems.is_empty() {
+        writeln!(
+            out,
+            "\nTest B passed: block {block} was written, read back exactly, and erased."
+        )?;
+        return Ok(());
+    }
+    Err(Advice(format!(
+        "test B failed on block {block}:\n  {}\nThe block was erased at the end. Stop the tests here and keep this output.\n\
+         {STILL_RUNS}",
+        progress.problems.join("\n  ")
+    ))
+    .into())
+}
+
+/// The steps of [`finish`]. What they find goes to `progress`; an error
+/// ends them.
+fn write_and_check<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    pattern: &[u8],
+    out: &mut impl Write,
+    progress: &mut Progress,
+) -> Result<()> {
+    let g = helper.info.geometry;
+    writeln!(
+        out,
+        "Writing the test pattern into block {block}, pages 0-{} ...",
+        PATTERN_PAGES - 1
+    )?;
+    let written = only(helper.write_blocks(block, &[pattern.to_vec()], false)?)?;
+    match written.status {
+        Status::Ok => writeln!(out, "  {}", done(&written))?,
+        // The pattern is there, mostly: erase it all the same.
+        Status::VerifyFailed => {
+            let what = format!("the helper's check after writing: {}", failure(&written));
+            writeln!(out, "  {what}")?;
+            progress.problems.push(what);
+        }
+        _ => return Err(stopped(block, "writing", &written, true)),
+    }
+
+    writeln!(out, "Reading it back ...")?;
+    let back = read_block(helper, block)?;
+    match differences(&back, pattern, g) {
+        None => writeln!(out, "  the same as written, bit for bit.")?,
+        Some(what) => {
+            let what = format!("read back after writing: {what}");
+            writeln!(out, "  {what}")?;
+            progress.problems.push(what);
+        }
+    }
+
+    erase(helper, block, out, progress)
+}
+
+/// The error when [`finish`] stopped half way, with where the block stands
+/// and what to do next.
+fn finish_failed(block: u32, e: Box<dyn Error>, progress: &Progress) -> Box<dyn Error> {
+    // From `stopped`, or the helper refused to unlock: it says itself
+    // where the block stands and what to do.
+    let advice = e.is::<Advice>();
+    if progress.problems.is_empty() {
+        if advice {
+            return e;
+        }
+        let next = if progress.erased {
+            format!(
+                "Block {block} was written, read back exactly, erased, and the helper checked\n\
+                 that it reads 0xFF: only the computer's last read back failed.\n\
+                 `prime backup --rust after.bin`, then `prime compare before.bin after.bin`,\n\
+                 checks the whole NAND."
+            )
+        } else {
+            again(block)
+        };
+        return Advice(format!("{e}\n{next}")).into();
+    }
+    // Test B failed already; this came on top.
+    let then = if advice {
+        e.to_string()
+    } else if progress.erased {
+        format!(
+            "{e}\nThe block was erased at the end, and the helper checked that it reads 0xFF.\n\
+             Stop the tests here and keep this output."
+        )
+    } else {
+        format!(
+            "{e}\nBlock {block} may still hold the test pattern. Stop the tests here and keep\n\
+             this output."
+        )
+    };
+    Advice(format!(
+        "test B failed on block {block}:\n  {}\nThen {then}",
+        progress.problems.join("\n  ")
+    ))
+    .into()
+}
+
+/// Erases `block`, which holds part of the pattern, when the helper erases
+/// it only once more: too few for test B.
+fn clean_up<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut progress = Progress::default();
+    let not_run = format!(
+        "test B did not run: the helper erases a block at most {MAX_ERASES} times until it\n\
+         starts again, and the test needs 2 more.\n{RESTART}"
+    );
+    let advice = match erase(helper, block, out, &mut progress) {
+        Ok(()) if progress.problems.is_empty() => {
+            format!("block {block} is erased again, but {not_run}")
+        }
+        Ok(()) => format!(
+            "block {block}: {}\nStop the tests here and keep this output.",
+            progress.problems.join("\n")
+        ),
+        Err(e) if e.is::<Advice>() => return Err(e),
+        Err(e) if progress.erased => format!(
+            "{e}\nBlock {block} was erased, and the helper checked that it reads 0xFF: only the\n\
+             computer's read back failed. But {not_run}"
+        ),
+        Err(e) => format!("{e}\n{}", again(block)),
+    };
+    Err(Advice(advice).into())
+}
+
+/// The end of test B: `block` erased, then read back as erased. Sets
+/// `progress.erased` once the helper has erased it and checked it; what the
+/// read back finds goes to `progress.problems`.
+fn erase<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    out: &mut impl Write,
+    progress: &mut Progress,
+) -> Result<()> {
+    let g = helper.info.geometry;
+    writeln!(out, "Erasing block {block} ...")?;
+    let result = only(helper.erase_blocks(block, 1)?)?;
+    if result.status != Status::Ok {
+        return Err(stopped(block, "erasing", &result, true));
+    }
+    progress.erased = true;
+    writeln!(out, "  {}", done(&result))?;
+
+    writeln!(out, "Reading it back ...")?;
+    let back = read_block(helper, block)?;
+    match differences(&back, &vec![0xFF; g.raw_block()], g) {
+        None => writeln!(out, "  erased: every byte reads 0xFF.")?,
+        Some(what) => {
+            let what = format!("read back after erasing: {what}");
+            writeln!(out, "  {what}")?;
+            progress.problems.push(what);
+        }
+    }
+    Ok(())
+}
+
+/// The test pattern for `block`, in the order the bytes are on the chip:
+/// made-up bytes in the first pages, but 0xFF at the bad-block mark
+/// (physical byte 2048) of every page, so that the block never looks bad;
+/// the other pages stay erased.
+fn pattern(g: NandGeometry, block: u32) -> Vec<u8> {
+    let raw_page = g.raw_page();
+    let mut data = vec![0xFF; g.raw_block()];
+    // xorshift32, never 0.
+    let mut x = (0x2545_F491 ^ block.wrapping_mul(0x9E37_79B9)) | 1;
+    for page in data.chunks_mut(raw_page).take(PATTERN_PAGES) {
+        for byte in page.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *byte = (x >> 24) as u8;
+        }
+        page[g.page_size as usize] = 0xFF;
+    }
+    data
+}
+
+/// Where `now` holds what is neither erased nor part of `pattern`: a 0 bit
+/// where the pattern has a 1. Programming only clears bits, and an erase
+/// that stopped half way only sets some.
+fn foreign(now: &[u8], pattern: &[u8]) -> Option<usize> {
+    now.iter()
+        .zip(pattern)
+        .position(|(&now, &pattern)| !now & pattern != 0)
+}
+
+/// How `found` differs from `expected`, if it does.
+fn differences(found: &[u8], expected: &[u8], g: NandGeometry) -> Option<String> {
+    let differ: Vec<usize> = (0..expected.len())
+        .filter(|&i| found[i] != expected[i])
+        .collect();
+    if differ.is_empty() {
+        return None;
+    }
+    let bits: u32 = differ
+        .iter()
+        .map(|&i| (found[i] ^ expected[i]).count_ones())
+        .sum();
+    let shown: Vec<String> = differ
+        .iter()
+        .take(SHOWN)
+        .map(|&i| {
+            format!(
+                "page {} byte {}: {:#04x}, not {:#04x}",
+                i / g.raw_page(),
+                i % g.raw_page(),
+                found[i],
+                expected[i]
+            )
+        })
+        .collect();
+    let more = if differ.len() > SHOWN { "; ..." } else { "" };
+    Some(format!(
+        "{} in {} ({}{more})",
+        plural(bits as usize, "differing bit"),
+        plural(differ.len(), "byte"),
+        shown.join("; ")
+    ))
+}
+
+/// "1 byte", "2 bytes".
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+/// The raw pages of `block`, in the order they are on the chip.
+fn read_block<T: Transport>(helper: &mut RustHelper<T>, block: u32) -> Result<Vec<u8>> {
+    let mut pages = Vec::new();
+    helper.read_chip_blocks(block, 1, |_, data| {
+        pages = data;
+        Ok(())
+    })?;
+    Ok(pages)
+}
+
+/// The one result of a command about one block.
+fn only(results: Vec<BlockResult>) -> Result<BlockResult> {
+    match results[..] {
+        [result] => Ok(result),
+        _ => Err(format!("internal: {} results for one block", results.len()).into()),
+    }
+}
+
+/// A block that went well. Its NAND status was read with WP# high, so
+/// bit 7 is set: 0xe0, where test A (WP# low) shows 0x60.
+fn done(result: &BlockResult) -> String {
+    format!(
+        "done (NAND status {:#04x} while unlocked, no failure; erased {} since the helper started)",
+        result.nand_status,
+        times(result.erases)
+    )
+}
+
+/// A block that failed, in words.
+fn failure(result: &BlockResult) -> String {
+    let mut details = Vec::new();
+    if let Some(page) = result.page {
+        details.push(format!("page {page}"));
+    }
+    // The chip's status wherever it was asked, 0x00 too.
+    let asked = matches!(
+        result.status,
+        Status::EraseFailed | Status::ProgramFailed | Status::VerifyFailed | Status::WriteProtect
+    );
+    if asked || result.nand_status != 0 {
+        details.push(format!("NAND status {:#04x}", result.nand_status));
+    }
+    if result.error != 0 {
+        details.push(format!("the helper's NAND error {}", result.error));
+    }
+    details.push(format!(
+        "erased {} since the helper started",
+        times(result.erases)
+    ));
+    let what = if result.status == Status::MarkedBad && result.bits & RESULT_UNREADABLE != 0 {
+        "page 0 or 1 could not be read for the bad-block mark".to_owned()
+    } else {
+        status_text(result.status)
+    };
+    format!("{what} ({})", details.join(", "))
+}
+
+/// "once", "2 times".
+fn times(n: u8) -> String {
+    match n {
+        1 => "once".to_owned(),
+        n => format!("{n} times"),
+    }
+}
+
+/// The error for a block the helper could not erase or write. `pattern`:
+/// the block may hold (part of) the test pattern.
+fn stopped(block: u32, doing: &str, result: &BlockResult, pattern: bool) -> Box<dyn Error> {
+    let holds = if pattern {
+        format!("Block {block} may still hold the test pattern.")
+    } else {
+        format!("Nothing was written to block {block}.")
+    };
+    let next = match result.status {
+        Status::TooManyErases => format!(
+            "{holds} The helper erases a block at most {MAX_ERASES} times until it\n\
+             starts again. {RESTART}"
+        ),
+        Status::BadTransfer => {
+            format!("The helper did nothing to the block. {holds}\nThe same command tries again.")
+        }
+        _ => format!(
+            "{holds} Stop the tests here and keep this output. The helper\n\
+             still runs on the calculator: its screen says more."
+        ),
+    };
+    Advice(format!(
+        "{doing} block {block}: {}.\n{next}",
+        failure(result)
+    ))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem;
+
+    use prime_protocol::fake::{FakeChip, G2_BAD, Op};
+    use prime_protocol::{Info, VERSION};
+
+    use super::*;
+    use crate::rust_helper::Origin;
+    use crate::rust_helper::testing::{Chip, TestLink, calculator_with};
+
+    /// What the helper reports on a Prime G2.
+    fn info() -> Info {
+        Info {
+            version: VERSION,
+            nand_id: [0xad, 0xdc, 0x90, 0x95, 0x56, 0, 0, 0],
+            geometry: FakeChip::new().geometry,
+            nand_status: 0x60,
+            ocotp_cfg0: 0x89AB_CDEF,
+            ocotp_cfg1: 0x0123_4567,
+            ..Info::default()
+        }
+    }
+
+    type Helper = RustHelper<TestLink>;
+
+    /// What a test did.
+    struct Ran<R> {
+        /// What the test function returned.
+        result: R,
+        /// What it printed.
+        out: String,
+        chip: FakeChip,
+        /// The helper's answer to a restart at the end.
+        restart: std::result::Result<(), String>,
+    }
+
+    /// Runs `test` with a helper on `chip`, then asks it to restart.
+    fn with_helper<R>(chip: FakeChip, test: impl FnOnce(&mut Helper, &mut Vec<u8>) -> R) -> Ran<R> {
+        let (link, _thread, chip) = calculator_with(info(), chip);
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let mut out = Vec::new();
+        let result = test(&mut helper, &mut out);
+        let restart = helper.restart().map_err(|e| e.to_string());
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            chip: taken(&chip),
+            restart,
+        }
+    }
+
+    /// The helper's NAND, once it has answered the last command: it touches
+    /// it no more.
+    fn taken(chip: &Chip) -> FakeChip {
+        let chip = mem::take(&mut *chip.lock().unwrap());
+        assert!(chip.violations.is_empty(), "{:?}", chip.violations);
+        chip
+    }
+
+    const BLOCK: u32 = 2000;
+
+    fn page(n: u32) -> u32 {
+        BLOCK * 64 + n
+    }
+
+    /// The erases and programs of a whole test B on [`BLOCK`].
+    fn whole_test() -> Vec<Op> {
+        let mut ops = vec![Op::Erase(BLOCK)];
+        ops.extend((0..PATTERN_PAGES as u32).map(|n| Op::Program(page(n))));
+        ops.push(Op::Erase(BLOCK));
+        ops
+    }
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn arguments() {
+        assert_eq!(parse_args(&args("2000")).unwrap(), (vec![2000], false));
+        assert_eq!(
+            parse_args(&args("0-3,1215 --check-only")).unwrap(),
+            (vec![0, 1, 2, 3, 1215], true)
+        );
+        for (wrong, why) in [
+            ("", "usage"),
+            ("7", "before block 8"),
+            ("2000-2001", "one block"),
+            ("2000 --force", "usage"),
+            ("2000 2001", "usage"),
+        ] {
+            let e = parse_args(&args(wrong)).unwrap_err().to_string();
+            assert!(e.contains(why), "{wrong}: {e}");
+        }
+    }
+
+    #[test]
+    fn test_a() {
+        let blocks = parse_block_list("0-5,1215,1664,3159,3592,4095").unwrap();
+        let ran = with_helper(FakeChip::g2(), |helper, out| check(helper, &blocks, out));
+        ran.result.unwrap();
+        for line in [
+            "block    0: marked bad (marks 00 ff), an FCB",
+            "block    3: marked bad (marks 00 ff), an FCB",
+            "block    4: good (marks ff ff)",
+            "block 1215: marked bad (marks 00 00)",
+            "block 4095: good (marks ff ff)",
+            "Marked bad: 0-3, 1215, 1664, 3159, 3592.",
+            "With an FCB: 0-3.",
+            "Good: 4-5, 4095.",
+            "started: 0x60, write-protected: WP# works.",
+        ] {
+            assert!(ran.out.contains(line), "{line}\n{}", ran.out);
+        }
+        assert!(!ran.out.contains("Other answers"), "{}", ran.out);
+        assert_eq!(ran.chip.changes(), []);
+        assert_eq!(ran.restart, Ok(()));
+
+        let ran = with_helper(FakeChip::g2(), |helper, out| check(helper, &[4096], out));
+        let e = ran.result.unwrap_err().to_string();
+        assert!(e.contains("block 4096 is not on the NAND"), "{e}");
+    }
+
+    /// What `prime` prints for `e` from `prime write-test`.
+    fn printed(e: &(dyn Error + 'static)) -> String {
+        crate::error_text(&args("write-test 2000"), e)
+    }
+
+    #[test]
+    fn unreadable_marks() {
+        let unreadable = || {
+            let mut chip = FakeChip::g2();
+            chip.read_errors.insert(page(1), (0, u32::MAX, 7));
+            chip
+        };
+        let ran = with_helper(unreadable(), |helper, out| check(helper, &[BLOCK], out));
+        ran.result.unwrap();
+        assert!(
+            ran.out.contains(
+                "block 2000: marked bad: page 0 or 1 could not be read (the helper's NAND error 7)"
+            ),
+            "{}",
+            ran.out
+        );
+        let ran = with_helper(unreadable(), |helper, out| {
+            write_and_erase(helper, BLOCK, out)
+        });
+        let e = ran.result.unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "block 2000 is marked bad: page 0 or 1 could not be read (the helper's NAND \
+                 error 7): choose another one. Nothing was written."
+            ),
+            "{e}"
+        );
+        assert_eq!(ran.chip.changes(), []);
+    }
+
+    #[test]
+    fn test_b() {
+        let ran = with_helper(FakeChip::g2(), |helper, out| {
+            write_and_erase(helper, BLOCK, out)
+        });
+        ran.result.unwrap();
+        let out = &ran.out;
+        assert!(out.contains("Block 2000 is good and erased."), "{out}");
+        assert!(out.contains("the same as written, bit for bit."), "{out}");
+        assert!(out.contains("erased: every byte reads 0xFF."), "{out}");
+        assert!(out.contains("Test B passed"), "{out}");
+        assert!(out.contains("erased 2 times since"), "{out}");
+        assert_eq!(ran.chip.changes(), whole_test());
+        assert!(ran.chip.erased(BLOCK));
+        assert_eq!(ran.chip.erases[&BLOCK], 2);
+        assert_eq!(ran.restart, Ok(()));
+    }
+
+    #[test]
+    fn the_pattern() {
+        let g = info().geometry;
+        let data = pattern(g, BLOCK);
+        assert_eq!(data.len(), g.raw_block());
+        for (n, page) in data.chunks(g.raw_page()).enumerate() {
+            // The bad-block mark stays 0xFF in every page.
+            assert_eq!(page[2048], 0xFF, "page {n}");
+            let erased = page.iter().all(|&b| b == 0xFF);
+            assert_eq!(erased, n >= PATTERN_PAGES, "page {n}");
+        }
+        assert_ne!(pattern(g, BLOCK + 1), data);
+        assert_eq!(foreign(&data, &data), None);
+        assert_eq!(foreign(&[0xFF; 4], &data[..4]), None);
+        // A 0 bit where the pattern has a 1.
+        let at = data.iter().position(|&b| b != 0).unwrap();
+        let mut other = data.clone();
+        other[at] = 0;
+        assert_eq!(foreign(&other, &data), Some(at));
+    }
+
+    #[test]
+    fn runs_of_blocks() {
+        assert_eq!(
+            consecutive(&[0, 1, 2, 3, 1215, 1664, 1665, 4095]),
+            [(0, 4), (1215, 1), (1664, 2), (4095, 1)]
+        );
+    }
+
+    #[test]
+    fn only_empty_good_blocks() {
+        let refused = |chip: FakeChip, block: u32| -> String {
+            let ran = with_helper(chip, |helper, out| write_and_erase(helper, block, out));
+            assert_eq!(ran.chip.changes(), [], "block {block}");
+            assert_eq!(ran.restart, Ok(()), "block {block}");
+            ran.result.unwrap_err().to_string()
+        };
+        let e = refused(FakeChip::g2(), G2_BAD[0]);
+        assert!(e.contains("block 1215 is marked bad (marks 00 00)"), "{e}");
+        let e = refused(FakeChip::g2(), 4088);
+        assert!(e.contains("from 8 to 4087. Nothing was written."), "{e}");
+
+        let mut chip = FakeChip::g2();
+        let mut data = vec![0xFF; 64 * 2112];
+        data[3 * 2112 + 7] = 0x00;
+        chip.set_block(BLOCK, &data);
+        let e = refused(chip, BLOCK);
+        assert!(e.contains("not empty: page 3, byte 7 reads 0x00"), "{e}");
+
+        // Like the pattern, but with a 0 bit where the pattern has a 1.
+        let mut chip = FakeChip::g2();
+        let mut data = pattern(info().geometry, BLOCK);
+        let at = 5 * 2112 + data[5 * 2112..].iter().position(|&b| b != 0).unwrap();
+        data[at] = 0;
+        chip.set_block(BLOCK, &data);
+        let e = refused(chip, BLOCK);
+        let place = format!("not empty: page 5, byte {} reads 0x00", at - 5 * 2112);
+        assert!(e.contains(&place), "{e}");
+    }
+
+    /// A test that stopped half way left part of the pattern: the same
+    /// command finishes it.
+    #[test]
+    fn finishes_what_stopped() {
+        let mut chip = FakeChip::g2();
+        let mut data = pattern(info().geometry, BLOCK);
+        data[10 * 2112..].fill(0xFF);
+        chip.set_block(BLOCK, &data);
+        let ran = with_helper(chip, |helper, out| write_and_erase(helper, BLOCK, out));
+        ran.result.unwrap();
+        assert!(
+            ran.out.contains("holds part of the test pattern"),
+            "{}",
+            ran.out
+        );
+        assert_eq!(ran.chip.changes(), whole_test());
+        assert!(ran.chip.erased(BLOCK));
+    }
+
+    /// The connection fails after the write: the block keeps the pattern,
+    /// and running the test again finishes it.
+    #[test]
+    fn again_after_an_error() {
+        let (mut link, _thread, chip) = calculator_with(info(), FakeChip::g2());
+        // Info, the check's header and result, the read's header and block,
+        // unlock, the write's header and result, then the read back: its
+        // header and block.
+        link.damage = Some(9);
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let mut out = Vec::new();
+        let e = write_and_erase(&mut helper, BLOCK, &mut out).unwrap_err();
+        let text = printed(e.as_ref());
+        assert!(text.contains("damaged on the way"), "{text}");
+        assert!(
+            text.contains("may hold the test pattern now. Run the same command"),
+            "{text}"
+        );
+        // Its own advice only: no other way out.
+        assert!(!text.contains("Or press RESET"), "{text}");
+        let mut out = Vec::new();
+        write_and_erase(&mut helper, BLOCK, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("holds part of the test pattern"), "{out}");
+        assert!(out.contains("erased 3 times since"), "{out}");
+        helper.restart().unwrap();
+        let chip = taken(&chip);
+        assert!(chip.erased(BLOCK));
+        assert_eq!(chip.erases[&BLOCK], 3);
+    }
+
+    #[test]
+    fn failures() {
+        let failed = |set: fn(&mut FakeChip)| -> Ran<String> {
+            let mut chip = FakeChip::g2();
+            set(&mut chip);
+            let ran = with_helper(chip, |helper, out| write_and_erase(helper, BLOCK, out));
+            Ran {
+                result: ran.result.unwrap_err().to_string(),
+                out: ran.out,
+                chip: ran.chip,
+                restart: ran.restart,
+            }
+        };
+
+        // The chip says the program failed: stop at once. The flash may hold
+        // a half-written block, so the helper does not restart.
+        let ran = failed(|chip| {
+            chip.fail_program.insert(page(5));
+        });
+        let e = &ran.result;
+        assert!(
+            e.contains("writing block 2000: the chip reported a failed program"),
+            "{e}"
+        );
+        assert!(e.contains("page 5, NAND status 0xe1"), "{e}");
+        assert!(e.contains("Stop the tests here"), "{e}");
+        assert_eq!(ran.chip.changes(), whole_test()[..7]);
+        let refused = ran.restart.unwrap_err();
+        assert!(refused.contains("it does not restart"), "{refused}");
+
+        // A bit that does not program: the helper's check finds it, and the
+        // block is erased all the same.
+        let ran = failed(|chip| {
+            chip.weak.insert(page(3));
+        });
+        let e = &ran.result;
+        assert!(e.contains("test B failed on block 2000"), "{e}");
+        assert!(e.contains("did not read back as it should"), "{e}");
+        assert!(e.contains("page 3 byte 100: 0xff, not"), "{e}");
+        assert!(
+            ran.out.contains("erased: every byte reads 0xFF."),
+            "{}",
+            ran.out
+        );
+        assert!(ran.chip.erased(BLOCK));
+        assert_eq!(ran.restart, Ok(()));
+
+        // Only the computer's read back differs: a bit flipped on the way
+        // from the chip. Page 10 is read for the check before (0), by the
+        // erase (1), after its program (2), for the block's CRC (3), then
+        // for the computer (4).
+        let ran = failed(|chip| {
+            chip.flips.insert(page(10), (4, 1));
+        });
+        let e = &ran.result;
+        assert!(
+            e.contains("read back after writing: 1 differing bit in 1 byte (page 10 byte 0:"),
+            "{e}"
+        );
+        assert_eq!(ran.chip.changes(), whole_test());
+        assert!(ran.chip.erased(BLOCK));
+
+        // The chip does not finish an erase: the driver's code goes along.
+        let ran = failed(|chip| {
+            chip.timeout_erase.insert(BLOCK);
+        });
+        let e = &ran.result;
+        assert!(
+            e.contains("writing block 2000: the erase or program did not finish"),
+            "{e}"
+        );
+        assert!(e.contains("the helper's NAND error 83, erased once"), "{e}");
+        assert!(
+            e.contains("may still hold the test pattern. Stop the tests"),
+            "{e}"
+        );
+        assert_eq!(ran.chip.changes(), [Op::Erase(BLOCK)]);
+        assert!(ran.restart.is_err());
+    }
+
+    /// A second test with the same helper would need erases 3 and 4: it is
+    /// refused before anything is written.
+    #[test]
+    fn erases_used_up() {
+        let (link, _thread, chip) = calculator_with(info(), FakeChip::g2());
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let mut out = Vec::new();
+        write_and_erase(&mut helper, BLOCK, &mut out).unwrap();
+        let e = write_and_erase(&mut helper, BLOCK, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("block 2000 was erased 2 times since the helper started"),
+            "{e}"
+        );
+        assert!(e.contains("Nothing was written.\nPress RESET"), "{e}");
+        helper.restart().unwrap();
+        let chip = taken(&chip);
+        assert_eq!(chip.changes(), whole_test());
+        assert!(chip.erased(BLOCK));
+    }
+
+    /// The last read back fails, after the helper erased the block and
+    /// checked it: no advice that would write the pattern again.
+    #[test]
+    fn read_back_fails_after_the_erase() {
+        let (mut link, _thread, chip) = calculator_with(info(), FakeChip::g2());
+        // As in `again_after_an_error`, then the erase: unlock, its header
+        // and result; then the read back's header and block.
+        link.damage = Some(14);
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let mut out = Vec::new();
+        let e = write_and_erase(&mut helper, BLOCK, &mut out).unwrap_err();
+        let text = printed(e.as_ref());
+        assert!(text.contains("damaged on the way"), "{text}");
+        assert!(
+            text.contains("only the computer's last read back failed"),
+            "{text}"
+        );
+        assert!(!text.contains("the same command"), "{text}");
+        assert!(!text.contains("same\ncommand"), "{text}");
+        let e = write_and_erase(&mut helper, BLOCK, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Nothing was written"), "{e}");
+        helper.restart().unwrap();
+        let chip = taken(&chip);
+        assert_eq!(chip.changes(), whole_test());
+        assert!(chip.erased(BLOCK));
+    }
+
+    /// Test B failed, and then the connection too: the advice is to stop,
+    /// not a way on.
+    #[test]
+    fn failed_then_lost() {
+        // The last read back's block, or the last erase's result, is damaged.
+        for (damage, erased) in [(14, true), (12, false)] {
+            let mut chip = FakeChip::g2();
+            chip.weak.insert(page(3));
+            let (mut link, _thread, chip) = calculator_with(info(), chip);
+            link.damage = Some(damage);
+            let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+            let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
+            let text = printed(e.as_ref());
+            assert!(e.is::<Advice>(), "{text}");
+            assert!(text.contains("test B failed on block 2000:"), "{text}");
+            assert!(text.contains("did not read back as it should"), "{text}");
+            assert!(text.contains("Stop the tests here"), "{text}");
+            assert!(!text.contains("only the computer's"), "{text}");
+            assert!(!text.contains("Run the same command"), "{text}");
+            let stands = if erased {
+                "The block was erased at the end"
+            } else {
+                "Block 2000 may still hold the test pattern"
+            };
+            assert!(text.contains(stands), "{damage}: {text}");
+            helper.restart().unwrap();
+            assert!(taken(&chip).erased(BLOCK));
+        }
+    }
+
+    /// The clean-up's read back fails: test B still did not run.
+    #[test]
+    fn clean_up_read_back_fails() {
+        let (mut link, _thread, chip) = calculator_with(info(), FakeChip::g2());
+        // A whole test B (15 transfers from the helper), then the check's
+        // header and result, the read's header and block, unlock, the
+        // erase's header and result, and the read back's header and block.
+        link.damage = Some(23);
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap();
+        let mut rest = pattern(info().geometry, BLOCK);
+        rest[10 * 2112..].fill(0xFF);
+        chip.lock().unwrap().set_block(BLOCK, &rest);
+        let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
+        let text = printed(e.as_ref());
+        assert!(text.contains("damaged on the way"), "{text}");
+        assert!(
+            text.contains("only the\ncomputer's read back failed. But test B did not run"),
+            "{text}"
+        );
+        assert!(text.contains("Press RESET"), "{text}");
+        assert!(!text.contains("prime backup"), "{text}");
+        helper.restart().unwrap();
+        assert!(taken(&chip).erased(BLOCK));
+    }
+
+    /// Reads that do nothing don't make a block look erased, even on a
+    /// fresh helper (rule 10).
+    #[test]
+    fn lazy_reads_on_a_fresh_helper() {
+        let mut chip = FakeChip::g2();
+        let mut data = vec![0xFF; 64 * 2112];
+        data[2 * 2112..].fill(0x00);
+        chip.set_block(BLOCK, &data);
+        for n in 2..64 {
+            chip.lazy.insert(page(n));
+        }
+        let ran = with_helper(chip, |helper, out| write_and_erase(helper, BLOCK, out));
+        let e = ran.result.unwrap_err().to_string();
+        // The first byte of the page that the pattern does not allow.
+        assert!(e.contains("not empty: page 2, byte "), "{e}");
+        assert!(e.contains(" reads 0x5a."), "{e}");
+        assert_eq!(ran.chip.changes(), []);
+    }
+
+    /// The rest of a pattern, and only one erase left: it is erased, and
+    /// test B waits for a fresh helper. With none left, nothing happens.
+    #[test]
+    fn one_erase_left() {
+        let (link, _thread, chip) = calculator_with(info(), FakeChip::g2());
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let mut out = Vec::new();
+        write_and_erase(&mut helper, BLOCK, &mut out).unwrap();
+        let mut rest = pattern(info().geometry, BLOCK);
+        rest[10 * 2112..].fill(0xFF);
+        chip.lock().unwrap().set_block(BLOCK, &rest);
+
+        let mut out = Vec::new();
+        let e = write_and_erase(&mut helper, BLOCK, &mut out)
+            .unwrap_err()
+            .to_string();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("holds part of the test pattern"), "{out}");
+        assert!(out.contains("erased 3 times since"), "{out}");
+        assert!(out.contains("erased: every byte reads 0xFF."), "{out}");
+        assert!(e.contains("is erased again, but test B did not run"), "{e}");
+        assert!(e.contains("Press RESET"), "{e}");
+        assert!(chip.lock().unwrap().erased(BLOCK));
+
+        chip.lock().unwrap().set_block(BLOCK, &rest);
+        let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("erased 3 times"), "{e}");
+        assert!(e.contains("It still holds part of the test pattern"), "{e}");
+        helper.restart().unwrap();
+        let chip = taken(&chip);
+        let mut changes = whole_test();
+        changes.push(Op::Erase(BLOCK));
+        assert_eq!(chip.changes(), changes);
+    }
+
+    /// Test B only after test A's 0x60: ready, and WP# reaches the chip.
+    #[test]
+    fn needs_wp() {
+        for (status, words) in [
+            (0xE0, "0xe0, not write-protected"),
+            (0x00, "0x00, not ready"),
+        ] {
+            let (link, _thread, chip) = calculator_with(
+                Info {
+                    nand_status: status,
+                    ..info()
+                },
+                FakeChip::g2(),
+            );
+            let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+            let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new())
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(words), "{e}");
+            assert!(e.contains("Nothing was written"), "{e}");
+            helper.restart().unwrap();
+            assert!(taken(&chip).log.is_empty());
+        }
+    }
+
+    /// After the write protection failed, the helper writes nothing more:
+    /// a second run says so, without advice to run it again.
+    #[test]
+    fn writing_off() {
+        let mut chip = FakeChip::g2();
+        chip.wp_ignored = true;
+        let (link, _thread, chip) = calculator_with(info(), chip);
+        let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
+        let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the write protection did not follow WP#"), "{e}");
+        assert!(e.contains("NAND status 0x60"), "{e}");
+        assert!(e.contains("Stop the tests here"), "{e}");
+        let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("refused to unlock"), "{e}");
+        assert!(!e.contains("may hold"), "{e}");
+        // Block 2000's erase began, and never ended well.
+        let refused = helper.restart().unwrap_err().to_string();
+        assert!(refused.contains("it does not restart"), "{refused}");
+        assert_eq!(taken(&chip).changes(), [Op::Erase(BLOCK)]);
+    }
+
+    #[test]
+    fn stopped_blocks() {
+        let unreadable = BlockResult {
+            block: BLOCK,
+            status: Status::MarkedBad,
+            page: None,
+            nand_status: 0,
+            erases: 1,
+            marks: [0xFF; 2],
+            bits: RESULT_UNREADABLE,
+            crc: 0,
+            error: 51,
+        };
+        let e = stopped(BLOCK, "erasing", &unreadable, true).to_string();
+        assert!(
+            e.contains(
+                "erasing block 2000: page 0 or 1 could not be read for the bad-block mark \
+                 (the helper's NAND error 51, erased once since the helper started)."
+            ),
+            "{e}"
+        );
+        assert!(
+            e.contains("Block 2000 may still hold the test pattern. Stop the tests here"),
+            "{e}"
+        );
+
+        let short = BlockResult {
+            status: Status::BadTransfer,
+            bits: 0,
+            error: 0,
+            erases: 0,
+            ..unreadable
+        };
+        let e = stopped(BLOCK, "writing", &short, false).to_string();
+        assert!(e.contains("did not arrive whole"), "{e}");
+        assert!(e.contains("Nothing was written to block 2000."), "{e}");
+        assert!(e.contains("The same command tries again."), "{e}");
+
+        // A status of 0x00 shows too.
+        let protected = BlockResult {
+            status: Status::WriteProtect,
+            ..short
+        };
+        let e = stopped(BLOCK, "writing", &protected, true).to_string();
+        assert!(e.contains("NAND status 0x00"), "{e}");
+    }
+}

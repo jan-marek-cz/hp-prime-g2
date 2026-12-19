@@ -1,13 +1,17 @@
 //! The Rust helper: `prime`'s own program for the calculator (`../helper`),
-//! in place of the helper Linux. Step 1, works on a real G2: it only reads.
+//! in place of the helper Linux. Reading works on a real G2 (step 1 of
+//! `PLAN.md`); erasing and writing (step 2) are being tested, so far only
+//! with `prime write-test`.
 //!
 //! `prime` starts it from RAM through recovery mode, the way `prime flash`
 //! starts a program. It then shows up on USB as a device of its own and
 //! answers the commands of `prime_protocol`: which NAND it found, and the
 //! NAND's blocks, raw (data and spare bytes in the order they are on the chip,
-//! no ECC), each with a CRC-32. Here every page is turned into Linux's raw
-//! view (`nand::LINUX`), so that a backup made this way holds the same bytes
-//! as one made with the helper Linux.
+//! no ECC), each with a CRC-32. For a backup every page is turned into
+//! Linux's raw view (`nand::LINUX`), so that it holds the same bytes as one
+//! made with the helper Linux. Erasing and writing need an unlock right
+//! before each command, and the helper answers each block with a
+//! [`BlockResult`].
 
 use std::borrow::Cow;
 use std::env;
@@ -17,8 +21,8 @@ use std::time::Duration;
 
 use nusb::DeviceInfo;
 use prime_protocol::{
-    Command, Geometry as NandGeometry, HEADER_LEN, Header, INFO_LEN, Info, PID, Status, Trailer,
-    VERSION, VID, crc32,
+    BlockResult, Command, Geometry as NandGeometry, HEADER_LEN, Header, INFO_LEN, Info, PID,
+    RESULT_LEN, Status, Trailer, VERSION, VID, WRITE_FCB, WriteTrailer, crc32,
 };
 
 use crate::Result;
@@ -112,10 +116,15 @@ impl<T: Transport> RustHelper<T> {
     /// protocol version with a NAND `prime` can make a backup of. `origin`:
     /// who started the helper.
     pub fn connect(mut link: T, origin: &Origin) -> Result<RustHelper<T>> {
-        link.reset()?;
-        link.send(&Command::Info.encode())?;
-        let reply = link.receive(INFO_READ, 0, REPLY_TIMEOUT)?;
-        let header = reply_header(&reply, "asking the helper what it found")?;
+        let what = "asking the helper what it found";
+        link.reset()
+            .map_err(|e| format!("{what}: starting the connection over: {e}"))?;
+        link.send(&Command::Info.encode())
+            .map_err(|e| format!("{what}: sending the command: {e}"))?;
+        let reply = link
+            .receive(INFO_READ, 0, REPLY_TIMEOUT)
+            .map_err(|e| format!("{what}: {e}"))?;
+        let header = reply_header(&reply, what)?;
         // Check the version before the lengths: another version may have
         // another `Info`.
         let mut body = reply[HEADER_LEN..].to_vec();
@@ -158,7 +167,16 @@ impl<T: Transport> RustHelper<T> {
                 format!("prime-helper (Rust), protocol {VERSION}, raw reads without ECC"),
             ),
             ("nand-id".to_owned(), spaced_hex(&self.info.nand_id)),
+            ("nand-status".to_owned(), self.nand_status()),
         ]
+    }
+
+    /// The NAND's status byte after its reset (READ STATUS), in words. Bit 7
+    /// is 1 only when the chip is not write-protected. The helper holds the
+    /// chip's WP# pin low, so a 0 there shows that the pin reaches the chip;
+    /// writing (step 2) relies on that.
+    pub fn nand_status(&self) -> String {
+        status_words(self.info.nand_status)
     }
 
     /// Read `count` blocks from block `first` on. `each` gets every block in
@@ -171,10 +189,27 @@ impl<T: Transport> RustHelper<T> {
         count: u32,
         mut each: impl FnMut(u32, Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        let result = self.try_read_blocks(first, count, &mut each);
+        self.guarded(|helper| helper.try_read_blocks(first, count, false, &mut each))
+    }
+
+    /// Like [`RustHelper::read_blocks`], with the pages in the order they
+    /// are on the chip, as the helper sends them and writes them.
+    pub fn read_chip_blocks(
+        &mut self,
+        first: u32,
+        count: u32,
+        mut each: impl FnMut(u32, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        self.guarded(|helper| helper.try_read_blocks(first, count, true, &mut each))
+    }
+
+    /// Runs `f`. After an error the helper may still be busy with the
+    /// command: stop it, so that the next command starts clean. (A block it
+    /// has begun to erase or write, it finishes first.) The first error is
+    /// the one to tell.
+    fn guarded<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let result = f(self);
         if result.is_err() {
-            // The helper may still be sending blocks: stop it, so that the
-            // next command starts clean. The first error is the one to tell.
             let _ = self.link.reset();
         }
         result
@@ -184,6 +219,7 @@ impl<T: Transport> RustHelper<T> {
         &mut self,
         first: u32,
         count: u32,
+        chip_order: bool,
         each: &mut impl FnMut(u32, Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let g = self.info.geometry;
@@ -192,8 +228,12 @@ impl<T: Transport> RustHelper<T> {
         }
         let what = format!("reading blocks {first} to {}", first + count - 1);
         self.link
-            .send(&Command::ReadBlocks { first, count }.encode())?;
-        let reply = self.link.receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)?;
+            .send(&Command::ReadBlocks { first, count }.encode())
+            .map_err(|e| format!("{what}: sending the command: {e}"))?;
+        let reply = self
+            .link
+            .receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)
+            .map_err(|e| format!("{what}: {e}"))?;
         let header = reply_header(&reply, &what)?;
         if reply.len() != HEADER_LEN {
             return Err(format!(
@@ -217,14 +257,19 @@ impl<T: Transport> RustHelper<T> {
                 .link
                 .receive(size, ahead, BLOCK_TIMEOUT)
                 .map_err(|e| format!("block {block}: {e}"))?;
-            each(block, self.raw_view(block, &data)?)?;
+            let pages = self.checked_pages(block, &data)?;
+            let block_data = if chip_order {
+                pages.to_vec()
+            } else {
+                self.raw_view(pages)
+            };
+            each(block, block_data)?;
         }
         Ok(())
     }
 
-    /// Check the transfer of one block, and turn its pages into Linux's raw
-    /// view.
-    fn raw_view(&self, block: u32, data: &[u8]) -> Result<Vec<u8>> {
+    /// Check the transfer of one block: its pages.
+    fn checked_pages<'d>(&self, block: u32, data: &'d [u8]) -> Result<&'d [u8]> {
         let g = self.info.geometry;
         if data.len() != g.chunk() {
             return Err(format!(
@@ -258,36 +303,240 @@ impl<T: Transport> RustHelper<T> {
             )
             .into());
         }
+        Ok(pages)
+    }
+
+    /// A block's pages in Linux's raw view.
+    fn raw_view(&self, pages: &[u8]) -> Vec<u8> {
+        let g = self.info.geometry;
         let page_size = g.page_size as usize;
         let mut raw = Vec::with_capacity(pages.len());
         for page in pages.chunks(g.raw_page()) {
             raw.extend(LINUX.raw_from_physical(page, page_size));
         }
-        Ok(raw)
+        raw
+    }
+
+    /// The bad-block marks of `count` blocks from `first` on, as the helper
+    /// checks them before it erases a block. Writes nothing.
+    pub fn check_blocks(&mut self, first: u32, count: u32) -> Result<Vec<BlockResult>> {
+        let what = format!("checking blocks {first} to {}", last(first, count));
+        self.guarded(|helper| {
+            helper.start_blocks(Command::CheckBlocks { first, count }, count, &what)?;
+            (first..first + count)
+                .map(|block| helper.block_result(block, REPLY_TIMEOUT, &what))
+                .collect()
+        })
+    }
+
+    /// Erase `count` blocks from `first` on. The helper stops at the first
+    /// block that fails, whose result is then the last one.
+    pub fn erase_blocks(&mut self, first: u32, count: u32) -> Result<Vec<BlockResult>> {
+        let what = format!("erasing blocks {first} to {}", last(first, count));
+        self.guarded(|helper| {
+            helper.unlock()?;
+            helper.start_blocks(Command::EraseBlocks { first, count }, count, &what)?;
+            let mut results = Vec::new();
+            for block in first..first + count {
+                let result = helper.block_result(block, BLOCK_TIMEOUT, &what)?;
+                results.push(result);
+                if result.status != Status::Ok {
+                    break;
+                }
+            }
+            Ok(results)
+        })
+    }
+
+    /// Write `blocks`, each a whole block of raw pages in the order they are
+    /// on the chip, from block `first` on. `fcb`: one of the boot ROM's FCB
+    /// blocks 0-3, one at a time. The helper stops at the first block that
+    /// fails, whose result is then the last one.
+    pub fn write_blocks(
+        &mut self,
+        first: u32,
+        blocks: &[Vec<u8>],
+        fcb: bool,
+    ) -> Result<Vec<BlockResult>> {
+        let g = self.info.geometry;
+        if let Some(wrong) = blocks.iter().find(|pages| pages.len() != g.raw_block()) {
+            return Err(format!(
+                "internal: {} bytes for a block of {}",
+                wrong.len(),
+                g.raw_block()
+            )
+            .into());
+        }
+        let count = u32::try_from(blocks.len()).map_err(|_| "internal: too many blocks")?;
+        let what = format!("writing blocks {first} to {}", last(first, count));
+        let flags = if fcb { u32::from(WRITE_FCB) } else { 0 };
+        self.guarded(|helper| {
+            helper.unlock()?;
+            let command = Command::WriteBlocks { first, count, fcb };
+            helper.start_blocks(command, count, &what)?;
+            let mut results = Vec::new();
+            for (block, pages) in (first..).zip(blocks) {
+                // The helper takes the next block only after it answered the
+                // one before (`PLAN.md` rule 8).
+                let mut transfer = Vec::with_capacity(g.write_chunk());
+                transfer.extend_from_slice(pages);
+                transfer.extend(WriteTrailer::new(pages, block, flags).encode());
+                helper.link.send(&transfer).map_err(|e| {
+                    format!(
+                        "{what}, block {block}: sending its {} bytes: {e}",
+                        transfer.len()
+                    )
+                })?;
+                let result = helper.block_result(block, BLOCK_TIMEOUT, &what)?;
+                results.push(result);
+                if result.status != Status::Ok {
+                    break;
+                }
+            }
+            Ok(results)
+        })
+    }
+
+    /// Allows the next command, and only it, to erase or write (`PLAN.md`
+    /// rule 2). A refusal is [`Advice`]: the same command would be refused
+    /// again.
+    fn unlock(&mut self) -> Result<()> {
+        let what = "unlocking the helper for writing";
+        let soc_uid = self.info.soc_uid();
+        self.link
+            .send(&Command::Unlock { soc_uid }.encode())
+            .map_err(|e| format!("{what}: {e}"))?;
+        let reply = self
+            .link
+            .receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)
+            .map_err(|e| format!("{what}: {e}"))?;
+        if Header::decode(&reply).is_ok_and(|header| header.status == Status::Locked) {
+            return Err(Advice(LOCKED.to_owned()).into());
+        }
+        reply_header(&reply, what)?;
+        if reply.len() != HEADER_LEN {
+            return Err(format!(
+                "unlocking the helper: its answer has {} bytes, expected {HEADER_LEN}",
+                reply.len()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Sends a command about `count` blocks, and checks the header of its
+    /// answer: one [`BlockResult`] per block follows.
+    fn start_blocks(&mut self, command: Command, count: u32, what: &str) -> Result<()> {
+        self.link
+            .send(&command.encode())
+            .map_err(|e| format!("{what}: sending the command: {e}"))?;
+        let reply = self
+            .link
+            .receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)
+            .map_err(|e| format!("{what}: {e}"))?;
+        let header = reply_header(&reply, what)?;
+        let expected = u64::from(count) * RESULT_LEN as u64;
+        if reply.len() != HEADER_LEN || u64::from(header.length) != expected {
+            return Err(format!(
+                "{what}: the helper's answer does not fit ({} bytes, announcing {})",
+                reply.len(),
+                header.length
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The helper's result for `block`.
+    fn block_result(&mut self, block: u32, timeout: Duration, what: &str) -> Result<BlockResult> {
+        let reply = self
+            .link
+            .receive(read_size(RESULT_LEN), 0, timeout)
+            .map_err(|e| format!("{what}, block {block}: {e}"))?;
+        let result = match BlockResult::decode(&reply) {
+            Ok(result) if reply.len() == RESULT_LEN => result,
+            _ => return Err(format!("{what}, block {block}: {}", not_the_helper(&reply)).into()),
+        };
+        if result.block != block {
+            return Err(format!(
+                "{what}: the helper answered for block {} instead of {block}",
+                result.block
+            )
+            .into());
+        }
+        Ok(result)
     }
 
     /// Have the helper restart the calculator, so that the program in the
     /// flash starts (normally the HP system). It answers first.
     pub fn restart(mut self) -> Result<()> {
-        self.link.send(&Command::Restart.encode())?;
-        let reply = self.link.receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)?;
-        reply_header(&reply, "restarting the calculator")?;
+        let what = "restarting the calculator";
+        self.link
+            .send(&Command::Restart.encode())
+            .map_err(|e| format!("{what}: sending the command: {e}"))?;
+        let reply = self
+            .link
+            .receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)
+            .map_err(|e| format!("{what}: {e}"))?;
+        reply_header(&reply, what)?;
         Ok(())
     }
+}
+
+/// The last of `count` blocks from `first` on.
+fn last(first: u32, count: u32) -> u32 {
+    first.saturating_add(count.saturating_sub(1))
 }
 
 /// The header at the start of a reply, if it says Ok.
 fn reply_header(reply: &[u8], what: &str) -> Result<Header> {
     let header = Header::decode(reply).map_err(|_| format!("{what}: {}", not_the_helper(reply)))?;
-    let why = match header.status {
-        Status::Ok => return Ok(header),
-        Status::BadCommand => "it did not understand the command".to_owned(),
-        Status::OutOfRange => "the blocks are not on its NAND".to_owned(),
-        Status::NoNand => "it could not set up the NAND".to_owned(),
-        Status::Internal => "its buffer is too small for this NAND".to_owned(),
-        Status::Other(n) => format!("status {n}"),
-    };
+    if header.status == Status::Ok {
+        return Ok(header);
+    }
+    let why = status_text(header.status);
     Err(format!("{what}: the helper refused: {why}").into())
+}
+
+/// What a status from the helper means, for a refused command and for a
+/// block's result.
+pub fn status_text(status: Status) -> String {
+    let text = match status {
+        Status::Ok => "done",
+        Status::BadCommand => "it did not understand the command",
+        Status::OutOfRange => "the blocks are not on its NAND",
+        Status::NoNand => "it could not set up the NAND",
+        Status::Internal => "its buffers are too small for this NAND",
+        Status::Locked => "it is locked: wrong chip ID, or writing is off",
+        Status::MarkedBad => "the block carries a bad-block mark",
+        Status::BadTransfer => "the block's data did not arrive whole",
+        Status::EraseFailed => "the chip reported a failed erase: the block went bad",
+        Status::ProgramFailed => "the chip reported a failed program: the block went bad",
+        Status::VerifyFailed => "the block did not read back as it should",
+        Status::TooManyErases => "the block was erased too often in this session",
+        Status::Unknown => {
+            "the erase or program did not finish (the chip stayed busy, or the NAND \
+             controller or its DMA failed): the block's state is unknown"
+        }
+        Status::WriteProtect => "the write protection did not follow WP#: writing is off",
+        Status::Reserved => "blocks 0-3 (the FCB) go one at a time, with the FCB flag only",
+        Status::Unfinished => {
+            "an erase or write did not finish, so the flash may hold a half-written \
+             program: it does not restart"
+        }
+        Status::Other(n) => return format!("status {n}"),
+    };
+    text.to_owned()
+}
+
+/// See [`RustHelper::nand_status`].
+fn status_words(status: u8) -> String {
+    let what = match (status & 0x40 != 0, status & 0x80 != 0) {
+        (false, _) => "not ready",
+        (true, false) => "write-protected: WP# works",
+        (true, true) => "not write-protected: WP# does not reach the chip",
+    };
+    format!("{status:#04x}, {what}")
 }
 
 fn not_the_helper(reply: &[u8]) -> String {
@@ -421,12 +670,14 @@ pub fn start() -> Result<RustHelper<UsbLink>> {
     let g = helper.info.geometry;
     println!(
         "The helper found the NAND: ID {}, {} blocks of {} pages of {} + {} bytes.\n\
+         Its status: {}.\n\
          Chip ID {}.",
         spaced_hex(&helper.info.nand_id[..4]),
         g.blocks,
         g.pages_per_block,
         g.page_size,
         g.oob_size,
+        helper.nand_status(),
         helper.soc_uid().as_deref().unwrap_or("unknown"),
     );
     Ok(helper)
@@ -478,25 +729,39 @@ If uuu waits for the calculator, check the USB cable and recovery mode.
 The Rust helper needs no sudo itself; on Linux it needs a udev rule
 (README.md, \"Backup with the Rust helper\").";
 
+/// The helper refused to unlock: it writes nothing more until it starts
+/// again.
+const LOCKED: &str = "\
+the helper refused to unlock for writing: its NAND was not ready when it
+started, or it turned writing off after a block's write protection did not
+follow WP#. Nothing was written, and it stays so until the helper starts
+again. If an earlier message said to stop the tests, stop here. Otherwise
+press RESET on the calculator's back, put it into recovery mode again, and
+run the same command.";
+
 /// After an error: what to do next.
 pub const AFTER_ERROR: &str = "\
 If the Rust helper still runs on the calculator (its screen says so), the
-same command uses it again. Or press RESET on its back for the HP firmware.";
+same command uses it again. Or press RESET on its back: the calculator then
+starts the program in its flash.";
 
 /// A helper on a thread for the tests: the real command loop from
 /// `prime_protocol`, a NAND in memory, and a [`Transport`] to it.
 #[cfg(test)]
 pub mod testing {
     use std::collections::VecDeque;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
     use prime_protocol::Info;
-    use prime_protocol::device::{Event, Finish, Link, LinkError, NandError, RawNand, Ui, serve};
+    use prime_protocol::device::{
+        Buffers, Done, Event, Finish, Link, LinkError, NandError, RawNand, Ui, serve,
+    };
+    use prime_protocol::fake::FakeChip;
 
     use super::Transport;
     use crate::Result;
@@ -571,6 +836,26 @@ pub mod testing {
 
     impl Link for HelperLink {
         async fn receive(&mut self, buf: &mut [u8]) -> std::result::Result<usize, LinkError> {
+            self.next(buf)
+        }
+
+        async fn receive_block(&mut self, buf: &mut [u8]) -> std::result::Result<usize, LinkError> {
+            self.next(buf)
+        }
+
+        async fn send(&mut self, data: &[u8]) -> std::result::Result<(), LinkError> {
+            if self.epoch.load(Ordering::SeqCst) != self.current {
+                return Err(LinkError::Reset);
+            }
+            self.to_computer
+                .send((self.current, data.to_vec()))
+                .map_err(|_| LinkError::Disconnected)
+        }
+    }
+
+    impl HelperLink {
+        /// The next transfer from the computer.
+        fn next(&mut self, buf: &mut [u8]) -> std::result::Result<usize, LinkError> {
             match self.from_computer.recv() {
                 Ok(ToHelper::Command(data)) => {
                     self.current = self.epoch.load(Ordering::SeqCst);
@@ -584,38 +869,6 @@ pub mod testing {
                     thread::park();
                 },
             }
-        }
-
-        async fn send(&mut self, data: &[u8]) -> std::result::Result<(), LinkError> {
-            if self.epoch.load(Ordering::SeqCst) != self.current {
-                return Err(LinkError::Reset);
-            }
-            self.to_computer
-                .send((self.current, data.to_vec()))
-                .map_err(|_| LinkError::Disconnected)
-        }
-    }
-
-    /// Physical pages in memory; `fail` = (page, code) can't be read.
-    struct Nand {
-        physical: Vec<u8>,
-        fail: Option<(u32, u16)>,
-    }
-
-    impl RawNand for Nand {
-        async fn read_page(
-            &mut self,
-            page: u32,
-            buf: &mut [u8],
-        ) -> std::result::Result<(), NandError> {
-            if let Some((bad, code)) = self.fail
-                && bad == page
-            {
-                return Err(NandError(code));
-            }
-            let at = page as usize * buf.len();
-            buf.copy_from_slice(&self.physical[at..at + buf.len()]);
-            Ok(())
         }
     }
 
@@ -637,13 +890,66 @@ pub mod testing {
         }
     }
 
-    /// Start a helper with `info` and the NAND's `physical` pages. Joining
-    /// the thread gives how `serve` ended.
+    /// What joining a [`calculator`]'s thread gives: how `serve` ended.
+    pub type Calculator = JoinHandle<Finish>;
+
+    /// The NAND of a calculator from [`calculator_with`]. The test can look
+    /// at it between commands, also when the helper never ends.
+    pub type Chip = Arc<Mutex<FakeChip>>;
+
+    struct Shared(Chip);
+
+    impl RawNand for Shared {
+        async fn read_page(
+            &mut self,
+            page: u32,
+            buf: &mut [u8],
+        ) -> std::result::Result<(), NandError> {
+            let mut chip = self.0.lock().unwrap();
+            block_on(chip.read_page(page, buf))
+        }
+
+        async fn erase_block(&mut self, block: u32) -> std::result::Result<Done, NandError> {
+            let mut chip = self.0.lock().unwrap();
+            block_on(chip.erase_block(block))
+        }
+
+        async fn program_page(
+            &mut self,
+            page: u32,
+            data: &[u8],
+        ) -> std::result::Result<Done, NandError> {
+            let mut chip = self.0.lock().unwrap();
+            block_on(chip.program_page(page, data))
+        }
+    }
+
+    /// Start a helper with `info` and a NAND whose first pages are
+    /// `physical`, the others erased; page `fail.0` can't be read, with the
+    /// error code `fail.1`.
     pub fn calculator(
         info: Info,
         physical: Vec<u8>,
         fail: Option<(u32, u16)>,
-    ) -> (TestLink, JoinHandle<Finish>) {
+    ) -> (TestLink, Calculator) {
+        let geometry = info.geometry;
+        let mut chip = FakeChip::with(geometry);
+        if geometry.is_known() {
+            for (n, page) in physical.chunks(geometry.raw_page()).enumerate() {
+                chip.set_page(n as u32, page);
+            }
+        }
+        if let Some((page, code)) = fail {
+            chip.read_errors.insert(page, (0, u32::MAX, code));
+        }
+        let (link, thread, _) = calculator_with(info, chip);
+        (link, thread)
+    }
+
+    /// Start a helper with `info` and the NAND `chip`.
+    pub fn calculator_with(info: Info, chip: FakeChip) -> (TestLink, Calculator, Chip) {
+        let chip = Arc::new(Mutex::new(chip));
+        let mut nand = Shared(chip.clone());
         let (to_helper, from_computer) = mpsc::channel();
         // Room for two transfers, like the helper's buffers on USB.
         let (to_computer, from_helper) = mpsc::sync_channel(2);
@@ -655,19 +961,20 @@ pub mod testing {
             current: 0,
         };
         let thread = thread::spawn(move || {
-            let mut nand = Nand { physical, fail };
-            let size = info
-                .geometry
-                .chunk()
-                .max(prime_protocol::HEADER_LEN + prime_protocol::INFO_LEN);
-            let mut buffer = vec![0; size];
-            block_on(serve(
-                &mut link,
-                &mut nand,
-                &mut NoScreen,
-                &info,
-                &mut buffer,
-            ))
+            let geometry = info.geometry;
+            let mut block = vec![0; geometry.chunk()];
+            let mut page = vec![0; geometry.raw_page()];
+            let mut reply = vec![0; prime_protocol::device::REPLY_LEN];
+            let mut erases = vec![0; geometry.blocks as usize];
+            let mut unfinished = vec![false; geometry.blocks as usize];
+            let buffers = Buffers {
+                block: &mut block,
+                page: &mut page,
+                reply: &mut reply,
+                erases: &mut erases,
+                unfinished: &mut unfinished,
+            };
+            block_on(serve(&mut link, &mut nand, &mut NoScreen, &info, buffers))
         });
         let link = TestLink {
             to_helper,
@@ -676,7 +983,7 @@ pub mod testing {
             damage: None,
             received: 0,
         };
-        (link, thread)
+        (link, thread, chip)
     }
 
     /// Replies from a list, for answers no helper would give. Keeps the
@@ -770,6 +1077,16 @@ mod tests {
     }
 
     #[test]
+    fn nand_status_in_words() {
+        assert_eq!(status_words(0x60), "0x60, write-protected: WP# works");
+        assert_eq!(
+            status_words(0xE0),
+            "0xe0, not write-protected: WP# does not reach the chip"
+        );
+        assert_eq!(status_words(0x00), "0x00, not ready");
+    }
+
+    #[test]
     fn read_sizes() {
         for expected in [16, 80, 511, 512, 2112, 135_184, 135_168] {
             let size = read_size(expected);
@@ -794,6 +1111,7 @@ mod tests {
         );
         assert_eq!(helper.soc_uid().as_deref(), Some("0123456789ABCDEF"));
         assert_eq!(helper.notes()[1].1, "ad dc 90 95 56 00 00 00");
+        assert_eq!(helper.notes()[2].1, "0x60, write-protected: WP# works");
         helper.restart().unwrap();
         assert_eq!(thread.join().unwrap(), Finish::Restart);
     }
@@ -1081,5 +1399,24 @@ mod tests {
                 .any(|w| w == PRODUCT.as_bytes()),
             "helper/prime-helper.imx does not call itself \"{PRODUCT}\": run helper/build.sh"
         );
+    }
+
+    /// `helper/sources.sh`, whose hash `helper/build.sh` records, and
+    /// `build.rs`, which checks the record, hash the helper's sources alike:
+    /// otherwise every release build would stop, and running build.sh would
+    /// not help.
+    #[test]
+    #[cfg(unix)]
+    fn sources_hashed_alike() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../helper/sources.sh");
+        let output = std::process::Command::new("sh")
+            .arg(script)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        let hash = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(hash.trim(), env!("PRIME_HELPER_SOURCES"));
     }
 }

@@ -1,6 +1,7 @@
-//! How a bulk IN transfer is cut into transfer descriptors (dTDs). Only
-//! arithmetic: no hardware, so its tests (at the end) run on the computer,
-//! in `tool/helper-tests`, which includes this file with `#[path]`.
+//! How a bulk transfer, IN or OUT, is cut into transfer descriptors (dTDs).
+//! Only arithmetic: no hardware, so its tests (at the end) run on the
+//! computer, in `tool/helper-tests`, which includes this file with
+//! `#[path]`.
 //!
 //! A dTD has five buffer pointers: the first is where its data starts, the
 //! others are the next four 4 KiB page boundaries. So one dTD holds 20 KiB
@@ -8,7 +9,9 @@
 //! controller ends each dTD with a short packet if its length asks for one,
 //! so every dTD but the transfer's last carries a whole number of 512-byte
 //! packets (512 is also a multiple of the full-speed 64): then only the
-//! transfer's last packet is short, and the computer sees one transfer.
+//! transfer's last packet is short, and the computer sees one transfer. The
+//! other way, a packet from the computer can't be split between two dTDs,
+//! so the same cut works for a transfer it sends.
 
 pub const PAGE: u32 = 4096;
 /// Pages a dTD reaches.
