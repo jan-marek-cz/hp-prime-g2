@@ -768,11 +768,11 @@ while FW1 holds a framework program.
    battery, came back on USB once the cable was in again, and the same command
    used it and ended with "Nothing to write."
 
-   **Writing, 2026-12-20:** the cable was pulled while `prime` waited for the
-   result of block 23. The helper finished that block: 10 of the 30 blocks
+   **Writing passed 2026-12-20:** the cable was pulled while `prime` waited for
+   the result of block 23. The helper finished that block: 10 of the 30 blocks
    were done, and it counted 20 left. The same command then wrote all 30 again
-   and read them back, the same bit for bit. Still to be confirmed: that
-   `flight` came up, and the last comparison with `before.bin`.
+   and read them back, the same bit for bit. The calculator restarted, and
+   `flight` came up. Due now: the last comparison with `before.bin`.
 6. **F: HP's boot program back** (2d, optional). Restore only blocks 12-13 from
    the 1116 backup (`--only 12-13`).
    - Check the blocks exactly before the restart.
