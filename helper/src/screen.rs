@@ -13,7 +13,7 @@
 //!        on two lines>
 //!  ------------------------------------------
 //!  <six small lines: register values>
-//!  Shift, then On: turn off (or why it doesn't)
+//!  Shift, then On: turn off (or why it doesn't, or why not to press RESET)
 //! ```
 //!
 //! The drivers call [`show`] from deep inside their code, so the screen lives
@@ -67,6 +67,9 @@ pub enum Row {
     /// The bottom line: how to turn the calculator off, and while the
     /// helper is unlocked for writing, that Shift+On doesn't.
     Hint,
+    /// The bottom line too, in the color of errors: while blocks are left to
+    /// write, that RESET would stop half way (`PLAN.md` rule 13).
+    Warning,
 }
 
 const BACKGROUND: Rgb888 = Rgb888::BLACK;
@@ -183,7 +186,7 @@ fn place(row: Row) -> Option<Place> {
             label: "",
         },
         Row::Debug(_) => return None,
-        Row::Hint => Place {
+        Row::Hint | Row::Warning => Place {
             slot: HINT_SLOT,
             x: MARGIN,
             y: HINT_Y,
@@ -191,7 +194,7 @@ fn place(row: Row) -> Option<Place> {
             pitch: 12,
             right: WIDTH as i32 - MARGIN,
             font: &FONT_6X10,
-            color: DIM,
+            color: if row == Row::Warning { ERROR } else { DIM },
             background: BACKGROUND,
             label: "",
         },
@@ -457,6 +460,8 @@ struct Session {
     failure_due: Instant,
     /// The next command may erase or write.
     unlocked: bool,
+    /// Blocks that the computer announced, or began, and has not finished.
+    unfinished: u32,
     /// When the progress of a check, erase or write may be drawn again.
     block_due: Instant,
 }
@@ -480,6 +485,7 @@ static SESSION: Mutex<CriticalSectionRawMutex, Session> = Mutex::new(Session {
     failure_pending: false,
     failure_due: Instant::MIN,
     unlocked: false,
+    unfinished: 0,
     block_due: Instant::MIN,
 });
 
@@ -547,11 +553,15 @@ impl Session {
             Event::Unlocked => {
                 self.answered();
                 self.unlocked = true;
-                show(Row::Hint, format_args!("{NO_TURN_OFF}"));
+                self.bottom_line();
             }
             Event::Locked => {
                 self.unlocked = false;
-                show(Row::Hint, format_args!("{TURN_OFF}"));
+                self.bottom_line();
+            }
+            Event::Unfinished(blocks) => {
+                self.unfinished = blocks;
+                self.bottom_line();
             }
             Event::Block {
                 kind,
@@ -629,6 +639,23 @@ impl Session {
                 Row::Progress,
                 format_args!("{block} {verb}, {done} of {count}"),
             );
+        }
+    }
+
+    /// What Shift+On does now. While blocks are left to write, that RESET
+    /// would leave the flash half written matters more.
+    fn bottom_line(&self) {
+        let left = self.unfinished;
+        let blocks = if left == 1 { "block" } else { "blocks" };
+        if self.unlocked {
+            show(Row::Hint, format_args!("{NO_TURN_OFF}"));
+        } else if left > 0 {
+            show(
+                Row::Warning,
+                format_args!("{left} {blocks} left to write: don't press RESET"),
+            );
+        } else {
+            show(Row::Hint, format_args!("{TURN_OFF}"));
         }
     }
 

@@ -29,9 +29,7 @@ use crate::format::{block_list, consecutive, parse_block_list};
 use crate::rust_helper::{
     self, Advice, NandRefused, ReadFailed, RustHelper, Transport, failure, status_text,
 };
-use crate::session::RECOVERY_STEPS;
 use crate::util::{plural, times, wrapped};
-use crate::uuu;
 
 const USAGE: &str = "usage: prime write-test BLOCKS --check-only, or prime write-test BLOCK";
 
@@ -46,9 +44,9 @@ const KEEP_CLEAR: u32 = 8;
 /// How many differing bytes an error lists.
 const SHOWN: usize = 4;
 
+/// [`RustHelper::leave`] comes after it.
 const STILL_RUNS: &str = "\
-The helper still runs on the calculator: the next `prime backup --rust` uses
-it. Or press RESET on the calculator's back.";
+The helper still runs on the calculator: the next command with --rust uses it.";
 
 /// For a fresh helper, whose erase counts start at 0.
 const RESTART: &str = "\
@@ -68,13 +66,12 @@ pub fn run(args: &[String]) -> Result<()> {
     if check_only {
         println!(
             "Check of the bad-block marks of blocks {}, with the Rust helper.\n\
-             Nothing is written to the calculator.\n\n{RECOVERY_STEPS}{}{}",
-            block_list(&blocks),
-            uuu::sudo_note(),
-            rust_helper::IF_STUCK
+             Nothing is written to the calculator.",
+            block_list(&blocks)
         );
         let mut helper = rust_helper::start()?;
         check(&mut helper, &blocks, &mut out)?;
+        println!("\n{}", still_runs(&mut helper));
     } else {
         let block = blocks[0];
         // Test B writes with this prime's code, and its helper.
@@ -82,17 +79,19 @@ pub fn run(args: &[String]) -> Result<()> {
         println!(
             "Test of writing with the Rust helper: block {block} gets a test pattern, is\n\
              read back, erased, and read back again. Nothing else is written.\n\
-             This prime may write: {}\n\n\
-             {RECOVERY_STEPS}{}{}",
-            rust_helper::installed(),
-            uuu::sudo_note(),
-            rust_helper::IF_STUCK
+             This prime may write: {}",
+            rust_helper::installed()
         );
         let mut helper = rust_helper::start().map_err(|e| nothing_written(block, e))?;
         write_and_erase(&mut helper, block, &mut out)?;
+        println!("\n{}", still_runs(&mut helper));
     }
-    println!("\n{STILL_RUNS}");
     Ok(())
+}
+
+/// For the end of a test: what the calculator does now.
+fn still_runs<T: Transport>(helper: &mut RustHelper<T>) -> String {
+    wrapped(&format!("{STILL_RUNS}\n{}", helper.leave()))
 }
 
 /// The blocks, and whether only to check them.
@@ -410,8 +409,9 @@ fn finish<T: Transport>(
     Err(Advice(format!(
         "test B failed on block {block}:\n  {}\n\
          The block was erased at the end, and the helper checked that it reads 0xFF.\n\
-         Stop the tests here and keep this output.\n{STILL_RUNS}",
-        progress.problems.join("\n  ")
+         Stop the tests here and keep this output.\n{}",
+        progress.problems.join("\n  "),
+        still_runs(helper)
     ))
     .into())
 }

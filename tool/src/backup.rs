@@ -111,10 +111,8 @@ fn with_helper_linux(file: &Path, created: String) -> Result<()> {
 fn with_rust_helper(file: &Path, created: String) -> Result<()> {
     println!(
         "Backup of the whole NAND flash to {}, with the Rust helper.\n\
-         Nothing is written to the calculator.\n\n{RECOVERY_STEPS}{}{}",
-        file.display(),
-        uuu::sudo_note(),
-        rust_helper::IF_STUCK
+         Nothing is written to the calculator.",
+        file.display()
     );
     let mut helper = rust_helper::start()?;
     let geometry = helper.geometry;
@@ -142,7 +140,7 @@ fn with_rust_helper(file: &Path, created: String) -> Result<()> {
         duration(started.elapsed()),
         rate(geometry.raw_size(), started.elapsed())
     );
-    helper.finish("the HP system", "the copy is complete");
+    helper.finish("the program in the flash", "the copy is complete");
     Ok(())
 }
 

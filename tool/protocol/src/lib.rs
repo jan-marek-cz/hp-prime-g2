@@ -21,6 +21,10 @@
 //!   answers each block with a [`BlockResult`] before the next one comes.
 //!   [`Command::CheckBlocks`] only reads the blocks' bad-block marks.
 //!   `PLAN.md` in the repository has the safety rules this follows.
+//! - A job that writes with several commands (an install, a restore) first
+//!   names all its blocks with [`Command::Announce`] (since version 5): once
+//!   it has erased one, the helper does not restart the calculator before
+//!   each of them is written, whatever comes in between.
 //! - Every transfer from the helper ends with a short packet, a zero-length
 //!   one if needed. So the computer reads with a buffer that is larger than
 //!   what it expects and a multiple of 512 bytes.
@@ -39,8 +43,9 @@ pub mod device;
 pub mod fake;
 
 /// Changes whenever the protocol does. `prime` refuses a helper with another
-/// version. 3: [`BlockResult::error`]. 4: [`Info::build`].
-pub const VERSION: u16 = 4;
+/// version. 3: [`BlockResult::error`]. 4: [`Info::build`]. 5:
+/// [`Command::Announce`] and [`Info::unfinished`].
+pub const VERSION: u16 = 5;
 
 /// pid.codes' test ID (1209:0001), for development only: it is shared by
 /// everyone who tests something. A released `prime` needs its own product ID.
@@ -163,6 +168,12 @@ pub enum Command {
     /// first failure ends the command, so fewer may come. `fcb`: the block
     /// is one of the boot ROM's FCB blocks ([`WRITE_FCB`]).
     WriteBlocks { first: u32, count: u32, fcb: bool },
+    /// The computer is about to write `count` blocks from `first` on, with
+    /// the others it announces, in as many commands as it likes: from the
+    /// next erase on, they all count as unfinished ([`Status::Unfinished`]).
+    /// Nothing happens to the NAND now, and no [`Command::Unlock`] is needed.
+    /// Reply: a [`Header`].
+    Announce { first: u32, count: u32 },
 }
 
 impl Command {
@@ -177,6 +188,7 @@ impl Command {
             Command::WriteBlocks { first, count, fcb } => {
                 (7, if fcb { WRITE_FCB } else { 0 }, first, count)
             }
+            Command::Announce { first, count } => (8, 0, first, count),
         };
         let mut bytes = [0; COMMAND_LEN];
         bytes[..4].copy_from_slice(&COMMAND_MAGIC);
@@ -214,6 +226,7 @@ impl Command {
                 count: b,
                 fcb: flags & WRITE_FCB != 0,
             }),
+            8 => Ok(Command::Announce { first: a, count: b }),
             _ => Err(Error::Opcode(whole)),
         }
     }
@@ -262,11 +275,12 @@ pub enum Status {
     /// Blocks 0-3 (the FCB): written only one at a time with [`WRITE_FCB`],
     /// and only blocks 0-3 take that flag. Never erased alone.
     Reserved,
-    /// [`Command::Restart`] refused: an erase or write changed the flash and
-    /// did not finish all its blocks, so the flash may hold a half-written
-    /// program (`PLAN.md` rule 13). From its first erase on, all the blocks
-    /// of such a command count as unfinished, until an erase or write of
-    /// that block ends well, in this command or a later one.
+    /// [`Command::Restart`] refused: some blocks are unfinished, so the flash
+    /// may hold a half-written program (`PLAN.md` rule 13). From the first
+    /// erase of an erase or write command on, all blocks of that command
+    /// count as unfinished, and so do those announced before it
+    /// ([`Command::Announce`]), until an erase or write of each ends well, in
+    /// this command or a later one.
     Unfinished,
     /// A number this version doesn't know.
     Other(u32),
@@ -327,8 +341,8 @@ pub struct Header {
     /// `count` × [`RESULT_LEN`] for [`Command::CheckBlocks`],
     /// [`Command::EraseBlocks`] and [`Command::WriteBlocks`] (for an erase
     /// or write, at most that: results stop after the first block that
-    /// fails); 0 for [`Command::Unlock`], [`Command::Restart`] and every
-    /// refusal.
+    /// fails); 0 for [`Command::Unlock`], [`Command::Announce`],
+    /// [`Command::Restart`] and every refusal.
     pub length: u32,
 }
 
@@ -450,6 +464,10 @@ pub struct Info {
     /// build ([`build_id`]). All zero for a helper built otherwise. `prime`
     /// uses only a helper built from the same sources as the one it carries.
     pub build: [u8; 8],
+    /// How many blocks are unfinished now ([`Status::Unfinished`]): if not 0,
+    /// an earlier job stopped half way, and the helper won't restart the
+    /// calculator.
+    pub unfinished: u32,
 }
 
 impl Info {
@@ -475,6 +493,7 @@ impl Info {
         put(&mut bytes, 44, self.sbmr2);
         put(&mut bytes, 48, self.srsr);
         bytes[52..60].copy_from_slice(&self.build);
+        put(&mut bytes, 60, self.unfinished);
         bytes
     }
 
@@ -500,6 +519,7 @@ impl Info {
             sbmr2: word(bytes, 44),
             srsr: word(bytes, 48),
             build,
+            unfinished: word(bytes, 60),
         })
     }
 }
@@ -822,6 +842,10 @@ mod tests {
                 count: 1,
                 fcb: true,
             },
+            Command::Announce {
+                first: 13,
+                count: 61,
+            },
         ] {
             assert_eq!(Command::decode(&command.encode()), Ok(command));
         }
@@ -845,6 +869,10 @@ mod tests {
         let mut flagged = Command::EraseBlocks { first: 0, count: 1 }.encode();
         flagged[6] = 1;
         assert_eq!(Command::decode(&flagged), Err(Error::Flags(0x0001_0006)));
+        let mut flagged = Command::Announce { first: 0, count: 1 }.encode();
+        assert_eq!(&flagged[4..8], b"\x08\0\0\0");
+        flagged[6] = 1;
+        assert_eq!(Command::decode(&flagged), Err(Error::Flags(0x0001_0008)));
         let mut unknown_flag = fcb;
         unknown_flag[6] = 2;
         assert_eq!(
@@ -881,10 +909,11 @@ mod tests {
             sbmr2: 0x0200_0001,
             srsr: 0x11,
             build: [0x0b, 0xc1, 0xfe, 0xed, 0x74, 0x4d, 0xb7, 0x5a],
+            unfinished: 0x0102,
         };
         let bytes = info.encode();
         assert_eq!(bytes[52..60], info.build);
-        assert_eq!(bytes[60..], [0; 4]);
+        assert_eq!(bytes[60..], [2, 1, 0, 0]);
         assert_eq!(Info::decode(&bytes), Ok(info));
         assert_eq!(Info::decode(&bytes[..63]), Err(Error::Length(63)));
         assert_eq!(format!("{:016X}", info.soc_uid()), "0123456789ABCDEF");

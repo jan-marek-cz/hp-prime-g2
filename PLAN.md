@@ -63,17 +63,32 @@ whole NAND then read the same as before, bit for bit.
   on a thread.
 
 **Milestone 2c is written: `prime install --rust` and `prime restore
---rust`** (2026-12-19). It is tested on the computer, not yet on the
-calculator. Next: test B once more, because the helper changed, then tests
-C, D and E (2.7).
+--rust`** (2026-12-19). On the calculator, test B passed once more with the
+new helper, and so did the comparison of the whole NAND after it. Test C
+passed too: `prime install --rust hello`, and test D: `prime restore --rust`
+brought `flight` back, and the first half of test E: a comparison with the
+cable pulled in the middle. The second half, an interrupted write, was
+finished by the same command (2.7). Next: the backup and comparison at the
+end of test E.
 - Both write through `tool/src/rust_write.rs`, which holds to the rules of
   2.1. Their tests run against the helper's own command loop and a model of
   the NAND, with the boot ROM's tables, HP's boot program, a small program
   and bad blocks in it. In two of them the cable is pulled before each USB
   transfer in turn: the same command then always finishes the work.
-- The helper's image is a new one: its waits got a time limit (rule 11). The
-  machine code of its NAND driver is the same as in the image that passed
-  test B, apart from the addresses.
+- An independent review of 2c (2026-12-19) found no way to write a wrong block
+  or wrong data, nor to take a bad write for a good one. What it did find is
+  fixed:
+  - a cable pulled between two write commands left a job half done that the
+    helper did not know of, so that another command could have restarted the
+    calculator: now `prime` announces a job's blocks first (rule 13);
+  - no text says to press RESET while blocks are left to write, and the
+    helper's screen says not to (rule 13);
+  - a restore with `--only` says before it asks if a boot program would be
+    left in pieces (2.6);
+  - `install` reads all copies of the list of bad blocks (2.6).
+- The helper's image is a new one: its waits got a time limit (rule 11), and it
+  speaks protocol 5 (rule 13). The machine code of its NAND driver is the same
+  as in the image that passed test B, apart from the addresses.
 
 Earlier reviews:
 - Four independent reviews (2026-12-19) found nothing that could damage the
@@ -376,6 +391,23 @@ against a second one. Write only with a charged battery or with USB power.
       blocks (test `unfinished_blocks`). `prime` then says that the flash may
       hold a half-written program, and to run the interrupted command again
       (`rust_helper::Unfinished`).
+    - **A job of several commands** is announced (`Announce`, protocol 5):
+      `install` and `restore` name all the blocks they are about to write
+      before the first command. From the first erase on, all of them are
+      unfinished, so a job that stopped between two commands keeps the helper
+      from restarting too. An announcement alone changes nothing. Tests
+      `announced_blocks` and, for both commands of `prime`,
+      `no_restart_half_way`: the cable is pulled before each transfer in turn,
+      and then another command comes first.
+    - **No advice to press RESET then:** it would do the same harm as a
+      restart.
+      - While blocks are unfinished, the helper's screen says in red "N blocks
+        left to write: don't press RESET".
+      - `Info::unfinished` tells `prime` how many there are. `prime` says so
+        when a command starts, and asks again before it would advise RESET
+        (`RustHelper::leave`).
+      - The steps to recovery mode begin with RESET. With `--rust`, `prime`
+        prints them only when no calculator shows up on USB.
 14. **Power:** write only with a charged battery or with USB power.
 
 **F. The helper image**
@@ -454,8 +486,8 @@ Each milestone ends with its tests on the calculator (2.7).
 - **2c:** `prime install --rust` and `prime restore --rust`, with the deny
   list, `--skip`, `--only`, and rules 6, 12 and 13. Tests C, D and E.
 
-  Status: written, and tested on the computer (2026-12-19). Not yet run on
-  the calculator.
+  Status: written, tested on the computer, and reviewed (2026-12-19). On the
+  calculator, tests C and D passed (2026-12-19); E is next.
   - `prime restore --rust` leaves blocks 0-3 alone: if they differ from the
     backup, it writes nothing, unless `--skip 0-3` is given. That is 2d.
   - Left for a later protocol version: a `BlockResult` has a magic but no
@@ -494,7 +526,7 @@ Each milestone ends with its tests on the calculator (2.7).
   transfer error) end the command as `LinkError::Failed`, shown as "transfer
   failed", not as a reset by the computer.
 
-### 2.5 Protocol (`tool/protocol`), version 2, now 4
+### 2.5 Protocol (`tool/protocol`), version 2, now 5
 
 - **Commands stay 16 bytes:** the magic `PRMC`, an opcode word and two u32
   words. `decode` refuses any other length.
@@ -505,7 +537,9 @@ Each milestone ends with its tests on the calculator (2.7).
   - `Unlock { soc_uid }`;
   - `WriteBlocks { first, count }`, with an FCB flag;
   - `EraseBlocks { first, count }`;
-  - `CheckBlocks { first, count }`: marks only, nothing written.
+  - `CheckBlocks { first, count }`: marks only, nothing written;
+  - `Announce { first, count }` (version 5): blocks that a job is about to
+    write (rule 13). It needs no `Unlock`, and nothing is written.
 - **Per block of a write:**
   1. The computer sends one transfer: the pages in chip order, then a trailer
      with the block number, the flags and a CRC-32 over all three.
@@ -530,9 +564,10 @@ Each milestone ends with its tests on the calculator (2.7).
   - Reserved (the FCB flag where rule 5 does not allow it, or a block 0-3
     without it);
   - Unfinished (`Restart` refused, rule 13).
-- **`VERSION` goes to 2,** to 3 with the error code, and to 4 with the build
-  ID (`Info::build`, rule 15), all 2026-12-19. `prime` refuses a helper of
-  another version or build and says what to do.
+- **`VERSION` goes to 2,** to 3 with the error code, to 4 with the build ID
+  (`Info::build`, rule 15), and to 5 with `Announce` and `Info::unfinished`
+  (rule 13), all 2026-12-19. `prime` refuses a helper of another version or
+  build and says what to do.
 - **A fake NAND that behaves like the chip,** for the tests in `device.rs`:
   - a program only turns bits from 1 to 0;
   - an erase sets 0xFF and records lost marks: a test fails if a block that
@@ -552,7 +587,8 @@ Each milestone ends with its tests on the calculator (2.7).
 ### 2.6 The computer's side (`tool/src`)
 
 - **`install`** reads and checks the same things in both ways (`plan` in
-  `install.rs`, over the trait `Flash`): the boot table, the DBBT, HP's spare
+  `install.rs`, over the trait `Flash`): the boot table, the DBBT (a block
+  that any of its four copies names is bad: `nand::Tables`), HP's spare
   boot program, and what is there now. Linux's own list of bad blocks, from
   its messages, is replaced by the mark check (`format::linux_bad`), which
   finds the same 8 blocks on this G2, plus the DBBT.
@@ -562,13 +598,22 @@ Each milestone ends with its tests on the calculator (2.7).
 - **New options of `restore`,** only with `--rust`: `--skip BLOCKS` (rule 6),
   and `--only BLOCKS`, to write back only some blocks (for example HP's
   start, blocks 12-13). With `--only`, blocks 0-7 are still read and
-  compared, for the boot ROM's tables, but not written.
+  compared, for the boot ROM's tables, but not written. So are all blocks of
+  the boot program's place, if one of them is chosen.
+- **Which program starts after the restore** (`Starts` in `restore/rust.rs`):
+  the backup's, if it holds one, and the tables and all blocks that this one
+  needs by its header (`Fcb::program_blocks`) are as in the backup then; or
+  the one that is there now, if nothing that it needs changes. Otherwise maybe
+  none: the restore warns before it asks. So `--only 12` warns if another
+  program's tail stays in block 13.
 - **After `--dry-run`** the helper keeps running, so that the restore after it
   needs no recovery mode.
 - **A helper that comes back:** before `prime` starts uuu, which waits for
-  recovery mode only, it looks for a calculator on USB for up to 10 s
+  recovery mode only, it looks for a calculator on USB for up to a minute
   (`rust_helper::look`). So the same command may be run right after the
-  cable is plugged in again.
+  cable is plugged in again. If nothing is there at once, it says what to
+  do: check the cable if the helper still runs, else the steps to recovery
+  mode.
 - **Writing** (`rust_write.rs`): up to 16 blocks a command, each read back by
   the computer and compared in every bit. Before sending, each page is
   turned from Linux's raw view into chip order
@@ -604,10 +649,18 @@ while FW1 holds a framework program.
    for bit, then every byte read 0xFF. `prime compare before.bin after.bin`
    found the whole NAND the same as before the test, bit for bit.
    - **After each change of the helper's image, do this test again,** before
-     any of the tests below: the same command, and the backup and `prime
-     compare` after it. Its block is empty, so nothing is lost if the new
-     image is wrong. Due now: the image of milestone 2c has new time limits
-     (rule 11).
+     any of the tests below: the same command, then `prime restore --rust
+     before.bin --dry-run`, which must end with "Nothing to write." (the
+     helper still runs, and keeps running). That compares the whole NAND
+     with `before.bin`, like a backup and `prime compare`. The test's block
+     is empty, so nothing is lost if the new image is wrong.
+     - The image of milestone 2c (protocol 5, build `89e0b8abfe5aec4b`),
+       with new time limits (rule 11) and announcements (rule 13):
+       `prime write-test 2400` **passed 2026-12-19,** as the first time: 0x60
+       at the start, 0xe0 while unlocked, no failure, the pattern bit for
+       bit, then every byte 0xFF. Then the `--dry-run`, with the helper that
+       still ran: all 4096 blocks as in `before.bin`, "Nothing to write."
+       (2.4 MB/s).
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
      only with a `prime` that `tool/install.sh` built from the sources as
@@ -682,24 +735,44 @@ while FW1 holds a framework program.
 
    Comparing with a Linux-way `prime install hello` afterwards proves nothing.
    That install would find hello already there and write nothing.
-4. **D: restore** (2c). `prime restore --rust before.bin --dry-run`, then the
-   same without `--dry-run`. The helper keeps running in between.
-   - Both must name block 12 as the only one to write.
+
+   **Passed 2026-12-19:** 1 block written, block 12, read back the same, bit
+   for bit. Then the helper restarted the calculator, and hello came up.
+4. **D: restore** (2c). `prime restore --rust before.bin`.
+   - Before it asks, it must name block 12 as the only one to write.
    - The program that was in block 12 in `before.bin` (`flight`) must start.
-   - A new backup must be the same as `before.bin`, bit for bit.
+   - That the whole NAND is as in `before.bin` again shows in the first step
+     of test E.
+
+   **Passed 2026-12-19:** the user reported it ok, and `flight` came up.
 5. **E: interrupted on purpose** (2c). Blocks 14-43 hold a part of HP's boot
    program that `flight` doesn't need, so it starts whatever happens to them.
+   Charge the battery first (rule 14): the helper runs on it while the cable
+   is out.
    - **Reading first:** start `prime restore --rust before.bin --dry-run`,
      pull the cable in the middle of the comparison, plug it in again, and
-     run the same command. It must find the helper that still runs, and
-     finish. If it doesn't, stop: the helper can't come back on USB, and that
-     has to be repaired before the next step.
+     run the same command. It must find the helper that still runs, and end
+     with "Nothing to write." If the helper doesn't come back on USB, stop:
+     that has to be repaired before the next step.
    - **Then writing:** `prime restore --rust before.bin --only 14-43
      --rewrite 14-43` writes these 30 blocks again, although they are the
-     same. Pull the cable two or three seconds after the answer "yes", plug
-     it in again, and run the same command. It must finish, and the
-     calculator must restart.
-   - A new backup must be the same as `before.bin`, bit for bit.
+     same. Pull the cable two or three seconds after the answer "yes". The
+     calculator's screen must say in red how many blocks are left to write,
+     and not to press RESET: don't. Plug the cable in again, and run the same
+     command. It must finish, and the calculator must restart.
+   - **At the end,** a new backup (`prime backup --rust`) must be the same as
+     `before.bin`, bit for bit (`prime compare`).
+
+   **Reading passed 2026-12-20:** with the cable pulled at block 298, `prime`
+   ended at once and said that nothing was written. The helper ran on from the
+   battery, came back on USB once the cable was in again, and the same command
+   used it and ended with "Nothing to write."
+
+   **Writing, 2026-12-20:** the cable was pulled while `prime` waited for the
+   result of block 23. The helper finished that block: 10 of the 30 blocks
+   were done, and it counted 20 left. The same command then wrote all 30 again
+   and read them back, the same bit for bit. Still to be confirmed: that
+   `flight` came up, and the last comparison with `before.bin`.
 6. **F: HP's boot program back** (2d, optional). Restore only blocks 12-13 from
    the 1116 backup (`--only 12-13`).
    - Check the blocks exactly before the restart.
@@ -776,6 +849,11 @@ while FW1 holds a framework program.
     helper's restart lands in recovery mode again.
   - Powering off through the PF1550, as `system::power_off` does, would let
     the On key start the program instead of RESET.
+- **Plainer words when the cable is pulled.** Test E showed "unknown (error
+  0xe00002ed)", macOS's "device not responding", and a note that SET_INTERFACE
+  did not work. `prime` should say that the calculator went away from USB, as
+  it does for `TransferError::Disconnected` (`transfer_error` in
+  `tool/src/usb.rs`), and leave out the note then.
 - **The macOS "allow accessory" dialog.**
   - It comes up for each new USB device.
   - If the dialog stays open long enough, the first run can time out. The

@@ -4,6 +4,9 @@
 //!
 //! - Never blocks 0-3, which need a way of their own (rule 5), and never
 //!   data that would make a block look bad.
+//! - Before the first erase, the helper learns all the blocks that will be
+//!   written: until each of them is, it does not restart the calculator,
+//!   whatever happens in between (rule 13).
 //! - Up to [`PER_COMMAND`] blocks go in one command, right after an unlock.
 //!   The helper erases, programs and checks each of them.
 //! - Then the computer reads each block back itself, and compares it with
@@ -83,7 +86,8 @@ fn may_write<T: Transport>(helper: &RustHelper<T>, job: Job) -> Result<()> {
 /// What to do when the Rust helper is no use here.
 fn without_rust(job: Job) -> String {
     format!(
-        "To go on with the helper Linux: get to recovery mode again, then {}.",
+        "To go on with the helper Linux: get to recovery mode again (with the tweezers, if Esc \
+         does not work), then {}.",
         job.linux_way()
     )
 }
@@ -128,7 +132,9 @@ pub fn write<T: Transport>(
     out: &mut impl Write,
 ) -> Result<Vec<u32>> {
     let geometry = helper.geometry;
-    check_blocks(&geometry, blocks).map_err(|e| nothing_written(job, e))?;
+    check_blocks(&geometry, blocks)
+        .and_then(|()| helper.announce(blocks))
+        .map_err(|e| nothing_written(job, e))?;
     let mut writer = Writer {
         meter: Meter::new(blocks.len() as u32, geometry.raw_block(), show),
         helper,
@@ -526,6 +532,12 @@ pub mod testing {
             (result, out)
         }
 
+        /// Waits until the helper has done what it received before the cable
+        /// was pulled: it runs on a thread of its own.
+        pub fn settle(&mut self) {
+            RustHelper::connect(&mut self.link, &Origin::Running).unwrap();
+        }
+
         /// The restart at the end of a command that did what it should.
         pub fn restart(&mut self) -> Result<()> {
             RustHelper::connect(&mut self.link, &Origin::Running)?.restart()
@@ -609,11 +621,11 @@ mod tests {
         assert!(bench.nand() == with_new(blocks.iter().copied()));
         // Each once, in the order given.
         assert_eq!(bench.erased(), blocks);
-        // 1 for `connect`; 5 runs, each an unlock and a command; a transfer
-        // and a read command for each block.
+        // 1 for `connect`; 5 runs, each with its announcement, an unlock and
+        // a command; a transfer and a read command for each block.
         let runs = consecutive(&blocks, PER_COMMAND).len();
         assert_eq!(runs, 5);
-        assert_eq!(bench.link.sent() - sent, 1 + 2 * runs + 2 * blocks.len());
+        assert_eq!(bench.link.sent() - sent, 1 + 3 * runs + 2 * blocks.len());
         bench.restart().unwrap();
 
         // 17 blocks in a row need two commands.
@@ -723,9 +735,9 @@ mod tests {
     #[test]
     fn damaged_transfer() {
         let mut bench = Bench::new(chip(&nand()));
-        // After the commands of `connect`, the unlock and the write: the
-        // second block.
-        bench.link.damage_sent = Some(bench.link.sent() + 4);
+        // After the commands of `connect`, the announcement, the unlock and
+        // the write: the second block.
+        bench.link.damage_sent = Some(bench.link.sent() + 5);
         let (result, out) = write_new(&mut bench, Job::Restore, &[12, 13, 14]);
         assert_eq!(result.unwrap(), [13]);
         assert!(
@@ -948,9 +960,17 @@ mod tests {
     /// A lost connection before the first write, and after it.
     #[test]
     fn lost_connection() {
-        // `connect` takes 2 transfers, the unlock 2, the command 2; then for
-        // each block its data and the result.
-        for (at, changed) in [(0, false), (1, false), (2, true), (6, true), (9, true)] {
+        // `connect` takes 2 transfers, the announcement 2, the unlock 2, the
+        // command 2; then for each block its data and the result.
+        for (at, changed) in [
+            (0, false),
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, true),
+            (8, true),
+            (11, true),
+        ] {
             let mut bench = Bench::new(chip(&nand()));
             bench.link.unplug = Some(at);
             let (result, _) = write_new(&mut bench, Job::Restore, &[12, 13]);
@@ -986,8 +1006,8 @@ mod tests {
         assert_eq!(
             flat(&printed("install x --rust", e.as_ref())),
             "Error: the NAND is another one. Nothing was read or written. To go on with the \
-             helper Linux: get to recovery mode again, then `prime install` (or `prime restore` \
-             with your backup) without --rust."
+             helper Linux: get to recovery mode again (with the tweezers, if Esc does not work), \
+             then `prime install` (or `prime restore` with your backup) without --rust."
         );
         // Advice stays as it is.
         let e = nothing_written(Job::Install, Advice("as it is".into()).into());
