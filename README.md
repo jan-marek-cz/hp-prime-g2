@@ -442,9 +442,9 @@ only way back to the HP system. `install` doesn't use it.
 
 `prime install --rust` and `prime restore --rust` do the same as without
 `--rust`, but through the Rust helper (see "Backup with the Rust helper"): with
-no download, no U-Boot, and in less time. This is new: erasing and writing one
-block worked on a real G2, these two commands have so far been tested only on
-the computer. So make a backup first, and check it with `prime compare`.
+no download, no U-Boot, and in less time. Both worked on a real G2, also after
+the cable was pulled in the middle (see "Status"). Still, make a backup first,
+and check it with `prime compare` against a second one.
 
 ```sh
 prime install --rust hello
@@ -662,14 +662,15 @@ The drivers come from the `hello-embassy` project next to this one, where the
 screen, keys, touchscreen, LEDs and Esc were tested on a real G2 on 2026-12-17.
 The framework and its examples have so far been tested in a simulation of the
 hardware on a Mac, which runs this code unchanged: all examples, Shift and
-On, and the watchdog. For `python` the simulation uses MicroPython compiled for the Mac; the
-parts that only exist on the calculator (MicroPython compiled for the Cortex-A7,
-its assembly code for exceptions) were only checked by reading the machine
-code. Nothing has run on a real calculator yet. Starting from the flash was
-simulated too: Esc held at the start, Esc later, a hang, and a short bounce.
+On, and the watchdog. For `python` the simulation uses MicroPython compiled for
+the Mac; the parts that only exist on the calculator (MicroPython compiled for
+the Cortex-A7, its assembly code for exceptions) were only checked by reading
+the machine code. Starting from the flash was simulated too: Esc held at the
+start, Esc later, a hang, and a short bounce.
 Shift and On: Shift and then On, Shift held, On alone, On too late, On held
 since the start, while Python runs, and switched off by the program and on
-again.
+again. On a real G2, `hello` and `flight` run from the flash (2026-12-18 to 20).
+For the other examples, no test on the calculator is recorded.
 
 The `prime` tool was tested with a stand-in for `uuu` that runs its scripts
 against a simulated flash chip, and its `uuu` scripts were checked with the
@@ -704,17 +705,21 @@ command loop (from `tool/protocol`) runs behind a stand-in for USB and sends
 pages of the real backup. Blocks that can't be read, blocks damaged on the
 way, wrong answers, a helper of another version and a flash chip other than
 the G2's are reported. How `prime` queues, stops and restarts USB transfers
-was tested against stand-ins for the endpoints; those error paths have not
-happened on the calculator yet.
+was tested against stand-ins for the endpoints.
 
 The Rust helper can also erase and write the flash (step 2 of `PLAN.md`). On a
 real G2 (2026-12-19) it wrote an empty block, read it back exactly and erased it
 again, and a backup made afterwards was bit for bit the same as the one before.
-`install --rust` and `restore --rust` have so far been tested only on the
-computer, against a stand-in for the flash chip, with the cable pulled before
-each USB transfer in turn. The helper writes only right after `prime` unlocked
-it with the calculator's chip ID, one command at a time; `prime backup --rust`
-never does.
+`install --rust` and `restore --rust` were tested on the computer first, against
+a stand-in for the flash chip, with the cable pulled before each USB transfer
+in turn. Then on the same G2 (2026-12-19 and 20): `install --rust hello` put
+`hello` into the flash, where it started, and `restore --rust` brought back the
+program from before. With the cable pulled, once while reading and once while
+writing, the helper ran on from the battery, and the same command finished the
+work. After all that, the whole flash was bit for bit the same as before. Not
+done yet: the boot table, blocks 0-3. The helper writes only right after
+`prime` unlocked it with the calculator's chip ID, one command at a time;
+`prime backup --rust` never does.
 
 ## Sources and licenses
 

@@ -779,7 +779,7 @@ mod tests {
             let written = text.contains("may be written only in part now, so don't press RESET.");
             assert_ne!(
                 written,
-                text.contains("Nothing was written in this run. Run the same command again."),
+                text.contains("Nothing was written in this run. Check the USB cable, then run"),
                 "{at}: {text}"
             );
             if written {

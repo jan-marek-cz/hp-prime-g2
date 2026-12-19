@@ -44,6 +44,11 @@ const POLL: Duration = Duration::from_millis(200);
 /// before the next command comes.
 const AFTER_RESET: Duration = Duration::from_millis(100);
 
+/// What macOS says about a transfer when the cable was pulled during it
+/// (`kIOReturnNotResponding`, seen on the G2 in a read and in a write). nusb
+/// has no name for it. Linux and Windows have no error with this number.
+const NOT_RESPONDING: u32 = 0xe000_02ed;
+
 const OUT_OF_STEP: &str =
     "the USB connection to the helper is out of step: press RESET on the calculator's back";
 
@@ -348,12 +353,16 @@ impl<P: Port> UsbLink<P> {
     /// a halt that is not set is cleared, on the xHCI (USB 3) controllers of
     /// most computers, and whether macOS does so for a SET_INTERFACE that
     /// changes nothing is not known. The helper does both.
-    fn resync(&mut self) -> std::result::Result<(), String> {
+    ///
+    /// Returns a note for the user if SET_INTERFACE did not work.
+    fn resync(&mut self) -> std::result::Result<Option<String>, String> {
         // nusb changes the interface only while no endpoint is open.
         self.pipes = None;
-        if let Err(e) = self.port.select_interface() {
-            println!("Note: SET_INTERFACE did not work ({e}); clearing the halts only.");
-        }
+        let note = self
+            .port
+            .select_interface()
+            .err()
+            .map(|e| format!("SET_INTERFACE did not work ({e}); clearing the halts only."));
         let (mut out, mut inp) = self.port.endpoints()?;
         out.clear_halt();
         inp.clear_halt();
@@ -362,7 +371,46 @@ impl<P: Port> UsbLink<P> {
             inp,
             queued: 0,
         });
-        Ok(())
+        Ok(note)
+    }
+
+    /// What [`Transport::reset`] does. Returns notes for the user about what
+    /// did not work but can be done without. When the helper does not answer
+    /// at all, there is only the error: with the cable out, nothing works,
+    /// and notes about the parts would hide that.
+    fn start_over(&mut self) -> Result<Vec<String>> {
+        // First drop what is queued here, so that nothing the helper sent
+        // for the old command can end up in the answer to the next one.
+        let timeout = self.drain_timeout;
+        let drained = match &mut self.pipes {
+            Some(pipes) => {
+                let inp = drain(&mut pipes.inp, timeout);
+                let out = drain(&mut pipes.out, timeout);
+                inp && out
+            }
+            None => false,
+        };
+        let resynced = if drained {
+            self.resync()
+        } else {
+            self.pipes = None;
+            Err(OUT_OF_STEP.to_owned())
+        };
+        // Then the helper drops the command it was answering, and waits for
+        // the next one; also when the endpoints here can't be used.
+        let refused = match self.port.request_reset() {
+            Ok(()) => {
+                thread::sleep(AFTER_RESET);
+                None
+            }
+            // A helper that refuses the request can still answer commands;
+            // it only can't be stopped half way.
+            Err(TransferError::Stall) => {
+                Some("the helper refused the reset request; going on without.".to_owned())
+            }
+            Err(e) => return Err(transfer_error("resetting the helper's connection", e).into()),
+        };
+        Ok(resynced?.into_iter().chain(refused).collect())
     }
 }
 
@@ -382,8 +430,8 @@ fn drain(pipe: &mut impl Pipe, timeout: Duration) -> bool {
 
 fn transfer_error(what: &str, e: TransferError) -> String {
     match e {
-        TransferError::Disconnected => {
-            format!("{what}: the calculator went away from USB (reset or unplugged?)")
+        TransferError::Disconnected | TransferError::Unknown(NOT_RESPONDING) => {
+            format!("{what}: the calculator no longer answers on USB (cable unplugged, or reset?)")
         }
         e => format!("{what}: {e}"),
     }
@@ -464,35 +512,10 @@ impl<P: Port> Transport for UsbLink<P> {
     }
 
     fn reset(&mut self) -> Result<()> {
-        // First drop what is queued here, so that nothing the helper sent
-        // for the old command can end up in the answer to the next one.
-        let timeout = self.drain_timeout;
-        let drained = match &mut self.pipes {
-            Some(pipes) => {
-                let inp = drain(&mut pipes.inp, timeout);
-                let out = drain(&mut pipes.out, timeout);
-                inp && out
-            }
-            None => false,
-        };
-        let resynced = if drained {
-            self.resync()
-        } else {
-            self.pipes = None;
-            Err(OUT_OF_STEP.to_owned())
-        };
-        // Then the helper drops the command it was answering, and waits for
-        // the next one; also when the endpoints here can't be used.
-        match self.port.request_reset() {
-            Ok(()) => thread::sleep(AFTER_RESET),
-            // A helper that refuses the request can still answer commands;
-            // it only can't be stopped half way.
-            Err(TransferError::Stall) => {
-                println!("Note: the helper refused the reset request; going on without.")
-            }
-            Err(e) => return Err(transfer_error("resetting the helper's connection", e).into()),
+        for note in self.start_over()? {
+            println!("Note: {note}");
         }
-        resynced.map_err(Into::into)
+        Ok(())
     }
 }
 
@@ -740,11 +763,36 @@ mod tests {
                 "clear halt IN"
             ]
         );
+    }
 
-        // A pulled cable says so.
-        script(&device, 1, [Then::Fails(TransferError::Disconnected)]);
-        let e = link.receive(512, 0, T).unwrap_err().to_string();
-        assert!(e.contains("went away from USB"), "{e}");
+    /// A pulled cable is named as such, in each of the ways the system may
+    /// report it, and without notes about the parts that fail because of it.
+    #[test]
+    fn pulled_cable() {
+        for gone in [
+            TransferError::Disconnected,
+            TransferError::Unknown(0xe000_02ed),
+        ] {
+            let (mut link, device) = link(Device {
+                refuses_set_interface: true,
+                reset_error: Some(gone),
+                ..Device::default()
+            });
+            script(&device, 0, [Then::Fails(gone)]);
+            script(&device, 1, [Then::Fails(gone)]);
+            for e in [
+                link.send(&[1; 16]).unwrap_err(),
+                link.receive(512, 0, T).unwrap_err(),
+                link.start_over().unwrap_err(),
+            ] {
+                let e = e.to_string();
+                assert!(e.contains("no longer answers on USB (cable"), "{e}");
+                assert!(!e.contains("SET_INTERFACE"), "{e}");
+            }
+        }
+        // Any other error keeps its number, for a search.
+        let e = transfer_error("reading", TransferError::Unknown(0xe000_02d8));
+        assert!(e.starts_with("reading: unknown ("), "{e}");
     }
 
     #[test]
@@ -768,6 +816,23 @@ mod tests {
             log(&device),
             ["submit IN 512", "cancel IN", "reset request"]
         );
+    }
+
+    /// The same when only the reset finds that transfers don't come back: the
+    /// next blocks of a read, which stay queued after the first one came.
+    #[test]
+    fn reset_with_stuck_transfers() {
+        let (mut link, device) = link(Device {
+            stuck: true,
+            ..Device::default()
+        });
+        script(&device, 1, [Then::Done(vec![1; 100])]);
+        link.receive(1024, 1, T).unwrap();
+        log(&device);
+        let e = link.reset().unwrap_err().to_string();
+        assert!(e.contains("out of step"), "{e}");
+        // The endpoints are not started over, but the helper is told.
+        assert_eq!(log(&device), ["cancel IN", "reset request"]);
     }
 
     #[test]
@@ -834,7 +899,9 @@ mod tests {
         // A helper that refuses SET_INTERFACE: the halts are still cleared.
         device.borrow_mut().refuses_set_interface = true;
         log(&device);
-        link.reset().unwrap();
+        let notes = link.start_over().unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("SET_INTERFACE did not work (stalled)"));
         assert_eq!(
             log(&device),
             [
@@ -848,9 +915,12 @@ mod tests {
 
         // A helper that refuses the reset request still answers.
         device.borrow_mut().reset_error = Some(TransferError::Stall);
+        let notes = link.start_over().unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].contains("refused the reset request"));
         link.reset().unwrap();
-        device.borrow_mut().reset_error = Some(TransferError::Disconnected);
-        let e = link.reset().unwrap_err().to_string();
-        assert!(e.contains("went away from USB"), "{e}");
+        device.borrow_mut().refuses_set_interface = false;
+        device.borrow_mut().reset_error = None;
+        assert!(link.start_over().unwrap().is_empty());
     }
 }

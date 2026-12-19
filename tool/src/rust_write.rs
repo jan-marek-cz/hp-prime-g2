@@ -984,9 +984,9 @@ mod tests {
                  says so), get to recovery mode first. Esc may not work now; the tweezers always \
                  do."
             } else {
-                "Nothing was written in this run. Run the same command again. If the helper no \
-                 longer runs on the calculator (its screen says so), put the calculator into \
-                 recovery mode first."
+                "Nothing was written in this run. Check the USB cable, then run the same command \
+                 again. If the helper no longer runs on the calculator (its screen says so), put \
+                 the calculator into recovery mode first."
             };
             assert!(text.ends_with(end), "{at}: {text}");
             bench.link.plug_in();

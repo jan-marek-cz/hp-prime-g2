@@ -1546,7 +1546,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Nothing was written in this run.\nRun the same command again."),
+            text.contains(
+                "Nothing was written in this run.\nCheck the USB cable, then run the same"
+            ),
             "{text}"
         );
         narrow(&text);
@@ -1592,7 +1594,9 @@ mod tests {
         let text = printed(e.as_ref());
         assert!(text.contains("bytes came from the helper"), "{text}");
         assert!(
-            text.contains("Nothing was written in this run.\nRun the same command again."),
+            text.contains(
+                "Nothing was written in this run.\nCheck the USB cable, then run the same"
+            ),
             "{text}"
         );
         assert!(!text.contains("RESET"), "{text}");
