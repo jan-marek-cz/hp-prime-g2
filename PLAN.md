@@ -53,17 +53,21 @@ from RAM, the same way `prime flash` starts a program.
 
 **Step 2, milestones 2a and 2b: written; tests 0 and A passed on the
 calculator** (2026-12-19). Test B (2.7) comes next: the first erase and write.
-- The helper erases and writes (protocol version 3). WP# goes high only for
+- The helper erases and writes (protocol version 4). WP# goes high only for
   each erase or program.
 - `prime write-test` (hidden) drives tests A and B.
 - Tests on the computer: the helper's command loop against a fake NAND
   (`tool/protocol/src/fake.rs`), and `prime write-test` against the same loop
   on a thread.
-- Three independent reviews (2026-12-19) found nothing that could damage
+- Four independent reviews (2026-12-19) found nothing that could damage
   the NAND. What they did find is fixed: rules 4, 9, 10, 13 and 15 below say
   how, and so do 2.4, 2.5 and 2.7. Still open: the waits in rule 11. The
   third review's findings changed only tests and `prime`'s side: the
-  helper image stayed the same, byte for byte.
+  helper image stayed the same, byte for byte. After the fourth, the helper
+  reports its build ID (protocol 4), so that `prime` uses only the helper
+  it carries; `tool/install.sh` installs `prime`, built from nothing; and
+  any refusal of test B's block stops the tests. A fifth review, of the
+  helper's side too, comes before test B.
 
 ## Step 1b: loose ends of step 1 (read-only)
 
@@ -353,18 +357,33 @@ against a second one. Write only with a charged battery or with USB power.
       during the build (Cargo.lock), it stops. `tool/build.rs` computes both
       again (`tool/src/tree.rs`, which `prime` shares), on every build, since
       cargo tells changes by file times only: a release build of `prime`
-      (`cargo install`) stops while either differs; other builds warn. A
+      (`tool/install.sh`) stops while either differs; other builds warn. A
       test checks that `helper/sources.sh` and `tree.rs` hash alike
       (`sources_hashed_alike`).
+    - **`prime` uses only the helper it carries.** `helper/build.sh` hands
+      the helper's build the hash of its sources, and the helper reports
+      the first 8 bytes as its build ID (`Info::build`, protocol 4).
+      `build.rs` hands `prime` the record's hash of the image it embeds
+      (`PRIME_HELPER_BUILD`). `connect` refuses a helper with another build
+      ID, or none (all zero): one that an older `prime` started, or that was
+      built without `helper/build.sh`. Only while `PRIME_HELPER_IMAGE` is set
+      does it take any (`Origin::Custom`), and then `prime` does not write.
+      Tests `other_builds` and `helper_build_recorded`.
     - **`prime` matches its sources when it writes.** `build.rs` hands `prime`
       the hash of everything it is built from (the helper's sources, its
-      own, the image and its record). Before test B, `prime` computes it
-      again in the repository it was built from, and checks the record: it
-      refuses, before anything happens on the calculator, if the sources
-      changed since it was built (then `cargo install --path tool`), or the
-      image does not match them (then `helper/build.sh` first). Tests
-      `build_hashed_alike` and `checked_build`. `install --rust` and
-      `restore --rust` must do the same (2c).
+      own, how it is built and installed, the image and its record). Before
+      test B, `prime` computes it again in the repository it was built from,
+      and checks the record: it refuses, before anything happens on the
+      calculator, if the sources changed since it was built (then
+      `sh tool/install.sh`), or the image does not match them (then
+      `sh helper/build.sh` first). It also refuses unless `tool/install.sh`
+      built it: from nothing, in a folder of its own, so that no older part
+      of an earlier build slips in (`build.rs` sets `PRIME_FRESH` when it
+      builds inside the folder that `PRIME_FRESH_INSTALL` names); and while
+      `PRIME_HELPER_IMAGE` is set. `prime version` tells the same without a
+      calculator. Tests `build_hashed_alike`, `checked_build` and
+      `version_text`. `install --rust` and `restore --rust` must do the same
+      (2c).
 
 ### 2.2 Milestones
 
@@ -400,7 +419,8 @@ Each milestone ends with its tests on the calculator (2.7).
     before they start the helper (rule 15).
   - A `BlockResult` has a magic but no CRC: a bit flipped on the way could
     turn its status into another one. USB's own CRC makes that unlikely, and
-    the exact read backs catch a wrong Ok, but protocol 4 could add a CRC.
+    the exact read backs catch a wrong Ok, but a later protocol version
+    could add a CRC.
   - The screen's const assert of the refusal texts' width lists the block
     statuses by hand; make it exhaustive like `known_commands_only`.
 - **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
@@ -471,8 +491,9 @@ Each milestone ends with its tests on the calculator (2.7).
   - Reserved (the FCB flag where rule 5 does not allow it, or a block 0-3
     without it);
   - Unfinished (`Restart` refused, rule 13).
-- **`VERSION` goes to 2,** and to 3 with the error code (2026-12-19). `prime`
-  refuses a helper of another version and says what to do.
+- **`VERSION` goes to 2,** to 3 with the error code, and to 4 with the build
+  ID (`Info::build`, rule 15), all 2026-12-19. `prime` refuses a helper of
+  another version or build and says what to do.
 - **A fake NAND that behaves like the chip,** for the tests in `device.rs`:
   - a program only turns bits from 1 to 0;
   - an erase sets 0xFF and records lost marks: a test fails if a block that
@@ -530,6 +551,14 @@ while FW1 holds a framework program.
    FCB; 1215, 1664, 3159 and 3592 marked bad (00 00); 4-15 and 2398-2402
    good; status 0x60.
 2. **B: one block written and erased** (2b). `prime write-test 2400`.
+   - **First, `sh tool/install.sh`,** then `prime version`, which must say
+     "It may write with it". Test B runs only with a `prime` that
+     `tool/install.sh` built from the sources as they are now, with an image
+     built from them (rule 15): otherwise it says what to do, and does
+     nothing on the calculator. A `prime` from before protocol 4 checks none
+     of this: don't run test B with it. Start from recovery mode, so that
+     `prime` starts its own helper; a helper that already runs must be of
+     the same build.
    - **Choose the block** so that it is:
      - empty in `before.bin` and in every older backup;
      - between 1665 and 3158, not in the last 8 blocks;
@@ -543,15 +572,12 @@ while FW1 holds a framework program.
      - the NAND's status at the helper's start is `60`, as in test A;
      - the helper finds the block good, and it reads erased, or holds only
        parts of the test pattern from a test that stopped half way: then the
-       same command finishes it;
+       same command finishes it. Anything else stops the tests: the block
+       was chosen empty and good, so anything else is a finding;
      - the helper may still erase the block twice (rule 6). A helper that
        already ran test B can't: then it says to press RESET and start again
        from recovery mode. With one erase left it only erases the rest of a
        pattern.
-   - **First, `cargo install --path tool`.** Test B runs only with a `prime`
-     built from the sources as they are now, with an image built from them
-     (rule 15): otherwise it says what to rebuild, and does nothing on the
-     calculator.
    - **`prime write-test` leaves the helper running,** so the backup after it
      needs no recovery mode.
    - **The pattern** keeps 0xFF at physical byte 2048 of every page, or the
@@ -574,10 +600,13 @@ while FW1 holds a framework program.
      - A page that the helper could not read, in any read of the test, is
        a fault of the NAND or its driver, not of the connection: "Stop the
        tests here". After the write the test still erases the block.
-     - A block that this helper erased before (`erases` in the check) may
-       hold the pattern from an earlier run. A refusal of it (marked bad,
-       bytes the pattern can't leave) then says to stop, never to choose
-       another block.
+     - Any refusal of the block (marked bad, marks that can't be read, bytes
+       the pattern can't leave) says to stop, never to choose another block.
+       If this helper erased the block before (`erases` in the check), it
+       says too that an earlier run may have left the pattern there.
+     - A NAND that the helper could not set up, or another chip or layout
+       than test A found (`NandRefused`), stops the tests too.
+     - Each line of an error fits a terminal of 80 columns.
      - Before the write, errors of the connection say "Nothing was written
        in this run" and to run the same command again (recovery mode first
        if the helper no longer runs), without RESET as a way out.
@@ -703,7 +732,7 @@ while FW1 holds a framework program.
 | Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs`, `write_test.rs` (tests A and B) |
 | The Linux way (to replace) | `tool/src/session.rs`, `helper.rs`, `uuu.rs`, `install.rs`, `restore.rs`, `tool/mem32/` |
 | Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
-| Building the helper | `helper/build.sh`, then `cargo install --path tool` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before test B that it was built from the sources as they are) |
+| Building the helper | `sh helper/build.sh`, then `sh tool/install.sh` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; the helper reports the hash's start as its build ID; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before test B that `tool/install.sh` built it from the sources as they are; `prime version` tells the same) |
 | Tests | `cd tool && cargo test --workspace` (prime, protocol, helper-tests) |
 | Research notes from step 1 | `docs/research/`: local working notes, kept out of git (USB bring-up, NAND/GPMI, USB on the computer, integration) |
 | Hynix datasheet | H27U4G8F2DTR, Rev 1.4: §3.2 page order, §3.15 RESET, §4.3 WP#, §8.2-8.3 bad blocks, Table 27 NOP = 4, Table 28 tRST |

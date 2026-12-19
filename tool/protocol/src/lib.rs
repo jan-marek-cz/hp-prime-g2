@@ -39,8 +39,8 @@ pub mod device;
 pub mod fake;
 
 /// Changes whenever the protocol does. `prime` refuses a helper with another
-/// version. 3: [`BlockResult::error`].
-pub const VERSION: u16 = 3;
+/// version. 3: [`BlockResult::error`]. 4: [`Info::build`].
+pub const VERSION: u16 = 4;
 
 /// pid.codes' test ID (1209:0001), for development only: it is shared by
 /// everyone who tests something. A released `prime` needs its own product ID.
@@ -445,6 +445,11 @@ pub struct Info {
     /// finding out how the calculator got to recovery mode.
     pub sbmr2: u32,
     pub srsr: u32,
+    /// Which sources the helper was built from: the first 8 bytes of their
+    /// SHA-256 (`helper/sources.sh`), as `helper/build.sh` hands it to the
+    /// build ([`build_id`]). All zero for a helper built otherwise. `prime`
+    /// uses only a helper built from the same sources as the one it carries.
+    pub build: [u8; 8],
 }
 
 impl Info {
@@ -469,6 +474,7 @@ impl Info {
         put(&mut bytes, 40, self.ocotp_cfg1);
         put(&mut bytes, 44, self.sbmr2);
         put(&mut bytes, 48, self.srsr);
+        bytes[52..60].copy_from_slice(&self.build);
         bytes
     }
 
@@ -476,6 +482,8 @@ impl Info {
         check(bytes, INFO_LEN, INFO_MAGIC)?;
         let mut nand_id = [0; 8];
         nand_id.copy_from_slice(&bytes[8..16]);
+        let mut build = [0; 8];
+        build.copy_from_slice(&bytes[52..60]);
         Ok(Info {
             version: u16::from_le_bytes([bytes[4], bytes[5]]),
             nand_status: bytes[6],
@@ -491,7 +499,41 @@ impl Info {
             ocotp_cfg1: word(bytes, 40),
             sbmr2: word(bytes, 44),
             srsr: word(bytes, 48),
+            build,
         })
+    }
+}
+
+/// [`Info::build`] from the SHA-256 of the helper's sources in hex, as
+/// `helper/sources.sh` prints it (64 digits): its first 8 bytes. All zero
+/// without one, or for anything else.
+pub const fn build_id(hex: Option<&str>) -> [u8; 8] {
+    let mut id = [0; 8];
+    let Some(hex) = hex else {
+        return id;
+    };
+    let hex = hex.as_bytes();
+    if hex.len() != 64 {
+        return id;
+    }
+    let mut i = 0;
+    while i < hex.len() {
+        let Some(digit) = hex_digit(hex[i]) else {
+            return [0; 8];
+        };
+        if i < 16 {
+            id[i / 2] |= digit << (4 * (1 - i % 2));
+        }
+        i += 1;
+    }
+    id
+}
+
+const fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
     }
 }
 
@@ -721,6 +763,35 @@ pub fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
+    /// `helper/sources.sh` prints 64 lowercase hex digits; anything else
+    /// gives no build ID.
+    #[test]
+    fn build_ids() {
+        let hash = "0bc1feed744db75aa0189141e94b1f53035db7246dc4d7a96f97bf137c4a0216";
+        let id = [0x0b, 0xc1, 0xfe, 0xed, 0x74, 0x4d, 0xb7, 0x5a];
+        assert_eq!(build_id(Some(hash)), id);
+        // In a const, as the helper takes it.
+        const LAST: [u8; 8] = build_id(Some(
+            "ff000000000000000000000000000000000000000000000000000000000000a9",
+        ));
+        assert_eq!(LAST, [0xff, 0, 0, 0, 0, 0, 0, 0]);
+        let upper = hash.to_uppercase();
+        let longer = format!("{hash}0");
+        let not_hex = format!("{}g", &hash[..63]);
+        let early = format!("x{}", &hash[1..]);
+        for wrong in [
+            None,
+            Some(""),
+            Some(&hash[..63]),
+            Some(upper.as_str()),
+            Some(longer.as_str()),
+            Some(not_hex.as_str()),
+            Some(early.as_str()),
+        ] {
+            assert_eq!(build_id(wrong), [0; 8], "{wrong:?}");
+        }
+    }
+
     #[test]
     fn commands() {
         for command in [
@@ -809,8 +880,11 @@ mod tests {
             ocotp_cfg1: 0x0123_4567,
             sbmr2: 0x0200_0001,
             srsr: 0x11,
+            build: [0x0b, 0xc1, 0xfe, 0xed, 0x74, 0x4d, 0xb7, 0x5a],
         };
         let bytes = info.encode();
+        assert_eq!(bytes[52..60], info.build);
+        assert_eq!(bytes[60..], [0; 4]);
         assert_eq!(Info::decode(&bytes), Ok(info));
         assert_eq!(Info::decode(&bytes[..63]), Err(Error::Length(63)));
         assert_eq!(format!("{:016X}", info.soc_uid()), "0123456789ABCDEF");

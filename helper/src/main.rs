@@ -267,9 +267,14 @@ fn chip_info() -> Info {
         ocotp_cfg1: regs::read(OCOTP_CFG1),
         sbmr2: regs::read(SRC_SBMR2),
         srsr: regs::read(SRC_SRSR),
+        build: BUILD,
         ..Info::default()
     }
 }
+
+/// Which sources this helper was built from (`Info::build`): `helper/build.sh`
+/// hands their hash to the build. All zero when it was built otherwise.
+const BUILD: [u8; 8] = prime_protocol::build_id(option_env!("PRIME_HELPER_SOURCES"));
 
 /// The chip ID as backups store it (`soc-uid`: CFG1, then CFG0), so that it
 /// can be compared with a backup's header; the boot mode and reset reason.

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Installs `prime` (into ~/.cargo/bin, as `cargo install` does), built from
+# nothing in a folder of its own, target/prime-install. Run it after any
+# change to the sources, and after helper/build.sh:
+#
+#   sh tool/install.sh
+#
+# Only a `prime` installed so writes with the Rust helper: cargo tells
+# changed files by their times only, so a build that reuses older output
+# (plain `cargo install`) could miss a file put back with an older time.
+# tool/build.rs tells this build by PRIME_FRESH_INSTALL, the folder it is
+# in. --locked: the dependencies of tool/Cargo.lock, which the tests ran
+# with.
+set -e
+cd "$(dirname "$0")/.."
+
+dir="$(pwd -P)/target/prime-install"
+rm -rf "$dir"
+PRIME_FRESH_INSTALL="$dir" cargo install --locked --path tool --target-dir "$dir"

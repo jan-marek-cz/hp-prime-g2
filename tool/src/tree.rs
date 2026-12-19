@@ -33,12 +33,15 @@ pub const HELPER: [&str; 12] = [
     "tools/run.sh",
 ];
 
-/// What else goes into `prime`: its own code, and the `mem32` program it
-/// carries. (`tool/protocol` is among the helper's sources.)
-pub const PRIME: [&str; 5] = [
+/// What else goes into `prime`: its own code, how it is built and
+/// installed, and the `mem32` program it carries. (`tool/protocol` is among
+/// the helper's sources.)
+pub const PRIME: [&str; 7] = [
+    "tool/.cargo/config.toml",
     "tool/Cargo.lock",
     "tool/Cargo.toml",
     "tool/build.rs",
+    "tool/install.sh",
     "tool/mem32/mem32.elf",
     "tool/src",
 ];
@@ -109,6 +112,20 @@ pub fn helper_image(repo: &Path) -> (String, bool) {
         && lines.next() == image.as_deref()
         && lines.next().is_none();
     (sources, matches)
+}
+
+/// The first line of [`RECORD`], the hash of the sources the image was built
+/// from, if the record is about the image as it is (its second line the
+/// image's SHA-256); empty otherwise. The helper reports that hash's start
+/// as its build ID (`Info::build`). For `build.rs`, and a test.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn image_sources(repo: &Path) -> String {
+    let recorded = fs::read_to_string(repo.join(RECORD)).unwrap_or_default();
+    let mut lines = recorded.lines();
+    match (lines.next(), lines.next(), file_hash(&repo.join(IMAGE))) {
+        (Some(sources), Some(image), Some(hash)) if image == hash => sources.to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// The hash of everything `prime` is built from: [`HELPER`], [`PRIME`], the

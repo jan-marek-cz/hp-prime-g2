@@ -347,8 +347,8 @@ mod tests {
 
     use super::*;
     use crate::nand::LINUX;
-    use crate::rust_helper::Origin;
     use crate::rust_helper::testing::calculator;
+    use crate::rust_helper::{HELPER_BUILD, Origin};
 
     const BLOCK: usize = 64 * 2112;
 
@@ -436,6 +436,7 @@ mod tests {
             },
             ocotp_cfg0: 0x89AB_CDEF,
             ocotp_cfg1: 0x0123_4567,
+            build: HELPER_BUILD,
             ..Info::default()
         }
     }

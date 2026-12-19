@@ -2,15 +2,17 @@
 # Builds the helper and copies its boot image to helper/prime-helper.imx, the
 # file `prime` carries and starts on the calculator to read and write the
 # NAND. Run it after changing the helper (or the framework, or tool/protocol),
-# then rebuild `prime`, which embeds the image:
+# then install `prime` again, which embeds the image:
 #
-#   cargo install --path tool
+#   sh tool/install.sh
 #
 # Next to the image it writes helper/prime-helper.imx.sources: the SHA-256 of
 # the sources it was built from (helper/sources.sh), and the image's own.
-# tool/build.rs computes both again, and a release build of `prime` (`cargo
-# install`) stops while either differs, so that it never embeds a helper
-# older than its sources.
+# tool/build.rs computes both again, and a release build of `prime` stops
+# while either differs, so that it never embeds a helper older than its
+# sources. The helper itself reports the start of the first hash as its
+# build ID (`Info::build` in tool/protocol), and `prime` uses no helper with
+# another one.
 #
 # The build starts from nothing, in a folder of its own: cargo tells changed
 # files by their times only, so a build that reuses older output could miss
@@ -29,7 +31,7 @@ hash=$(sh helper/sources.sh)
 
 dir=target/prime-helper-image
 rm -rf "$dir"
-cargo build --release -p prime-helper --target-dir "$dir"
+PRIME_HELPER_SOURCES="$hash" cargo build --release -p prime-helper --target-dir "$dir"
 elf=$dir/armv7a-none-eabihf/release/prime-helper
 tools/run.sh --no-upload "$elf"
 # The build can change Cargo.lock, and a file can change meanwhile: then the
@@ -52,4 +54,4 @@ fi
     echo "$hash"
     $sha256 < "$image" | cut -d ' ' -f 1
 } > "$image.sources"
-echo "now rebuild prime, which embeds it and checks the record: cargo install --path tool"
+echo "now install prime again, which embeds it and checks the record: sh tool/install.sh"
