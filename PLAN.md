@@ -61,7 +61,9 @@ calculator** (2026-12-19). Test B (2.7) comes next: the first erase and write.
   on a thread.
 - Three independent reviews (2026-12-19) found nothing that could damage
   the NAND. What they did find is fixed: rules 4, 9, 10, 13 and 15 below say
-  how, and so do 2.4, 2.5 and 2.7. Still open: the waits in rule 11.
+  how, and so do 2.4, 2.5 and 2.7. Still open: the waits in rule 11. The
+  third review's findings changed only tests and `prime`'s side: the
+  helper image stayed the same, byte for byte.
 
 ## Step 1b: loose ends of step 1 (read-only)
 
@@ -258,6 +260,9 @@ against a second one. Write only with a charged battery or with USB power.
      step sends how are all in one place, `helper/src/nand/transfer.rs`;
      `dma.rs` only fills in the addresses. `tool/helper-tests` tests it
      (`known_commands_only`, `steps`, `only_commands_with_cle`).
+     `known_commands_only` checks each opcode's byte against a match
+     without a wildcard: an opcode added to `Opcode` does not compile until
+     its byte is written into the test on purpose.
    - **Erase sends exactly 3 row bytes.** Unit tests: block 1 → `40 00 00`,
      1215 → `C0 2F 01`, 4095 → `C0 FF 03`. Any block number read as a page
      number would land in blocks 0-63.
@@ -286,7 +291,10 @@ against a second one. Write only with a charged battery or with USB power.
       `reads_that_do_nothing`; test B's own check of an empty block,
       `lazy_reads_on_a_fresh_helper`). It costs a few milliseconds a block.
     - **A read that fails in these checks** gives VerifyFailed with the NAND
-      driver's error code of its last try.
+      driver's error code of its last try. In the computer's own read back,
+      a page that the helper could not read (`rust_helper::ReadFailed`) is a
+      failure of the test as well, like a byte that differs: it is never
+      taken for an error of the connection.
     - **Before `Restart`:** `prime` reads every written block back and compares
       it exactly.
     - **No noise tolerance.** Written blocks and the tests below need 0
@@ -343,10 +351,20 @@ against a second one. Write only with a charged battery or with USB power.
       and `tools/run.sh` included) and the image's own SHA-256 next to the
       image (`helper/prime-helper.imx.sources`); if the sources changed
       during the build (Cargo.lock), it stops. `tool/build.rs` computes both
-      again: a release build of `prime` (`cargo install`) stops while either
-      differs, and it checks on every release build; other builds warn. A
-      test checks that `helper/sources.sh` and `tool/build.rs` hash alike
+      again (`tool/src/tree.rs`, which `prime` shares), on every build, since
+      cargo tells changes by file times only: a release build of `prime`
+      (`cargo install`) stops while either differs; other builds warn. A
+      test checks that `helper/sources.sh` and `tree.rs` hash alike
       (`sources_hashed_alike`).
+    - **`prime` matches its sources when it writes.** `build.rs` hands `prime`
+      the hash of everything it is built from (the helper's sources, its
+      own, the image and its record). Before test B, `prime` computes it
+      again in the repository it was built from, and checks the record: it
+      refuses, before anything happens on the calculator, if the sources
+      changed since it was built (then `cargo install --path tool`), or the
+      image does not match them (then `helper/build.sh` first). Tests
+      `build_hashed_alike` and `checked_build`. `install --rust` and
+      `restore --rust` must do the same (2c).
 
 ### 2.2 Milestones
 
@@ -378,17 +396,25 @@ Each milestone ends with its tests on the calculator (2.7).
     when it dequeues a transfer, so a reply to a command sent before a reset
     can land in the new epoch. The real helper drops such replies. Fix it
     before the tests of lost transfers that 2c needs.
+  - `install --rust` and `restore --rust` call `rust_helper::check_build`
+    before they start the helper (rule 15).
+  - A `BlockResult` has a magic but no CRC: a bit flipped on the way could
+    turn its status into another one. USB's own CRC makes that unlikely, and
+    the exact read backs catch a wrong Ok, but protocol 4 could add a CRC.
+  - The screen's const assert of the refusal texts' width lists the block
+    statuses by hand; make it exhaustive like `known_commands_only`.
 - **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
-  and G.
+  and G. Also: `erased()` on the FCB path drops the NAND driver's code of a
+  failed read (Reserved with error 0); pass it on, as the other checks do.
 
 ### 2.3 NAND driver (`helper/src/nand/`)
 
 - **PROGRAM:** 0x80, 5 address bytes, 2112 data bytes out, 0x10, wait for
   ready, then READ STATUS.
 - **ERASE:** 0x60, 3 row bytes, 0xD0, wait for ready, then READ STATUS.
-- **More DMA steps.** Today a DMA chain holds at most 2 descriptors
-  (`STEPS = 2`, asserted in `run()`), and `Step` has no variant for data out.
-  PROGRAM needs 3 descriptors, or two chains.
+- **More DMA steps** (done). A DMA chain holds up to 3 descriptors
+  (`STEPS = 3`), and `Step::Write` sends a page out; PROGRAM is one chain:
+  the command and address, the page, then 0x10.
 - **Data out goes by DMA** from a buffer in `.dma`: APBH "DMA read", memory to
   GPMI, the opposite direction from reads.
 
@@ -522,6 +548,10 @@ while FW1 holds a framework program.
        already ran test B can't: then it says to press RESET and start again
        from recovery mode. With one erase left it only erases the rest of a
        pattern.
+   - **First, `cargo install --path tool`.** Test B runs only with a `prime`
+     built from the sources as they are now, with an image built from them
+     (rule 15): otherwise it says what to rebuild, and does nothing on the
+     calculator.
    - **`prime write-test` leaves the helper running,** so the backup after it
      needs no recovery mode.
    - **The pattern** keeps 0xFF at physical byte 2048 of every page, or the
@@ -541,6 +571,16 @@ while FW1 holds a framework program.
      end and only the computer's last read back failed, so back up and
      compare. Once the test has found a problem, any later error ends with
      "Stop the tests here".
+     - A page that the helper could not read, in any read of the test, is
+       a fault of the NAND or its driver, not of the connection: "Stop the
+       tests here". After the write the test still erases the block.
+     - A block that this helper erased before (`erases` in the check) may
+       hold the pattern from an earlier run. A refusal of it (marked bad,
+       bytes the pattern can't leave) then says to stop, never to choose
+       another block.
+     - Before the write, errors of the connection say "Nothing was written
+       in this run" and to run the same command again (recovery mode first
+       if the helper no longer runs), without RESET as a way out.
 3. **C: install** (2c). `prime install --rust hello`.
    - It must report 1 block written.
    - Its own exact read-back of block 12 must match what install computed.
@@ -610,6 +650,10 @@ while FW1 holds a framework program.
   2. **No overlap.** The next block could be read while the last one goes out
      over USB (double buffering). `.dma` has room for a second buffer.
   3. **Uncached memory.** The CRC and the copies run over uncached memory.
+  4. **The turn-around before each read** (rule 10) costs about 5-8 ms a
+     block, by a review's estimate, mostly its byte loop. A turn by words,
+     `(w ^ 0x8080_8080) & 0xFEFE_FEFE`, also never leaves a byte as it was
+     and never makes 0xFF, and would save most of the loop.
 - **No uuu and no sudo.**
   - `prime` would speak the boot ROM's serial download protocol (SDP: HID
     reports such as WRITE_FILE and JUMP_ADDRESS) itself, through macOS's HID
@@ -659,7 +703,7 @@ while FW1 holds a framework program.
 | Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs`, `write_test.rs` (tests A and B) |
 | The Linux way (to replace) | `tool/src/session.rs`, `helper.rs`, `uuu.rs`, `install.rs`, `restore.rs`, `tool/mem32/` |
 | Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
-| Building the helper | `helper/build.sh`, then `cargo install --path tool` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own) |
+| Building the helper | `helper/build.sh`, then `cargo install --path tool` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before test B that it was built from the sources as they are) |
 | Tests | `cd tool && cargo test --workspace` (prime, protocol, helper-tests) |
 | Research notes from step 1 | `docs/research/`: local working notes, kept out of git (USB bring-up, NAND/GPMI, USB on the computer, integration) |
 | Hynix datasheet | H27U4G8F2DTR, Rev 1.4: §3.2 page order, §3.15 RESET, §4.3 WP#, §8.2-8.3 bad blocks, Table 27 NOP = 4, Table 28 tRST |

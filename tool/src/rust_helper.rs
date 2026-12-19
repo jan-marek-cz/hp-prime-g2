@@ -782,19 +782,25 @@ fn boot() -> Result<(DeviceInfo, Origin)> {
         ""
     };
     let Some(device) = usb::wait_for(START_TIMEOUT, hint)? else {
-        let mut message = format!(
-            "the helper did not show up on USB within {} s. Look at the calculator's\n\
-             screen: the helper says there what it is doing, or what went wrong.\n\
-             On macOS, a dialog may ask whether to allow the accessory: click Allow,\n\
-             then run the same command again, it uses the helper that runs.",
-            START_TIMEOUT.as_secs()
-        );
+        let mut message = not_on_usb();
         if let Some(note) = usb::strangers_note() {
             message = format!("{message}\n{note}");
         }
         return Err(message.into());
     };
     Ok((device, Origin::Started(from)))
+}
+
+/// The helper did not show up after `boot`. What to do next comes after it
+/// (`main`): this says nothing of RESET.
+fn not_on_usb() -> String {
+    format!(
+        "the helper did not show up on USB within {} s. Look at the calculator's\n\
+         screen: the helper says there what it is doing, or what went wrong.\n\
+         On macOS, a dialog may ask whether to allow the accessory: click Allow,\n\
+         then run the same command again, it uses the helper that runs.",
+        START_TIMEOUT.as_secs()
+    )
 }
 
 const HELPER_LINUX_RUNS: &str = "\
@@ -858,6 +864,9 @@ pub mod testing {
         /// Flip a bit in this transfer from the helper (counted from 0):
         /// damage on the way.
         pub damage: Option<usize>,
+        /// Lose the last byte of this transfer from the helper (counted the
+        /// same way).
+        pub cut: Option<usize>,
         received: usize,
     }
 
@@ -889,6 +898,9 @@ pub mod testing {
                 if self.damage == Some(self.received) {
                     let at = data.len() / 3;
                     data[at] ^= 0x10;
+                }
+                if self.cut == Some(self.received) {
+                    data.pop();
                 }
                 self.received += 1;
                 return Ok(data);
@@ -1059,6 +1071,7 @@ pub mod testing {
             from_helper,
             epoch,
             damage: None,
+            cut: None,
             received: 0,
         };
         (link, thread, chip)
@@ -1499,6 +1512,28 @@ mod tests {
         assert_eq!(hash.trim(), tree::hash(repo(), &tree::HELPER));
     }
 
+    /// What `prime` prints when the helper did not show up: one way on, and
+    /// no claim that RESET starts the HP system (FW1 may hold another
+    /// program). Test B offers no RESET at all: an earlier run may have left
+    /// the test pattern.
+    #[test]
+    fn not_on_usb_texts() {
+        let e: Box<dyn std::error::Error> = not_on_usb().into();
+        for command in [
+            "backup --rust",
+            "write-test 0-3 --check-only",
+            "write-test 2400",
+        ] {
+            let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
+            let text = crate::error_text(&args, e.as_ref());
+            assert!(!text.contains("HP firmware"), "{command}: {text}");
+            let resets = text.matches("RESET").count();
+            let expected = usize::from(!command.ends_with("2400"));
+            assert_eq!(resets, expected, "{command}: {text}");
+            assert!(text.contains("the same command"), "{command}: {text}");
+        }
+    }
+
     /// `prime` computes the hash of its build as `build.rs` did, a moment
     /// ago: otherwise `check_build` would refuse every time.
     #[test]
@@ -1514,10 +1549,8 @@ mod tests {
         /// Some helper sources, prime's own, an image and its record, as
         /// `helper/build.sh` writes it.
         fn new(name: &str) -> Sources {
-            let repo = env::temp_dir().join(format!(
-                "prime-test-sources-{}-{name}",
-                std::process::id()
-            ));
+            let repo =
+                env::temp_dir().join(format!("prime-test-sources-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&repo);
             for (path, text) in [
                 ("helper/src/main.rs", "fn main() {}"),
@@ -1596,6 +1629,9 @@ mod tests {
         let built = tree::build(&gone.0);
         fs::remove_file(gone.0.join(tree::RECORD)).unwrap();
         let e = refusal(&gone, &built);
-        assert!(e.contains("can't find the sources it was built from"), "{e}");
+        assert!(
+            e.contains("can't find the sources it was built from"),
+            "{e}"
+        );
     }
 }

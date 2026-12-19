@@ -356,8 +356,11 @@ the two backups, it may have changed a few blocks.
   After a change to `helper/`, `tool/protocol/` or the framework, run
   `helper/build.sh`, then `cargo install --path tool` again; `cargo install`
   stops while the image does not match the helper's sources (the record
-  `helper/prime-helper.imx.sources` next to it). If the helper and `prime`
-  speak different protocol versions, `prime` stops and says which.
+  `helper/prime-helper.imx.sources` next to it). Before it writes (so far
+  only `prime write-test BLOCK`), `prime` also checks that it was built from
+  the sources as they are now, and if not, says to install it again. If the
+  helper and `prime` speak different protocol versions, `prime` stops and
+  says which.
   To try out a changed helper without reinstalling, see `PRIME_HELPER_IMAGE`
   under "Settings".
 
