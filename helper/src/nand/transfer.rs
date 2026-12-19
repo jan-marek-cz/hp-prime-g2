@@ -123,6 +123,23 @@ mod tests {
         Opcode::EraseStart,
     ];
 
+    /// The byte each opcode must be. A match without a wildcard: an opcode
+    /// added to [`Opcode`] does not compile until its byte is written here
+    /// on purpose (and the opcode added to `OPCODES`).
+    const fn expected(opcode: Opcode) -> u8 {
+        match opcode {
+            Opcode::Reset => 0xFF,
+            Opcode::ReadId => 0x90,
+            Opcode::ReadStatus => 0x70,
+            Opcode::Read => 0x00,
+            Opcode::ReadStart => 0x30,
+            Opcode::Program => 0x80,
+            Opcode::ProgramStart => 0x10,
+            Opcode::Erase => 0x60,
+            Opcode::EraseStart => 0xD0,
+        }
+    }
+
     /// Rule 9: the bytes the driver may send with CLE are these, the ones
     /// Linux sent to the G2's chip; none of the chip's undocumented ones.
     #[test]
@@ -132,6 +149,9 @@ mod tests {
             bytes,
             [0xFF, 0x90, 0x70, 0x00, 0x30, 0x80, 0x10, 0x60, 0xD0]
         );
+        for opcode in OPCODES {
+            assert_eq!(opcode as u8, expected(opcode), "{opcode:?}");
+        }
     }
 
     /// Rule 9: only a command step sends with CLE (and ALE), whatever the
