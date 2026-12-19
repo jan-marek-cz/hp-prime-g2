@@ -51,8 +51,12 @@ from RAM, the same way `prime flash` starts a program.
 - The calculator restarted by itself at the end (as far as the user saw).
 - macOS asked whether to allow the new USB accessory.
 
-**Step 2, milestones 2a and 2b: written; tests 0 and A passed on the
-calculator** (2026-12-19). Test B (2.7) comes next: the first erase and write.
+**Step 2, milestones 2a and 2b: done; tests 0, A and B passed on the
+calculator** (2026-12-19). Test B was the first erase and write without
+Linux: block 2400 was written, read back exactly and erased again, and the
+whole NAND then read the same as before, bit for bit. Next: milestone 2c
+(2.2), `install` and `restore` through the Rust helper, with tests C, D and
+E.
 - The helper erases and writes (protocol version 4). WP# goes high only for
   each erase or program.
 - `prime write-test` (hidden) drives tests A and B.
@@ -416,8 +420,7 @@ Each milestone ends with its tests on the calculator (2.7).
 
   Tests A (check only, nothing written) and B (one empty block).
 
-  Status: written and tested on the computer, 2026-12-19. Tests A and B on
-  the calculator are next.
+  Status: done. Tests 0, A and B passed on the calculator, 2026-12-19 (2.7).
 - **2c:** `prime install --rust` and `prime restore --rust`, with:
   - the transport trait;
   - the deny list;
@@ -568,15 +571,18 @@ while FW1 holds a framework program.
    FCB; 1215, 1664, 3159 and 3592 marked bad (00 00); 4-15 and 2398-2402
    good; status 0x60.
 2. **B: one block written and erased** (2b). `prime write-test 2400`.
+   **Passed 2026-12-19:** the write (pages 0-47) and both erases succeeded
+   (NAND status 0xe0 while unlocked, no failure); the pattern read back bit
+   for bit, then every byte read 0xFF. `prime compare before.bin after.bin`
+   found the whole NAND the same as before the test, bit for bit.
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
-     only with a `prime` that
-     `tool/install.sh` built from the sources as they are now, with an image
-     built from them (rule 15): otherwise it says what to do, and does
-     nothing on the calculator. A `prime` from before protocol 4 checks none
-     of this: don't run test B with it. Start from recovery mode, so that
-     `prime` starts its own helper; a helper that already runs must be of
-     the same build.
+     only with a `prime` that `tool/install.sh` built from the sources as
+     they are now, with an image built from them (rule 15): otherwise it
+     says what to do, and does nothing on the calculator. A `prime` from
+     before protocol 4 checks none of this: don't run test B with it. Start
+     from recovery mode, so that `prime` starts its own helper; a helper that
+     already runs must be of the same build.
    - **Choose the block** so that it is:
      - empty in `before.bin` and in every older backup;
      - between 1665 and 3158, not in the last 8 blocks;
