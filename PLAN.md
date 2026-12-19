@@ -66,8 +66,11 @@ calculator** (2026-12-19). Test B (2.7) comes next: the first erase and write.
   helper image stayed the same, byte for byte. After the fourth, the helper
   reports its build ID (protocol 4), so that `prime` uses only the helper
   it carries; `tool/install.sh` installs `prime`, built from nothing; and
-  any refusal of test B's block stops the tests. A fifth review, of the
-  helper's side too, comes before test B.
+  any refusal of test B's block stops the tests. The fifth review, of the
+  helper's side too, found nothing that could damage the NAND either. Its
+  small findings changed only `prime`'s side, its tests and these notes
+  (test B's advice, the install's checks): the helper image stayed the
+  same.
 
 ## Step 1b: loose ends of step 1 (read-only)
 
@@ -368,7 +371,13 @@ against a second one. Write only with a charged battery or with USB power.
       ID, or none (all zero): one that an older `prime` started, or that was
       built without `helper/build.sh`. Only while `PRIME_HELPER_IMAGE` is set
       does it take any (`Origin::Custom`), and then `prime` does not write.
-      Tests `other_builds` and `helper_build_recorded`.
+      A `prime` built while the image did not match its record carries no
+      build ID (all zero): it takes no helper then, but one to try out, and
+      `prime version` says "build unknown". The version is checked before
+      the build ID: a helper of protocol 3 sends none. Tests `other_builds`,
+      `unknown_build`, `other_versions`, `helper_build_recorded`, and
+      `image_reports_helper_build` (the image holds the build ID's two words,
+      as `movw`/`movt`).
     - **`prime` matches its sources when it writes.** `build.rs` hands `prime`
       the hash of everything it is built from (the helper's sources, its
       own, how it is built and installed, the image and its record). Before
@@ -380,10 +389,18 @@ against a second one. Write only with a charged battery or with USB power.
       built it: from nothing, in a folder of its own, so that no older part
       of an earlier build slips in (`build.rs` sets `PRIME_FRESH` when it
       builds inside the folder that `PRIME_FRESH_INSTALL` names); and while
-      `PRIME_HELPER_IMAGE` is set. `prime version` tells the same without a
-      calculator. Tests `build_hashed_alike`, `checked_build` and
-      `version_text`. `install --rust` and `restore --rust` must do the same
-      (2c).
+      `PRIME_HELPER_IMAGE` is set. `build.rs` stops the build when that
+      variable is set but cargo builds elsewhere (a `build.build-dir` in a
+      cargo config: `tool/install.sh` sets `CARGO_BUILD_BUILD_DIR` to its
+      folder). `prime version` tells the same without a calculator, and,
+      like test B before it starts, names the repository whose sources it
+      checked. Tests `build_hashed_alike`, `checked_build` and
+      `version_texts`. `install --rust` and `restore --rust` must do the
+      same (2c).
+    - **`CDPATH`.** `tool/install.sh` unsets it, so that its `cd` can't go to
+      another folder of the same name. `helper/build.sh` and
+      `helper/sources.sh` should too; that waits for the next change of the
+      helper, since editing them changes the helper's build ID.
 
 ### 2.2 Milestones
 
@@ -455,7 +472,7 @@ Each milestone ends with its tests on the calculator (2.7).
   as `LinkError::Failed`, shown as "transfer failed", not as a reset by the
   computer. The other waits: rule 11.
 
-### 2.5 Protocol (`tool/protocol`), version 2, now 3
+### 2.5 Protocol (`tool/protocol`), version 2, now 4
 
 - **Commands stay 16 bytes:** the magic `PRMC`, an opcode word and two u32
   words. `decode` refuses any other length.
@@ -552,7 +569,8 @@ while FW1 holds a framework program.
    good; status 0x60.
 2. **B: one block written and erased** (2b). `prime write-test 2400`.
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
-     "It may write with it". Test B runs only with a `prime` that
+     "It may write with it" and name this repository's folder. Test B runs
+     only with a `prime` that
      `tool/install.sh` built from the sources as they are now, with an image
      built from them (rule 15): otherwise it says what to do, and does
      nothing on the calculator. A `prime` from before protocol 4 checks none
@@ -587,25 +605,33 @@ while FW1 holds a framework program.
      status reads 0xe0 (WP# high, no failure), unlike test A's 0x60.
    - **Then:** `prime backup --rust after.bin` and `prime compare before.bin
      after.bin`, which must find them the same bit for bit.
-   - **If the test stops before the last erase,** erase that block before
-     anything else: the same command does it, after RESET and recovery mode
-     if it says so. If that does not work either, a Linux-way restore of
-     `before.bin` does it.
+   - **If the test stops before the last erase,** do what the error says.
+     Where it says to run the same command (after RESET and recovery mode, if
+     it says so), that command erases the block, or finishes the test. After
+     "Stop the tests here", run nothing more on the calculator: keep the
+     output and a photo of the screen, and decide from them. If the block
+     may still hold the pattern then, a Linux-way restore of `before.bin`
+     erases it later.
    - **Every error says where the block stands and what to do next,** and
      only that (no general advice after it): nothing was written; the block
-     may hold the pattern, so run the same command; or it was erased at the
-     end and only the computer's last read back failed, so back up and
-     compare. Once the test has found a problem, any later error ends with
-     "Stop the tests here".
+     may hold the pattern, so run the same command, unless it says to stop;
+     or it was erased at the end and only the computer's last read back
+     failed, so back up and compare. Once the test has found a problem, any
+     later error ends with "Stop the tests here".
      - A page that the helper could not read, in any read of the test, is
        a fault of the NAND or its driver, not of the connection: "Stop the
        tests here". After the write the test still erases the block.
      - Any refusal of the block (marked bad, marks that can't be read, bytes
        the pattern can't leave) says to stop, never to choose another block.
        If this helper erased the block before (`erases` in the check), it
-       says too that an earlier run may have left the pattern there.
+       says too that an earlier run may have left the pattern there. If it
+       did not, it says that what an earlier run of test B left there may
+       still be there: a helper that started since can't tell.
      - A NAND that the helper could not set up, or another chip or layout
-       than test A found (`NandRefused`), stops the tests too.
+       than test A found (`NandRefused`), stops the tests too, without
+       RESET: the calculator's screen shows what the helper found, so take a
+       photo of it. (For `backup --rust` and test A, `prime` then says to
+       press RESET.)
      - Each line of an error fits a terminal of 80 columns.
      - Before the write, errors of the connection say "Nothing was written
        in this run" and to run the same command again (recovery mode first

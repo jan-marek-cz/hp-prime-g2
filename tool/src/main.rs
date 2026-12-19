@@ -101,18 +101,30 @@ fn main() -> ExitCode {
 /// whether it may write with it (`rust_helper::check_build`). Touches no
 /// calculator.
 fn version() -> String {
-    let check = match rust_helper::check_build() {
-        Ok(()) => "It may write with it: tool/install.sh installed it, from the sources as\n\
-                   they are now."
-            .to_owned(),
+    version_text(&rust_helper::HELPER_BUILD, &rust_helper::check_build())
+}
+
+/// What `prime version` prints for the helper `build` it carries, and what
+/// [`rust_helper::check_build`] said.
+fn version_text(build: &[u8; 8], check: &Result<()>) -> String {
+    let helper = format!(
+        "prime {}, with the Rust helper of protocol {}",
+        env!("CARGO_PKG_VERSION"),
+        prime_protocol::VERSION
+    );
+    let helper = if *build == [0; 8] {
+        format!(
+            "{helper}, build unknown: when it was\n\
+             built, helper/prime-helper.imx was not the image its record describes."
+        )
+    } else {
+        format!("{helper}, build {}.", rust_helper::build_hex(build))
+    };
+    let check = match check {
+        Ok(()) => format!("It may write with it: {}", rust_helper::installed()),
         Err(e) => format!("It may not write with it:\n{e}"),
     };
-    format!(
-        "prime {}, with the Rust helper of protocol {}, build {}.\n{check}\n",
-        env!("CARGO_PKG_VERSION"),
-        prime_protocol::VERSION,
-        rust_helper::build_hex(&rust_helper::HELPER_BUILD)
-    )
+    format!("{helper}\n{check}\n")
 }
 
 /// What `prime` prints for an error of the command in `args`: the error,
@@ -121,12 +133,18 @@ fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String 
     let command = args.first().map(String::as_str);
     let has = |flag: &str| args.iter().any(|a| a == flag);
     // An error with advice of its own says what to do instead.
-    let advice = e.is::<rust_helper::Advice>() || e.is::<rust_helper::NandRefused>();
+    let advice = e.is::<rust_helper::Advice>();
+    let refused = e.is::<rust_helper::NandRefused>();
     let next = if command == Some("write-test") && !has("--check-only") {
-        // Test B: an earlier run may have left the test pattern.
-        (!advice).then_some(write_test::AFTER_ERROR)
+        // Test B: an earlier run may have left the test pattern. It makes
+        // a refusal of the NAND advice (stop) itself.
+        (!advice && !refused).then_some(write_test::AFTER_ERROR)
     } else if command == Some("write-test") || command == Some("backup") && has("--rust") {
-        (!advice).then_some(rust_helper::AFTER_ERROR)
+        if refused {
+            Some(rust_helper::AFTER_NAND_REFUSED)
+        } else {
+            (!advice).then_some(rust_helper::AFTER_ERROR)
+        }
     } else if matches!(command, Some("backup" | "restore" | "install")) {
         Some(
             "If the helper Linux still runs on the calculator, the same command\n\
@@ -146,9 +164,20 @@ fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String 
 mod tests {
     use super::*;
 
-    /// The tests' `prime` is no install: it may not write.
+    /// The tests' `prime` is no install (`build.rs`): it may not write.
     #[test]
-    fn version_text() {
+    fn version_texts() {
+        let narrow = |text: &str| {
+            for line in text.lines() {
+                assert!(line.chars().count() <= 80, "{line}");
+            }
+        };
+        // The repository's path stands on a line of its own.
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let narrow = |text: &str| narrow(&text.replace(&repo.display().to_string(), "REPO"));
+        assert_eq!(env!("PRIME_FRESH"), "no");
         let text = version();
         let helper = format!(
             "with the Rust helper of protocol {}, build {}.\n",
@@ -156,12 +185,36 @@ mod tests {
             rust_helper::build_hex(&rust_helper::HELPER_BUILD)
         );
         assert!(text.contains(&helper), "{text}");
+        assert!(text.contains("\nIt may not write with it:\n"), "{text}");
+        narrow(&text);
+
+        // As tool/install.sh installed it: where its sources are.
+        let text = version_text(&rust_helper::HELPER_BUILD, &Ok(()));
         assert!(
-            text.contains("It may not write with it:\nthis prime was not installed by"),
+            text.ends_with(&format!(
+                ".\nIt may write with it: tool/install.sh installed it from the sources in\n  \
+                 {}\nas they are now.\n",
+                repo.display()
+            )),
             "{text}"
         );
-        for line in text.lines() {
-            assert!(line.chars().count() <= 80, "{line}");
-        }
+        narrow(&text);
+
+        // Refused: why.
+        let why = rust_helper::Advice("why\nNothing was done on the calculator.".to_owned());
+        let text = version_text(&rust_helper::HELPER_BUILD, &Err(why.into()));
+        assert!(
+            text.ends_with("It may not write with it:\nwhy\nNothing was done on the calculator.\n"),
+            "{text}"
+        );
+
+        // No build ID: no zeros that look like one.
+        let text = version_text(&[0; 8], &Ok(()));
+        assert!(
+            text.contains(", build unknown: when it was\nbuilt,"),
+            "{text}"
+        );
+        assert!(!text.contains("0000"), "{text}");
+        narrow(&text);
     }
 }
