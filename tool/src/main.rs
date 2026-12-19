@@ -11,6 +11,7 @@ mod nand;
 mod restore;
 mod rust_helper;
 mod session;
+mod tree;
 mod usb;
 mod util;
 mod uuu;
@@ -90,14 +91,19 @@ fn main() -> ExitCode {
 /// then what to do next, unless the error says that itself.
 fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String {
     let command = args.first().map(String::as_str);
-    let rust = command == Some("backup") && args.iter().any(|a| a == "--rust");
-    let next = if rust || command == Some("write-test") {
-        // An error with advice of its own says what to do instead.
-        (!e.is::<rust_helper::Advice>()).then_some(rust_helper::AFTER_ERROR)
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // An error with advice of its own says what to do instead.
+    let advice = e.is::<rust_helper::Advice>();
+    let next = if command == Some("write-test") && !has("--check-only") {
+        // Test B: an earlier run may have left the test pattern.
+        (!advice).then_some(write_test::AFTER_ERROR)
+    } else if command == Some("write-test") || command == Some("backup") && has("--rust") {
+        (!advice).then_some(rust_helper::AFTER_ERROR)
     } else if matches!(command, Some("backup" | "restore" | "install")) {
         Some(
             "If the helper Linux still runs on the calculator, the same command\n\
-             uses it again. Or press RESET on its back for the HP firmware.",
+             uses it again. Or press RESET on its back: the calculator then starts\n\
+             the program in its flash.",
         )
     } else {
         None

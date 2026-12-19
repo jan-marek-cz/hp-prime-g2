@@ -30,6 +30,7 @@ use crate::flash;
 use crate::format::Geometry;
 use crate::helper::work_dir;
 use crate::nand::LINUX;
+use crate::tree;
 use crate::usb::{self, UsbLink};
 use crate::uuu::{self, Mode};
 
@@ -90,6 +91,33 @@ impl std::fmt::Display for Advice {
 }
 
 impl std::error::Error for Advice {}
+
+/// A page that the helper could not read, in a block it sent: a fault of the
+/// NAND or of its driver, not of the connection. A check of what was written
+/// counts it as a failure, like a byte that differs.
+#[derive(Debug)]
+pub struct ReadFailed {
+    pub block: u32,
+    /// The page in the block.
+    pub page: u32,
+    /// The helper's NAND error code (`nand::describe` in the helper).
+    pub code: u16,
+    /// The page's number on the NAND.
+    nand_page: u64,
+}
+
+impl std::fmt::Display for ReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "block {}, page {} (page {} of the NAND) could not be read:\n\
+             the helper's NAND error {}. The calculator's screen may say more.",
+            self.block, self.page, self.nand_page, self.code
+        )
+    }
+}
+
+impl std::error::Error for ReadFailed {}
 
 /// Where the helper that answers comes from: for the advice when it speaks
 /// another protocol version.
@@ -290,11 +318,12 @@ impl<T: Transport> RustHelper<T> {
             .into());
         }
         if let Some((page, code)) = trailer.failed_page() {
-            return Err(format!(
-                "block {block}, page {page} (page {} of the NAND) could not be read:\n\
-                 the helper's NAND error {code}. The calculator's screen may say more.",
-                block as u64 * g.pages_per_block as u64 + page as u64
-            )
+            return Err(ReadFailed {
+                block,
+                page,
+                code,
+                nand_page: block as u64 * g.pages_per_block as u64 + page as u64,
+            }
             .into());
         }
         if crc32(pages) != trailer.crc {
@@ -562,7 +591,8 @@ fn other_version(version: u16, origin: &Origin) -> Advice {
              prime speaks {VERSION}: the two were built from different sources. Run\n\
              `helper/build.sh`, then `cargo install --path tool`, or point\n\
              PRIME_HELPER_IMAGE to a helper built from the same sources as prime.\n\
-             Press RESET on the calculator's back for the HP firmware."
+             Press RESET on the calculator's back: it then starts the program in its\n\
+             flash."
         ),
     })
 }
@@ -588,7 +618,8 @@ fn geometry(info: &Info) -> Result<Geometry> {
     if info.nand_error != 0 {
         return Err(Advice(format!(
             "the helper could not set up the NAND: error code {} (NAND ID {id}).\n\
-             The calculator's screen says more. Press RESET on its back for the HP firmware.",
+             The calculator's screen says more. Nothing was read or written. Press\n\
+             RESET on its back: the calculator then starts the program in its flash.",
             info.nand_error
         ))
         .into());
@@ -597,10 +628,10 @@ fn geometry(info: &Info) -> Result<Geometry> {
         return Err(Advice(format!(
             "the calculator's NAND answers {id}, not ad dc 90 95 like the Prime G2's\n\
              Hynix H27U4G8F2DTR. prime knows in which order the helper Linux gives the\n\
-             bytes of a raw page only for that chip, so with this one a backup made with\n\
-             the Rust helper could differ from one made with the helper Linux. Nothing\n\
-             was read. Press RESET on the calculator's back, then use `prime backup`\n\
-             without --rust."
+             bytes of a raw page only for that chip, so with this one the Rust helper\n\
+             could read and write other bytes than the helper Linux. Nothing was read\n\
+             or written. Press RESET on the calculator's back: it then starts the\n\
+             program in its flash. For a backup, use `prime backup` without --rust."
         ))
         .into());
     }
@@ -608,7 +639,7 @@ fn geometry(info: &Info) -> Result<Geometry> {
     if NandGeometry::from_id(&info.nand_id) != Some(g) {
         return Err(Advice(format!(
             "the helper reports a NAND layout that does not fit its chip (ID {id}):\n\
-             {g:?}. Nothing was read. Press RESET on the calculator's back."
+             {g:?}. Nothing was read or written. Press RESET on the calculator's back."
         ))
         .into());
     }
@@ -651,6 +682,54 @@ fn image() -> Result<(Cow<'static, [u8]>, String)> {
         .into());
     };
     Ok((Cow::Owned(image), path.display().to_string()))
+}
+
+/// The repository `prime` was built from.
+fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("prime's sources are in a repository")
+}
+
+/// Before `prime` writes to the calculator: it must have been built from the
+/// sources as they are now, with a helper image built from them too
+/// ([`tree`]). A `prime` installed before the sources last changed would
+/// write with older code, or start an older helper; one built while the
+/// image did not match the helper's sources (other than release builds only
+/// warn) would start a helper that nobody checked. A refusal is [`Advice`],
+/// given before anything is done on the calculator.
+pub fn check_build() -> Result<()> {
+    check_build_at(repo(), env!("PRIME_BUILD"))
+}
+
+/// [`check_build`] for a `prime` built from `repo` with the hash `built`.
+fn check_build_at(repo: &Path, built: &str) -> Result<()> {
+    let why = if !repo.join(tree::RECORD).is_file() {
+        format!(
+            "this prime can't find the sources it was built from ({}), so it\n\
+             can't tell whether it is up to date. Install it again from where they\n\
+             are now: `cargo install --path tool`.",
+            repo.display()
+        )
+    } else if !tree::helper_image(repo).1 {
+        format!(
+            "{} was not built from the helper's sources as they are now\n\
+             ({} does not match them). Run helper/build.sh, then\n\
+             `cargo install --path tool`, then the same command.",
+            tree::IMAGE,
+            tree::RECORD
+        )
+    } else if tree::build(repo) != built {
+        format!(
+            "this prime was built from other sources than {} holds now:\n\
+             they changed since. Install it again (`cargo install --path tool` there),\n\
+             then run the same command.",
+            repo.display()
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Advice(format!("{why}\nNothing was done on the calculator.")).into())
 }
 
 /// Start the helper on the calculator (needs recovery mode), or use the one
@@ -707,8 +786,7 @@ fn boot() -> Result<(DeviceInfo, Origin)> {
             "the helper did not show up on USB within {} s. Look at the calculator's\n\
              screen: the helper says there what it is doing, or what went wrong.\n\
              On macOS, a dialog may ask whether to allow the accessory: click Allow,\n\
-             then run the same command again, it uses the helper that runs.\n\
-             Otherwise press RESET on the calculator's back for the HP firmware.",
+             then run the same command again, it uses the helper that runs.",
             START_TIMEOUT.as_secs()
         );
         if let Some(note) = usb::strangers_note() {
@@ -1031,6 +1109,7 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use prime_protocol::device::Finish;
+    use sha2::{Digest, Sha256};
 
     use super::testing::{Scripted, calculator};
     use super::*;
@@ -1402,13 +1481,13 @@ mod tests {
     }
 
     /// `helper/sources.sh`, whose hash `helper/build.sh` records, and
-    /// `build.rs`, which checks the record, hash the helper's sources alike:
-    /// otherwise every release build would stop, and running build.sh would
-    /// not help.
+    /// `tree`, which `build.rs` and `prime` check the record with, hash the
+    /// helper's sources alike: otherwise every release build would stop, and
+    /// running build.sh would not help.
     #[test]
     #[cfg(unix)]
     fn sources_hashed_alike() {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../helper/sources.sh");
+        let script = repo().join("helper/sources.sh");
         let output = std::process::Command::new("sh")
             .arg(script)
             .output()
@@ -1417,6 +1496,106 @@ mod tests {
         assert!(output.status.success(), "{stderr}");
         assert!(stderr.is_empty(), "{stderr}");
         let hash = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(hash.trim(), env!("PRIME_HELPER_SOURCES"));
+        assert_eq!(hash.trim(), tree::hash(repo(), &tree::HELPER));
+    }
+
+    /// `prime` computes the hash of its build as `build.rs` did, a moment
+    /// ago: otherwise `check_build` would refuse every time.
+    #[test]
+    fn build_hashed_alike() {
+        assert_eq!(tree::build(repo()), env!("PRIME_BUILD"));
+    }
+
+    /// A copy of the files `tree` hashes, in the temporary folder, deleted
+    /// when dropped.
+    struct Sources(std::path::PathBuf);
+
+    impl Sources {
+        /// Some helper sources, prime's own, an image and its record, as
+        /// `helper/build.sh` writes it.
+        fn new(name: &str) -> Sources {
+            let repo = env::temp_dir().join(format!(
+                "prime-test-sources-{}-{name}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&repo);
+            for (path, text) in [
+                ("helper/src/main.rs", "fn main() {}"),
+                ("tool/src/main.rs", "fn main() {}"),
+                (tree::IMAGE, "image"),
+            ] {
+                let path = repo.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            let sources = Sources(repo);
+            sources.record();
+            sources
+        }
+
+        /// What `helper/build.sh` records for the sources as they are.
+        fn record(&self) {
+            let image = Sha256::digest(fs::read(self.0.join(tree::IMAGE)).unwrap());
+            let image: String = image.iter().map(|b| format!("{b:02x}")).collect();
+            let sources = tree::hash(&self.0, &tree::HELPER);
+            fs::write(self.0.join(tree::RECORD), format!("{sources}\n{image}\n")).unwrap();
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            fs::write(self.0.join(path), text).unwrap();
+        }
+    }
+
+    impl Drop for Sources {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Before writing, `prime` refuses unless it was built from the sources
+    /// as they are, with an image built from them.
+    #[test]
+    fn checked_build() {
+        let refusal = |sources: &Sources, built: &str| {
+            let e = check_build_at(&sources.0, built).unwrap_err();
+            assert!(e.is::<Advice>(), "{e}");
+            let e = e.to_string();
+            assert!(e.ends_with("\nNothing was done on the calculator."), "{e}");
+            e
+        };
+        let sources = Sources::new("build");
+        let built = tree::build(&sources.0);
+        check_build_at(&sources.0, &built).unwrap();
+
+        // prime's own code changed since it was built.
+        sources.write("tool/src/main.rs", "fn main() { /* changed */ }");
+        let e = refusal(&sources, &built);
+        assert!(e.contains("built from other sources than"), "{e}");
+        assert!(e.contains("cargo install --path tool"), "{e}");
+        let built = tree::build(&sources.0);
+        check_build_at(&sources.0, &built).unwrap();
+
+        // The helper's sources changed, and helper/build.sh did not run.
+        sources.write("helper/src/main.rs", "fn main() { /* changed */ }");
+        let e = refusal(&sources, &built);
+        assert!(e.contains("Run helper/build.sh"), "{e}");
+        // It ran, and prime was not built again.
+        sources.record();
+        let e = refusal(&sources, &built);
+        assert!(e.contains("built from other sources than"), "{e}");
+        let built = tree::build(&sources.0);
+        check_build_at(&sources.0, &built).unwrap();
+
+        // A new image, without its record.
+        sources.write(tree::IMAGE, "another image");
+        let e = refusal(&sources, &built);
+        assert!(e.contains("Run helper/build.sh"), "{e}");
+
+        // The sources are gone.
+        let gone = Sources::new("gone");
+        let built = tree::build(&gone.0);
+        fs::remove_file(gone.0.join(tree::RECORD)).unwrap();
+        let e = refusal(&gone, &built);
+        assert!(e.contains("can't find the sources it was built from"), "{e}");
     }
 }
