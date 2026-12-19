@@ -52,6 +52,11 @@ prime: back up and restore the HP Prime G2, and start programs on it
       bit of raw reads, and say whether they hold the same. Reads only the
       two files. Being tested, like --rust.
 
+  prime version
+      Say which Rust helper this prime carries, and whether it may write
+      with it: only if tool/install.sh installed it, from the sources as
+      they are now. Touches no calculator.
+
 The calculator has to be in recovery mode: use the tweezers (README.md), or,
 with a program from `prime install` in the flash, hold Esc while pressing RESET.
 Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install
@@ -70,6 +75,11 @@ fn main() -> ExitCode {
         Some("restore") => restore::run(&args[1..]),
         Some("install") => install::run(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
+        Some("version") if args.len() == 1 => {
+            print!("{}", version());
+            Ok(())
+        }
+        Some("version") => Err("usage: prime version".into()),
         // Not in USAGE: for the tests of PLAN.md, 2.7.
         Some("write-test") => write_test::run(&args[1..]),
         None | Some("help" | "-h" | "--help") => {
@@ -87,13 +97,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// What `prime version` says: which helper this `prime` carries, and
+/// whether it may write with it (`rust_helper::check_build`). Touches no
+/// calculator.
+fn version() -> String {
+    let check = match rust_helper::check_build() {
+        Ok(()) => "It may write with it: tool/install.sh installed it, from the sources as\n\
+                   they are now."
+            .to_owned(),
+        Err(e) => format!("It may not write with it:\n{e}"),
+    };
+    format!(
+        "prime {}, with the Rust helper of protocol {}, build {}.\n{check}\n",
+        env!("CARGO_PKG_VERSION"),
+        prime_protocol::VERSION,
+        rust_helper::build_hex(&rust_helper::HELPER_BUILD)
+    )
+}
+
 /// What `prime` prints for an error of the command in `args`: the error,
 /// then what to do next, unless the error says that itself.
 fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String {
     let command = args.first().map(String::as_str);
     let has = |flag: &str| args.iter().any(|a| a == flag);
     // An error with advice of its own says what to do instead.
-    let advice = e.is::<rust_helper::Advice>();
+    let advice = e.is::<rust_helper::Advice>() || e.is::<rust_helper::NandRefused>();
     let next = if command == Some("write-test") && !has("--check-only") {
         // Test B: an earlier run may have left the test pattern.
         (!advice).then_some(write_test::AFTER_ERROR)
@@ -111,5 +139,29 @@ fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String 
     match next {
         Some(next) => format!("\nError: {e}\n{next}\n"),
         None => format!("\nError: {e}\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tests' `prime` is no install: it may not write.
+    #[test]
+    fn version_text() {
+        let text = version();
+        let helper = format!(
+            "with the Rust helper of protocol {}, build {}.\n",
+            prime_protocol::VERSION,
+            rust_helper::build_hex(&rust_helper::HELPER_BUILD)
+        );
+        assert!(text.contains(&helper), "{text}");
+        assert!(
+            text.contains("It may not write with it:\nthis prime was not installed by"),
+            "{text}"
+        );
+        for line in text.lines() {
+            assert!(line.chars().count() <= 80, "{line}");
+        }
     }
 }

@@ -252,14 +252,18 @@ files, `time` or `random`; `import` finds only these built-in modules.
 | `prime restore FILE` | Writes such a backup back to the calculator |
 | `prime install [EXAMPLE \| FILE] [--ask]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET. Doesn't ask first, unless `--ask` |
 | `prime compare OLD NEW` | Compares two backup files and says whether they hold the same (made for checking `--rust`). Needs no calculator |
+| `prime version` | Says which Rust helper `prime` carries, and whether it may write with it. Needs no calculator |
 
-Install it once, from this folder:
+Install it from this folder, and again after any change to the sources:
 
 ```sh
-cargo install --path tool
+sh tool/install.sh
 ```
 
-Or run it without installing: `cd tool && cargo run --release -- backup`.
+It builds `prime` from nothing, in `target/prime-install`, and installs it as
+`cargo install` does. Only a `prime` installed so writes with the Rust helper
+(see "Backup with the Rust helper"). Or run it without installing, for
+anything else: `cd tool && cargo run --release -- backup`.
 
 Every command but `compare` needs the calculator in recovery mode (black
 screen): use the tweezers as in step 2 above, or hold Esc while pressing RESET
@@ -343,8 +347,8 @@ the two backups, it may have changed a few blocks.
 - **Its screen:** the helper shows on the calculator what it is doing, and any
   error. If something goes wrong, the screen says more than `prime` can.
 - **If it stops halfway:** the helper usually keeps running, and the same
-  command uses it again, with no recovery mode needed. Or press RESET for the
-  HP firmware.
+  command uses it again, with no recovery mode needed. Or press RESET: the
+  calculator then starts the program in its flash.
 - **Only the G2's flash chip:** in which order the helper Linux gives the bytes
   of a raw page depends on the chip: Linux picks its error correction by the
   chip's needs. `prime` knows that order only for the G2's Hynix H27U4G8F2DTR
@@ -354,15 +358,19 @@ the two backups, it may have changed a few blocks.
 - **After changing the helper:** `prime` carries the helper's boot image,
   `helper/prime-helper.imx`, and only a rebuilt `prime` carries a new one.
   After a change to `helper/`, `tool/protocol/` or the framework, run
-  `helper/build.sh`, then `cargo install --path tool` again; `cargo install`
-  stops while the image does not match the helper's sources (the record
-  `helper/prime-helper.imx.sources` next to it). Before it writes (so far
-  only `prime write-test BLOCK`), `prime` also checks that it was built from
-  the sources as they are now, and if not, says to install it again. If the
-  helper and `prime` speak different protocol versions, `prime` stops and
-  says which.
-  To try out a changed helper without reinstalling, see `PRIME_HELPER_IMAGE`
-  under "Settings".
+  `sh helper/build.sh`, then `sh tool/install.sh` again; the install stops
+  while the image does not match the helper's sources (the record
+  `helper/prime-helper.imx.sources` next to it).
+- **Which helper:** the helper reports the start of that record's hash as
+  its build ID, and `prime` uses only the helper it carries: a helper of
+  another build or protocol version that runs already, it refuses, and says
+  to start again from recovery mode.
+- **Before it writes** (so far only `prime write-test BLOCK`), `prime` checks
+  that `tool/install.sh` installed it from the sources as they are now, and
+  if not, says what to do. `prime version` tells the same without a
+  calculator.
+- **To try out a changed helper** without reinstalling, see
+  `PRIME_HELPER_IMAGE` under "Settings".
 
 ### Restore
 
@@ -519,7 +527,7 @@ lines.
 | `PRIME_UUU` | Path to `uuu`, if it is not on the `PATH` |
 | `PRIME_SUDO` | `1`: run `uuu` with `sudo`; `0`: without. By default it uses `sudo` on macOS, unless you are root. On Linux, `uuu` without root needs udev rules: `uuu -udev` prints them |
 | `PRIME_CACHE` | Folder for the helper Linux and the temporary parts; default `~/.cache/hp-prime-g2` |
-| `PRIME_HELPER_IMAGE` | For `backup --rust`: an ELF file or `.imx` boot image of the Rust helper to start instead of the one built into `prime`, to try out a changed helper without reinstalling `prime` |
+| `PRIME_HELPER_IMAGE` | For `backup --rust`: an ELF file or `.imx` boot image of the Rust helper to start instead of the one built into `prime`, to try out a changed helper without reinstalling `prime`. While it is set, `prime` also takes a helper that runs already, of any build. Not for writing: `prime` does not write while it is set |
 
 If macOS reports a disk that is not readable while the helper Linux runs, click
 **Ignore**.

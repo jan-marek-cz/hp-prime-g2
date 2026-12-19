@@ -26,7 +26,9 @@ use prime_protocol::{
 
 use crate::Result;
 use crate::format::{block_list, parse_block_list};
-use crate::rust_helper::{self, Advice, ReadFailed, RustHelper, Transport, status_text};
+use crate::rust_helper::{
+    self, Advice, NandRefused, ReadFailed, RustHelper, Transport, status_text,
+};
 use crate::session::RECOVERY_STEPS;
 use crate::uuu;
 
@@ -193,8 +195,61 @@ fn describe(result: &BlockResult) -> String {
     text
 }
 
-/// Test B on `block`.
+/// Test B on `block`. Its errors fit a terminal of 80 columns
+/// ([`wrapped`]).
 fn write_and_erase<T: Transport>(
+    helper: &mut RustHelper<T>,
+    block: u32,
+    out: &mut impl Write,
+) -> Result<()> {
+    try_write_and_erase(helper, block, out).map_err(|e| {
+        let text = wrapped(&e.to_string());
+        if e.is::<Advice>() {
+            Advice(text).into()
+        } else {
+            text.into()
+        }
+    })
+}
+
+/// `text` as `main` prints an error (after "Error: "), in a terminal of 80
+/// columns: a line too wide for it is broken at spaces, and goes on
+/// indented as it was, 2 more if it was indented.
+fn wrapped(text: &str) -> String {
+    const WIDTH: usize = 80;
+    let mut wrapped = String::new();
+    let mut width = WIDTH - "Error: ".len();
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            wrapped.push('\n');
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let more = if indent > 0 { indent + 2 } else { 0 };
+        let mut column = 0;
+        for (i, word) in line[indent..].split(' ').enumerate() {
+            let len = word.chars().count();
+            if i == 0 {
+                wrapped.push_str(&line[..indent]);
+                column = indent;
+            } else if column + 1 + len > width {
+                wrapped.push('\n');
+                wrapped.push_str(&" ".repeat(more));
+                column = more;
+                width = WIDTH;
+            } else {
+                wrapped.push(' ');
+                column += 1;
+            }
+            wrapped.push_str(word);
+            column += len;
+        }
+        width = WIDTH;
+    }
+    wrapped
+}
+
+/// [`write_and_erase`], its errors as they come.
+fn try_write_and_erase<T: Transport>(
     helper: &mut RustHelper<T>,
     block: u32,
     out: &mut impl Write,
@@ -211,9 +266,9 @@ fn write_and_erase<T: Transport>(
     // What test A showed: the NAND ready, and WP# reaching it.
     if helper.info.nand_status & 0xC0 != 0x40 {
         return Err(Advice(format!(
-            "the NAND's status when the helper started: {}. Test B needs\n\
-             0x60, as test A showed it. Nothing was written. Stop the tests here and\n\
-             keep this output.",
+            "the NAND's status when the helper started:\n  {}\n\
+             Test B needs 0x60, as test A showed it. Nothing was written in this run.\n\
+             Stop the tests here and keep this output.",
             helper.nand_status()
         ))
         .into());
@@ -221,17 +276,21 @@ fn write_and_erase<T: Transport>(
     let pattern = pattern(g, block);
 
     // The block must be good, and erased, or hold only parts of the pattern.
+    // The tests take a block that the backup shows empty and test A good:
+    // anything else stops them, for a look at what the helper or the NAND
+    // did there. A block this helper erased before may hold the pattern
+    // from an earlier run.
     let check = only(helper.check_blocks(block, 1).map_err(nothing_written)?)?;
-    // A block this helper erased before may hold the pattern from an earlier
-    // run: then nothing below sends the user away from it.
-    let earlier = (check.erases > 0).then(|| earlier_run(block, check.erases));
+    let stop = format!(
+        "{}\nStop the tests here and keep this output.",
+        match check.erases {
+            0 => "Nothing was written in this run.".to_owned(),
+            erases => earlier_run(block, erases),
+        }
+    );
     if check.status != Status::Ok || check.bits != 0 {
-        let next = match &earlier {
-            Some(earlier) => format!("{earlier}\nStop the tests here and keep this output."),
-            None => "Choose another one. Nothing was written.".to_owned(),
-        };
         return Err(Advice(format!(
-            "the helper's check of block {block}:\n  {}\n{next}",
+            "the helper's check of block {block}:\n  {}\n{stop}",
             describe(&check)
         ))
         .into());
@@ -239,27 +298,15 @@ fn write_and_erase<T: Transport>(
     let now = match read_block(helper, block) {
         Ok(now) => now,
         // The NAND or its driver failed, not the connection.
-        Err(e) if e.is::<ReadFailed>() => {
-            let earlier = earlier.unwrap_or_else(|| "Nothing was written in this run.".to_owned());
-            return Err(Advice(format!(
-                "{e}\n{earlier}\nStop the tests here and keep this output."
-            ))
-            .into());
-        }
+        Err(e) if e.is::<ReadFailed>() => return Err(Advice(format!("{e}\n{stop}")).into()),
         Err(e) => return Err(nothing_written(e)),
     };
     let empty = now.iter().all(|&byte| byte == 0xFF);
     if !empty && let Some(at) = foreign(&now, &pattern) {
         let (page, byte) = (at / g.raw_page(), at % g.raw_page());
-        let next = match &earlier {
-            Some(earlier) => format!(
-                "The test pattern can't leave that there.\n{earlier}\n\
-                 Stop the tests here and keep this output."
-            ),
-            None => "Choose an empty block. Nothing was written.".to_owned(),
-        };
         return Err(Advice(format!(
-            "block {block} is not empty: page {page}, byte {byte} reads {:#04x}.\n{next}",
+            "block {block} is not empty: page {page}, byte {byte} reads {:#04x}, which the\n\
+             test pattern can't leave there.\n{stop}",
             now[at]
         ))
         .into());
@@ -304,11 +351,15 @@ fn write_and_erase<T: Transport>(
     finish(helper, block, &pattern, out)
 }
 
-/// An error of the connection before this run wrote anything: the same
-/// command can run again ([`AFTER_ERROR`]).
+/// An error before this run wrote anything. Of the connection: the same
+/// command can run again ([`AFTER_ERROR`]). The helper's NAND not the one
+/// test A found ([`NandRefused`]): stop.
 fn nothing_written(e: Box<dyn Error>) -> Box<dyn Error> {
     if e.is::<Advice>() {
         return e;
+    }
+    if e.is::<NandRefused>() {
+        return Advice(format!("{e}\nStop the tests here and keep this output.")).into();
     }
     Advice(format!(
         "{e}\nNothing was written in this run.\n{AFTER_ERROR}"
@@ -733,8 +784,8 @@ mod tests {
     use prime_protocol::{Info, VERSION};
 
     use super::*;
-    use crate::rust_helper::Origin;
     use crate::rust_helper::testing::{Chip, TestLink, calculator_with};
+    use crate::rust_helper::{HELPER_BUILD, Origin};
 
     /// What the helper reports on a Prime G2.
     fn info() -> Info {
@@ -745,6 +796,7 @@ mod tests {
             nand_status: 0x60,
             ocotp_cfg0: 0x89AB_CDEF,
             ocotp_cfg1: 0x0123_4567,
+            build: HELPER_BUILD,
             ..Info::default()
         }
     }
@@ -849,9 +901,12 @@ mod tests {
         assert!(e.contains("block 4096 is not on the NAND"), "{e}");
     }
 
-    /// What `prime` prints for `e` from `prime write-test`.
+    /// What `prime` prints for `e` from `prime write-test`: no line wider
+    /// than a terminal.
     fn printed(e: &(dyn Error + 'static)) -> String {
-        crate::error_text(&args("write-test 2000"), e)
+        let text = crate::error_text(&args("write-test 2000"), e);
+        narrow(&text);
+        text
     }
 
     #[test]
@@ -877,7 +932,8 @@ mod tests {
         assert!(
             e.to_string().contains(
                 "the helper's check of block 2000:\n  marked bad: page 0 or 1 could not be \
-                 read (the helper's NAND error 7)\nChoose another one. Nothing was written."
+                 read (the helper's NAND error 7)\nNothing was written in this run.\n\
+                 Stop the tests here and keep this output."
             ),
             "{e}"
         );
@@ -889,6 +945,68 @@ mod tests {
     fn narrow(text: &str) {
         for line in text.lines() {
             assert!(line.chars().count() <= 80, "{line}\n{text}");
+        }
+    }
+
+    /// `text` on one line, its spaces and line breaks one space each: for
+    /// what [`wrapped`] may break.
+    fn flat(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Before the write: a NAND that is not the one test A found stops the
+    /// tests; an error of the connection says to run the same command.
+    #[test]
+    fn before_the_write() {
+        let refused = NandRefused("the helper could not set up the NAND".to_owned());
+        let e = nothing_written(refused.into());
+        assert!(e.is::<Advice>(), "{e}");
+        assert_eq!(
+            printed(e.as_ref()),
+            "\nError: the helper could not set up the NAND\n\
+             Stop the tests here and keep this output.\n"
+        );
+        let e = nothing_written("no answer".into());
+        assert!(e.is::<Advice>(), "{e}");
+        assert_eq!(
+            printed(e.as_ref()),
+            format!("\nError: no answer\nNothing was written in this run.\n{AFTER_ERROR}\n")
+        );
+        // Advice says itself what to do.
+        let e = nothing_written(Advice("as it is".to_owned()).into());
+        assert_eq!(printed(e.as_ref()), "\nError: as it is\n");
+    }
+
+    #[test]
+    fn wrapping() {
+        let narrow_enough = "first line\n  an item\nlast line";
+        assert_eq!(wrapped(narrow_enough), narrow_enough);
+        // The first line comes after "Error: ": 73 columns.
+        let fits = format!("{} {}", "a".repeat(70), "bb");
+        assert_eq!(wrapped(&fits), fits);
+        let first = format!("{} {}", "a".repeat(71), "bb");
+        assert_eq!(wrapped(&first), format!("{}\nbb", "a".repeat(71)));
+        // The others have 80.
+        let second = format!("x\n{} {}", "a".repeat(77), "bb");
+        assert_eq!(wrapped(&second), second);
+        let second = format!("x\n{} {}", "a".repeat(78), "bb");
+        assert_eq!(wrapped(&second), format!("x\n{}\nbb", "a".repeat(78)));
+        // 2 + 60 + 1 + 18 columns: too many.
+        let item = format!("start\n  {} {} end", "c".repeat(60), "d".repeat(18));
+        assert_eq!(
+            wrapped(&item),
+            format!("start\n  {}\n    {} end", "c".repeat(60), "d".repeat(18))
+        );
+        // A word too long for a line stays whole, on a line of its own.
+        let long = format!("x\nshort {} short", "e".repeat(90));
+        assert_eq!(
+            wrapped(&long),
+            format!("x\nshort\n{}\nshort", "e".repeat(90))
+        );
+        // Spaces as they were, where no line breaks.
+        assert_eq!(wrapped("a  b \n"), "a  b \n");
+        for text in [first, item, long] {
+            assert_eq!(flat(&wrapped(&text)), flat(&text));
         }
     }
 
@@ -939,17 +1057,27 @@ mod tests {
         );
     }
 
+    /// Test B takes a block that the backups show empty and test A good:
+    /// anything else stops the tests, as nothing else is expected there.
     #[test]
     fn only_empty_good_blocks() {
         let refused = |chip: FakeChip, block: u32| -> String {
             let ran = with_helper(chip, |helper, out| write_and_erase(helper, block, out));
             assert_eq!(ran.chip.changes(), [], "block {block}");
             assert_eq!(ran.restart, Ok(()), "block {block}");
-            ran.result.unwrap_err().to_string()
+            let e = ran.result.unwrap_err();
+            assert!(e.is::<Advice>(), "{e}");
+            let text = printed(e.as_ref());
+            narrow(&text);
+            assert_eq!(text, format!("\nError: {e}\n"));
+            e.to_string()
         };
+        let stop = "\nNothing was written in this run.\nStop the tests here and keep this output.";
         let e = refused(FakeChip::g2(), G2_BAD[0]);
         assert!(
-            e.contains("check of block 1215:\n  marked bad (marks 00 00)\nChoose another one."),
+            e.ends_with(&format!(
+                "check of block 1215:\n  marked bad (marks 00 00){stop}"
+            )),
             "{e}"
         );
         let e = refused(FakeChip::g2(), 4088);
@@ -960,7 +1088,13 @@ mod tests {
         data[3 * 2112 + 7] = 0x00;
         chip.set_block(BLOCK, &data);
         let e = refused(chip, BLOCK);
-        assert!(e.contains("not empty: page 3, byte 7 reads 0x00"), "{e}");
+        assert!(
+            e.ends_with(&format!(
+                "not empty: page 3, byte 7 reads 0x00, which the\n\
+                 test pattern can't leave there.{stop}"
+            )),
+            "{e}"
+        );
 
         // Like the pattern, but with a 0 bit where the pattern has a 1.
         let mut chip = FakeChip::g2();
@@ -970,7 +1104,7 @@ mod tests {
         chip.set_block(BLOCK, &data);
         let e = refused(chip, BLOCK);
         let place = format!("not empty: page 5, byte {} reads 0x00", at - 5 * 2112);
-        assert!(e.contains(&place), "{e}");
+        assert!(e.contains(&place) && e.ends_with(stop), "{e}");
     }
 
     /// A test that stopped half way left part of the pattern: the same
@@ -1061,7 +1195,8 @@ mod tests {
         let e = &ran.result;
         assert!(e.contains("test B failed on block 2000"), "{e}");
         assert!(e.contains("did not read back as it should"), "{e}");
-        assert!(e.contains("page 3 byte 100: 0xff, not"), "{e}");
+        assert!(flat(e).contains("page 3 byte 100: 0xff, not"), "{e}");
+        narrow(&format!("Error: {e}"));
         assert!(
             ran.out.contains("erased: every byte reads 0xFF."),
             "{}",
@@ -1225,7 +1360,11 @@ mod tests {
         let e = ran.result.unwrap_err().to_string();
         // The first byte of the page that the pattern does not allow.
         assert!(e.contains("not empty: page 2, byte "), "{e}");
-        assert!(e.contains(" reads 0x5a."), "{e}");
+        assert!(e.contains(" reads 0x5a, which"), "{e}");
+        assert!(
+            e.ends_with("\nStop the tests here and keep this output."),
+            "{e}"
+        );
         assert_eq!(ran.chip.changes(), []);
     }
 
@@ -1281,11 +1420,16 @@ mod tests {
                 FakeChip::g2(),
             );
             let mut helper = RustHelper::connect(link, &Origin::Running).unwrap();
-            let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new())
-                .unwrap_err()
-                .to_string();
-            assert!(e.contains(words), "{e}");
-            assert!(e.contains("Nothing was written"), "{e}");
+            let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
+            let text = printed(e.as_ref());
+            assert!(text.contains(&format!("started:\n  {words}")), "{text}");
+            assert!(
+                text.ends_with(
+                    "Nothing was written in this run.\n\
+                     Stop the tests here and keep this output.\n"
+                ),
+                "{text}"
+            );
             helper.restart().unwrap();
             assert!(taken(&chip).log.is_empty());
         }
@@ -1375,6 +1519,7 @@ mod tests {
         }
         assert!(!text.contains("same command"), "{text}");
         assert!(!text.contains("only the computer's"), "{text}");
+        narrow(&text);
 
         let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
         assert!(e.is::<Advice>(), "{e}");
@@ -1439,11 +1584,15 @@ mod tests {
         let (mut helper, _thread, chip) = lost(|link, _| link.cut = Some(LOST + 2));
         let e = write_and_erase(&mut helper, BLOCK, &mut Vec::new()).unwrap_err();
         let text = printed(e.as_ref());
-        assert!(text.contains("is not one from prime's helper"), "{text}");
+        assert!(
+            flat(&text).contains("is not one from prime's helper"),
+            "{text}"
+        );
         assert!(
             text.contains("Nothing was written in this run.\nRun the same command again."),
             "{text}"
         );
+        narrow(&text);
         assert!(!text.contains("RESET"), "{text}");
         let mut out = Vec::new();
         write_and_erase(&mut helper, BLOCK, &mut out).unwrap();
@@ -1467,8 +1616,8 @@ mod tests {
         let text = printed(e.as_ref());
         assert!(
             text.contains(
-                "block 2000 is not empty: page 50, byte 0 reads 0xfe.\n\
-                 The test pattern can't leave that there.\n\
+                "block 2000 is not empty: page 50, byte 0 reads 0xfe, which the\n\
+                 test pattern can't leave there.\n\
                  Nothing was written in this run. But the helper erased block 2000 once\n"
             ),
             "{text}"
@@ -1561,6 +1710,8 @@ mod tests {
             ),
             "{e}"
         );
+        // As write_and_erase gives it.
+        narrow(&format!("Error: {}", wrapped(&e)));
         assert!(
             e.contains("Block 2000 may still hold the test pattern. Stop the tests here"),
             "{e}"

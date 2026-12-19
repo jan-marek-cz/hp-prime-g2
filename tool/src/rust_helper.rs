@@ -22,7 +22,7 @@ use std::time::Duration;
 use nusb::DeviceInfo;
 use prime_protocol::{
     BlockResult, Command, Geometry as NandGeometry, HEADER_LEN, Header, INFO_LEN, Info, PID,
-    RESULT_LEN, Status, Trailer, VERSION, VID, WRITE_FCB, WriteTrailer, crc32,
+    RESULT_LEN, Status, Trailer, VERSION, VID, WRITE_FCB, WriteTrailer, build_id, crc32,
 };
 
 use crate::Result;
@@ -38,6 +38,12 @@ use crate::uuu::{self, Mode};
 /// sources, like `mem32`.
 pub const IMAGE: &[u8] = include_bytes!("../../helper/prime-helper.imx");
 const IMAGE_NAME: &str = "prime-helper.imx";
+
+/// The build ID that the helper in [`IMAGE`] reports (`Info::build`): the
+/// start of the hash of the sources it was built from, which
+/// `helper/build.sh` recorded next to the image (`build.rs`). All zero if
+/// the record is not about this image.
+pub const HELPER_BUILD: [u8; 8] = build_id(Some(env!("PRIME_HELPER_BUILD")));
 
 /// From `uuu SDP: boot` until the helper is on USB. It sets up the screen
 /// and the NAND first, about a second.
@@ -92,6 +98,20 @@ impl std::fmt::Display for Advice {
 
 impl std::error::Error for Advice {}
 
+/// What the helper found of the NAND rules it out: it could not set the
+/// NAND up, or it is another chip, or another layout, than the Prime G2's.
+/// Says itself what to do, like [`Advice`]; a test that writes stops there.
+#[derive(Debug)]
+pub struct NandRefused(pub String);
+
+impl std::fmt::Display for NandRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NandRefused {}
+
 /// A page that the helper could not read, in a block it sent: a fault of the
 /// NAND or of its driver, not of the connection. A check of what was written
 /// counts it as a failure, like a byte that differs.
@@ -119,15 +139,18 @@ impl std::fmt::Display for ReadFailed {
 
 impl std::error::Error for ReadFailed {}
 
-/// Where the helper that answers comes from: for the advice when it speaks
-/// another protocol version.
+/// Where the helper that answers comes from: which one `prime` expects, and
+/// the advice when it is another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
     /// It already ran on the calculator, started by an earlier `prime`.
     Running,
-    /// This `prime` just started it, from the image described here (see
-    /// [`image`]).
-    Started(String),
+    /// This `prime` just started the one built into it.
+    Started,
+    /// `PRIME_HELPER_IMAGE` names a helper to try out, from any sources (see
+    /// [`image`]): this `prime` just started it, or found a helper running
+    /// while it is set. Any build ID goes.
+    Custom(String),
 }
 
 /// The helper, running on the calculator, and what it found there.
@@ -141,8 +164,9 @@ pub struct RustHelper<T: Transport> {
 impl<T: Transport> RustHelper<T> {
     /// Start a session: drop whatever an earlier run left half done, then
     /// ask the helper what it found. Fails unless it is a helper of this
-    /// protocol version with a NAND `prime` can make a backup of. `origin`:
-    /// who started the helper.
+    /// protocol version, the one built into `prime` ([`HELPER_BUILD`]; any
+    /// for [`Origin::Custom`]), with a NAND `prime` can make a backup of.
+    /// `origin`: who started the helper.
     pub fn connect(mut link: T, origin: &Origin) -> Result<RustHelper<T>> {
         let what = "asking the helper what it found";
         link.reset()
@@ -163,6 +187,10 @@ impl<T: Transport> RustHelper<T> {
         }
         if header.length as usize != INFO_LEN || reply.len() != HEADER_LEN + INFO_LEN {
             return Err(not_the_helper(&reply).into());
+        }
+        let expected = !matches!(origin, Origin::Custom(_));
+        if expected && (info.build != HELPER_BUILD || info.build == [0; 8]) {
+            return Err(other_build(&info.build, origin).into());
         }
         let geometry = geometry(&info)?;
         Ok(RustHelper {
@@ -581,18 +609,52 @@ fn other_version(version: u16, origin: &Origin) -> Advice {
     Advice(match origin {
         Origin::Running => format!(
             "a different helper runs on the calculator: it speaks protocol {version}, this\n\
-             prime speaks {VERSION}. Press RESET on the calculator's back, put it into\n\
-             recovery mode again, and run the same command: then prime starts its\n\
-             own helper."
+             prime speaks {VERSION}. Nothing was read or written. Press RESET on the\n\
+             calculator's back, put it into recovery mode again, and run the same\n\
+             command: then prime starts its own helper."
         ),
         // Starting it again would not help.
-        Origin::Started(from) => format!(
-            "the helper prime started ({from}) speaks protocol {version}, but this\n\
-             prime speaks {VERSION}: the two were built from different sources. Run\n\
-             `helper/build.sh`, then `cargo install --path tool`, or point\n\
-             PRIME_HELPER_IMAGE to a helper built from the same sources as prime.\n\
-             Press RESET on the calculator's back: it then starts the program in its\n\
-             flash."
+        Origin::Started => format!(
+            "the helper prime started (the one built into prime) speaks protocol\n\
+             {version}, but this prime speaks {VERSION}: the two were built from\n\
+             different sources. Run `sh helper/build.sh`, then `sh tool/install.sh`.\n\
+             Nothing was read or written. Press RESET on the calculator's back: it\n\
+             then starts the program in its flash."
+        ),
+        Origin::Custom(path) => format!(
+            "the helper speaks protocol {version}, but this prime speaks {VERSION}.\n\
+             PRIME_HELPER_IMAGE is set, to\n  {path}\n\
+             Point it to a helper built from the same sources as prime, or unset it.\n\
+             Nothing was read or written. Then press RESET on the calculator's back,\n\
+             put it into recovery mode again, and run the same command."
+        ),
+    })
+}
+
+/// "0bc1feed744db75a": a build ID as `helper/prime-helper.imx.sources`
+/// starts.
+pub fn build_hex(build: &[u8; 8]) -> String {
+    build.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Why a helper of the right protocol version but another build can't be
+/// used ([`RustHelper::connect`]), and what to do.
+fn other_build(build: &[u8; 8], origin: &Origin) -> Advice {
+    let (theirs, ours) = (build_hex(build), build_hex(&HELPER_BUILD));
+    Advice(match origin {
+        Origin::Started => format!(
+            "the helper prime started (the one built into prime) reports the build\n\
+             {theirs}, but prime's record of it says {ours}:\n\
+             helper/build.sh did not make the two together. Run `sh helper/build.sh`,\n\
+             then `sh tool/install.sh`. Nothing was read or written. Press RESET on the\n\
+             calculator's back: it then starts the program in its flash."
+        ),
+        _ => format!(
+            "a different helper runs on the calculator: it reports the build\n\
+             {theirs}, but the one built into this prime is {ours}.\n\
+             Nothing was read or written. Press RESET on the calculator's back, put it\n\
+             into recovery mode again, and run the same command: then prime starts its\n\
+             own helper."
         ),
     })
 }
@@ -616,30 +678,36 @@ const PRIME_G2_NAND: [u8; 4] = [0xad, 0xdc, 0x90, 0x95];
 fn geometry(info: &Info) -> Result<Geometry> {
     let id = spaced_hex(&info.nand_id);
     if info.nand_error != 0 {
-        return Err(Advice(format!(
-            "the helper could not set up the NAND: error code {} (NAND ID {id}).\n\
-             The calculator's screen says more. Nothing was read or written. Press\n\
-             RESET on its back: the calculator then starts the program in its flash.",
+        return Err(NandRefused(format!(
+            "the helper could not set up the NAND: error code {}\n\
+             (NAND ID {id}). The calculator's screen says more.\n\
+             Nothing was read or written. Press RESET on its back: the calculator then\n\
+             starts the program in its flash.",
             info.nand_error
         ))
         .into());
     }
     if info.nand_id[..4] != PRIME_G2_NAND {
-        return Err(Advice(format!(
-            "the calculator's NAND answers {id}, not ad dc 90 95 like the Prime G2's\n\
-             Hynix H27U4G8F2DTR. prime knows in which order the helper Linux gives the\n\
-             bytes of a raw page only for that chip, so with this one the Rust helper\n\
-             could read and write other bytes than the helper Linux. Nothing was read\n\
-             or written. Press RESET on the calculator's back: it then starts the\n\
-             program in its flash. For a backup, use `prime backup` without --rust."
+        return Err(NandRefused(format!(
+            "the calculator's NAND answers {id}, not ad dc 90 95\n\
+             like the Prime G2's Hynix H27U4G8F2DTR. prime knows in which order the\n\
+             helper Linux gives the bytes of a raw page only for that chip, so with this\n\
+             one the Rust helper could read and write other bytes than the helper Linux.\n\
+             Nothing was read or written. Press RESET on the calculator's back: it\n\
+             then starts the program in its flash. For a backup, use `prime backup`\n\
+             without --rust."
         ))
         .into());
     }
     let g = info.geometry;
     if NandGeometry::from_id(&info.nand_id) != Some(g) {
-        return Err(Advice(format!(
-            "the helper reports a NAND layout that does not fit its chip (ID {id}):\n\
-             {g:?}. Nothing was read or written. Press RESET on the calculator's back."
+        return Err(NandRefused(format!(
+            "the helper reports a NAND layout that does not fit its chip\n\
+             (ID {id}):\n  \
+             {} pages of {} + {} bytes in a block, {} blocks.\n\
+             Nothing was read or written. Press RESET on the calculator's back: it then\n\
+             starts the program in its flash.",
+            g.pages_per_block, g.page_size, g.oob_size, g.blocks
         ))
         .into());
     }
@@ -661,11 +729,12 @@ pub fn spaced_hex(bytes: &[u8]) -> String {
 }
 
 /// The boot image to start: `$PRIME_HELPER_IMAGE`, an ELF file or an `.imx`
-/// boot image (to try a helper out without reinstalling `prime`), or the one
-/// built into `prime`. Also says where it is from.
-fn image() -> Result<(Cow<'static, [u8]>, String)> {
-    let Some(path) = env::var_os("PRIME_HELPER_IMAGE") else {
-        return Ok((Cow::Borrowed(IMAGE), "the one built into prime".to_owned()));
+/// boot image (to try a helper out without reinstalling `prime`; not for
+/// writing, see [`check_build`]), or the one built into `prime`. Also says
+/// where it is from.
+fn image() -> Result<(Cow<'static, [u8]>, Origin)> {
+    let Some(path) = custom_image() else {
+        return Ok((Cow::Borrowed(IMAGE), Origin::Started));
     };
     let path = Path::new(&path);
     let bytes =
@@ -681,7 +750,15 @@ fn image() -> Result<(Cow<'static, [u8]>, String)> {
         )
         .into());
     };
-    Ok((Cow::Owned(image), path.display().to_string()))
+    Ok((
+        Cow::Owned(image),
+        Origin::Custom(path.display().to_string()),
+    ))
+}
+
+/// `$PRIME_HELPER_IMAGE`, a helper to try out, if it is set and not empty.
+fn custom_image() -> Option<std::ffi::OsString> {
+    env::var_os("PRIME_HELPER_IMAGE").filter(|path| !path.is_empty())
 }
 
 /// The repository `prime` was built from.
@@ -691,40 +768,69 @@ fn repo() -> &'static Path {
         .expect("prime's sources are in a repository")
 }
 
-/// Before `prime` writes to the calculator: it must have been built from the
-/// sources as they are now, with a helper image built from them too
-/// ([`tree`]). A `prime` installed before the sources last changed would
-/// write with older code, or start an older helper; one built while the
-/// image did not match the helper's sources (other than release builds only
-/// warn) would start a helper that nobody checked. A refusal is [`Advice`],
-/// given before anything is done on the calculator.
+/// Before `prime` writes to the calculator: it must have been installed by
+/// `tool/install.sh` (built from nothing, see `build.rs`), from the sources
+/// as they are now, with a helper image built from them too ([`tree`]); and
+/// it starts only that helper (no `PRIME_HELPER_IMAGE`). A `prime` installed
+/// before the sources last changed would write with older code, or start an
+/// older helper; one built while the image did not match the helper's
+/// sources (other than release builds only warn) would start a helper that
+/// nobody checked. A refusal is [`Advice`], given before anything is done on
+/// the calculator.
 pub fn check_build() -> Result<()> {
-    check_build_at(repo(), env!("PRIME_BUILD"))
+    check_build_at(&Build {
+        repo: repo(),
+        built: env!("PRIME_BUILD"),
+        fresh: env!("PRIME_FRESH") == "yes",
+        custom: custom_image().is_some(),
+    })
 }
 
-/// [`check_build`] for a `prime` built from `repo` with the hash `built`.
-fn check_build_at(repo: &Path, built: &str) -> Result<()> {
-    let why = if !repo.join(tree::RECORD).is_file() {
+/// A `prime` as [`check_build_at`] checks it.
+struct Build<'a> {
+    /// The repository it was built from.
+    repo: &'a Path,
+    /// Its `PRIME_BUILD`: the hash of what it was built from ([`tree::build`]).
+    built: &'a str,
+    /// Whether `tool/install.sh` built it (`PRIME_FRESH`).
+    fresh: bool,
+    /// Whether `PRIME_HELPER_IMAGE` is set.
+    custom: bool,
+}
+
+/// [`check_build`] for `prime`.
+fn check_build_at(prime: &Build) -> Result<()> {
+    let repo = prime.repo.display();
+    let why = if prime.custom {
+        "PRIME_HELPER_IMAGE is set: prime writes only with the helper built into\n\
+         it. Unset it (`unset PRIME_HELPER_IMAGE`), then run the same command."
+            .to_owned()
+    } else if !prime.repo.join(tree::RECORD).is_file() {
         format!(
-            "this prime can't find the sources it was built from ({}), so it\n\
-             can't tell whether it is up to date. Install it again from where they\n\
-             are now: `cargo install --path tool`.",
-            repo.display()
+            "this prime can't find the sources it was built from:\n  {repo}\n\
+             so it can't tell whether it is up to date. Install it again from where\n\
+             they are now: `sh tool/install.sh` there."
         )
-    } else if !tree::helper_image(repo).1 {
+    } else if !prime.fresh {
         format!(
-            "{} was not built from the helper's sources as they are now\n\
-             ({} does not match them). Run helper/build.sh, then\n\
-             `cargo install --path tool`, then the same command.",
+            "this prime was not installed by tool/install.sh, which builds it from\n\
+             nothing: `cargo install` may reuse older parts of an earlier build.\n\
+             Install it again: `sh tool/install.sh` in\n  {repo}\n\
+             then run the same command."
+        )
+    } else if !tree::helper_image(prime.repo).1 {
+        format!(
+            "{} was not built from the helper's sources as\n\
+             they are now ({} does not match them).\n\
+             Run `sh helper/build.sh`, then `sh tool/install.sh`, then the same command.",
             tree::IMAGE,
             tree::RECORD
         )
-    } else if tree::build(repo) != built {
+    } else if tree::build(prime.repo) != prime.built {
         format!(
-            "this prime was built from other sources than {} holds now:\n\
-             they changed since. Install it again (`cargo install --path tool` there),\n\
-             then run the same command.",
-            repo.display()
+            "this prime was built from other sources than\n  {repo}\n\
+             holds now: they changed since. Install it again: `sh tool/install.sh`\n\
+             there, then run the same command."
         )
     } else {
         return Ok(());
@@ -738,10 +844,14 @@ pub fn start() -> Result<RustHelper<UsbLink>> {
     let (device, origin) = match usb::find()? {
         Some(device) => {
             println!("\nThe Rust helper already runs on the calculator, using it ...");
-            (device, Origin::Running)
+            let origin = match custom_image() {
+                Some(path) => Origin::Custom(Path::new(&path).display().to_string()),
+                None => Origin::Running,
+            };
+            (device, origin)
         }
         None if uuu::connected().contains(&Mode::Helper) => {
-            return Err(HELPER_LINUX_RUNS.into());
+            return Err(helper_linux_runs());
         }
         None => boot()?,
     };
@@ -765,7 +875,11 @@ pub fn start() -> Result<RustHelper<UsbLink>> {
 /// Start the helper from RAM, like `prime flash` starts a program, and wait
 /// for it on USB.
 fn boot() -> Result<(DeviceInfo, Origin)> {
-    let (image, from) = image()?;
+    let (image, origin) = image()?;
+    let from = match &origin {
+        Origin::Custom(path) => path.as_str(),
+        _ => "the one built into prime",
+    };
     let dir = work_dir()?;
     fs::write(dir.join(IMAGE_NAME), &image)?;
     // A device of someone else's on the shared USB ID, or a helper whose
@@ -788,7 +902,7 @@ fn boot() -> Result<(DeviceInfo, Origin)> {
         }
         return Err(message.into());
     };
-    Ok((device, Origin::Started(from)))
+    Ok((device, origin))
 }
 
 /// The helper did not show up after `boot`. What to do next comes after it
@@ -803,9 +917,16 @@ fn not_on_usb() -> String {
     )
 }
 
+/// The helper Linux answers where the Rust helper should: what to do, all
+/// of it (`main` adds nothing).
+fn helper_linux_runs() -> Box<dyn std::error::Error> {
+    Advice(HELPER_LINUX_RUNS.to_owned()).into()
+}
+
 const HELPER_LINUX_RUNS: &str = "\
-the helper Linux runs on the calculator, not the Rust helper. Press RESET on
-its back, put it into recovery mode again, and run the same command.";
+the helper Linux runs on the calculator, not the Rust helper. Nothing was
+read or written. Press RESET on its back, put it into recovery mode again,
+and run the same command.";
 
 /// For the start of a command, like `session::IF_STUCK`.
 pub const IF_STUCK: &str = "\
@@ -1154,6 +1275,7 @@ mod tests {
             nand_status: 0x60,
             ocotp_cfg0: 0x89AB_CDEF,
             ocotp_cfg1: 0x0123_4567,
+            build: HELPER_BUILD,
             ..Info::default()
         }
     }
@@ -1270,13 +1392,28 @@ mod tests {
         assert_eq!(thread.join().unwrap(), Finish::Restart);
     }
 
-    /// The error `connect` gives for what a helper reports, and whether it
-    /// says itself what to do.
-    fn refusal(info: Info, origin: Origin) -> (String, bool) {
+    /// The error `connect` gives for what a helper reports.
+    fn refused(info: Info, origin: Origin) -> Box<dyn std::error::Error> {
         let (link, _thread) = calculator(info, Vec::new(), None);
         match RustHelper::connect(link, &origin) {
             Ok(_) => panic!("accepted"),
-            Err(e) => (e.to_string(), e.is::<Advice>()),
+            Err(e) => e,
+        }
+    }
+
+    /// The error `connect` gives for what a helper reports, and whether it
+    /// is [`Advice`]. No line of it is wider than a terminal.
+    fn refusal(info: Info, origin: Origin) -> (String, bool) {
+        let e = refused(info, origin);
+        narrow(&e.to_string());
+        (e.to_string(), e.is::<Advice>())
+    }
+
+    /// No line wider than a terminal of 80 columns, after "Error: " on the
+    /// first.
+    fn narrow(text: &str) {
+        for line in format!("Error: {text}").lines() {
+            assert!(line.chars().count() <= 80, "{line}\n{text}");
         }
     }
 
@@ -1294,8 +1431,7 @@ mod tests {
         assert!(e.contains(&format!("protocol {}", VERSION + 1)), "{e}");
         assert!(advice);
         // prime's own helper: starting it again would not help.
-        let own = Origin::Started("the one built into prime".to_owned());
-        let (e, advice) = refusal(newer, own);
+        let (e, advice) = refusal(newer, Origin::Started);
         assert!(
             e.contains("(the one built into prime) speaks protocol"),
             "{e}"
@@ -1305,6 +1441,72 @@ mod tests {
             "{e}"
         );
         assert!(advice);
+        // One to try out.
+        let custom = Origin::Custom("/tmp/helper.elf".to_owned());
+        let (e, advice) = refusal(newer, custom);
+        assert!(
+            e.contains("PRIME_HELPER_IMAGE is set, to\n  /tmp/helper.elf\n"),
+            "{e}"
+        );
+        assert!(e.contains("run the same command") && advice, "{e}");
+    }
+
+    /// Only the helper built into `prime`: one of the same protocol version
+    /// may still be built from other sources.
+    #[test]
+    fn other_builds() {
+        let mut other = HELPER_BUILD;
+        other[7] ^= 1;
+        let theirs = Info {
+            build: other,
+            ..info()
+        };
+        let (e, advice) = refusal(theirs, Origin::Running);
+        assert!(
+            e.contains("a different helper runs") && e.contains("Press RESET"),
+            "{e}"
+        );
+        assert!(e.contains(&format!("reports the build\n{}, but", build_hex(&other))));
+        assert!(e.contains(&build_hex(&HELPER_BUILD)), "{e}");
+        assert!(e.contains("Nothing was read or written") && advice, "{e}");
+        // Built without helper/build.sh: it reports none.
+        let none = Info {
+            build: [0; 8],
+            ..info()
+        };
+        let (e, advice) = refusal(none, Origin::Running);
+        assert!(e.contains("0000000000000000") && advice, "{e}");
+        // prime's own: its image and record don't belong together.
+        let (e, advice) = refusal(theirs, Origin::Started);
+        assert!(
+            e.contains("(the one built into prime) reports the build"),
+            "{e}"
+        );
+        assert!(
+            e.contains("helper/build.sh") && !e.contains("run the same command"),
+            "{e}"
+        );
+        assert!(advice);
+        // One to try out: any build goes.
+        for build in [other, [0; 8]] {
+            let (link, thread) = calculator(Info { build, ..info() }, Vec::new(), None);
+            let custom = Origin::Custom("/tmp/helper.elf".to_owned());
+            let helper = RustHelper::connect(link, &custom).unwrap();
+            helper.restart().unwrap();
+            assert_eq!(thread.join().unwrap(), Finish::Restart);
+        }
+    }
+
+    /// `connect` expects the build ID that `helper/build.sh` recorded for
+    /// the image built into `prime`.
+    #[test]
+    fn helper_build_recorded() {
+        let record = fs::read_to_string(repo().join(tree::RECORD)).unwrap();
+        let sources = record.lines().next().unwrap();
+        assert_eq!(tree::image_sources(repo()), sources);
+        assert_eq!(HELPER_BUILD, build_id(Some(sources)));
+        assert_ne!(HELPER_BUILD, [0; 8]);
+        assert_eq!(build_hex(&HELPER_BUILD), sources[..16]);
     }
 
     /// Only the Prime G2's own chip: for another one, the helper Linux would
@@ -1321,19 +1523,19 @@ mod tests {
             NandGeometry::from_id(&micron.nand_id),
             Some(micron.geometry)
         );
-        let (e, advice) = refusal(micron, Origin::Running);
+        let e = nand_refusal(micron);
         assert!(
             e.contains("answers 2c dc 90 95 56 00 00 00, not ad dc 90 95"),
             "{e}"
         );
-        assert!(e.contains("without --rust") && advice, "{e}");
+        assert!(e.contains("without --rust"), "{e}");
 
         let unknown = Info {
             nand_id: [0xec, 0xd3, 0x51, 0x95, 0, 0, 0, 0],
             geometry: NandGeometry::default(),
             ..info()
         };
-        let (e, _) = refusal(unknown, Origin::Running);
+        let e = nand_refusal(unknown);
         assert!(e.contains("answers ec d3 51 95"), "{e}");
 
         // The right chip, with a layout that does not fit it.
@@ -1348,9 +1550,9 @@ mod tests {
             },
             NandGeometry::default(),
         ] {
-            let (e, advice) = refusal(Info { geometry, ..info() }, Origin::Running);
-            assert!(e.contains("does not fit its chip (ID ad dc 90 95"), "{e}");
-            assert!(advice);
+            let e = nand_refusal(Info { geometry, ..info() });
+            assert!(e.contains("does not fit its chip\n(ID ad dc 90 95"), "{e}");
+            assert!(e.contains(&format!("{} blocks.", geometry.blocks)), "{e}");
         }
 
         let broken = Info {
@@ -1358,11 +1560,27 @@ mod tests {
             geometry: NandGeometry::default(),
             ..info()
         };
-        let (e, advice) = refusal(broken, Origin::Running);
-        assert!(
-            e.contains("error code 3") && e.contains("screen") && advice,
-            "{e}"
-        );
+        let e = nand_refusal(broken);
+        assert!(e.contains("error code 3") && e.contains("screen"), "{e}");
+    }
+
+    /// The error `connect` gives for a NAND that `prime` does not take: a
+    /// [`NandRefused`], which says itself what to do, as `main` prints it.
+    fn nand_refusal(info: Info) -> String {
+        let e = refused(info, Origin::Running);
+        assert!(e.is::<NandRefused>(), "{e}");
+        let e = e.to_string();
+        assert!(e.contains("Nothing was read or written. Press"), "{e}");
+        narrow(&e);
+        for command in ["backup --rust", "write-test 1-3 --check-only"] {
+            let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
+            let e: Box<dyn std::error::Error> = NandRefused(e.clone()).into();
+            assert_eq!(
+                crate::error_text(&args, e.as_ref()),
+                format!("\nError: {e}\n")
+            );
+        }
+        e
     }
 
     /// The helper's answer to `Info`.
@@ -1541,6 +1759,45 @@ mod tests {
         assert_eq!(tree::build(repo()), env!("PRIME_BUILD"));
     }
 
+    /// The helper Linux runs where the Rust helper should: one way on, the
+    /// same for every command of the Rust helper.
+    #[test]
+    fn helper_linux_texts() {
+        let e = helper_linux_runs();
+        for command in [
+            "backup --rust",
+            "write-test 0-3 --check-only",
+            "write-test 2400",
+        ] {
+            let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
+            let text = crate::error_text(&args, e.as_ref());
+            assert_eq!(text, format!("\nError: {HELPER_LINUX_RUNS}\n"), "{command}");
+            narrow(&text);
+        }
+    }
+
+    /// The record's hash, only while the record is about the image as it
+    /// is.
+    #[test]
+    fn image_sources_of_the_record() {
+        let sources = Sources::new("image");
+        let hash = tree::hash(&sources.0, &tree::HELPER);
+        assert_eq!(tree::image_sources(&sources.0), hash);
+        // The sources changed: the image is still the one recorded.
+        sources.write("helper/src/main.rs", "fn main() { /* changed */ }");
+        assert_eq!(tree::image_sources(&sources.0), hash);
+        // Another image.
+        sources.write(tree::IMAGE, "another image");
+        assert_eq!(tree::image_sources(&sources.0), "");
+        sources.record();
+        assert_eq!(
+            tree::image_sources(&sources.0),
+            tree::hash(&sources.0, &tree::HELPER)
+        );
+        fs::remove_file(sources.0.join(tree::RECORD)).unwrap();
+        assert_eq!(tree::image_sources(&sources.0), "");
+    }
+
     /// A copy of the files `tree` hashes, in the temporary folder, deleted
     /// when dropped.
     struct Sources(std::path::PathBuf);
@@ -1575,7 +1832,9 @@ mod tests {
         }
 
         fn write(&self, path: &str, text: &str) {
-            fs::write(self.0.join(path), text).unwrap();
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
         }
     }
 
@@ -1585,53 +1844,92 @@ mod tests {
         }
     }
 
-    /// Before writing, `prime` refuses unless it was built from the sources
-    /// as they are, with an image built from them.
+    /// Before writing, `prime` refuses unless `tool/install.sh` built it
+    /// from the sources as they are, with an image built from them, and it
+    /// starts that image.
     #[test]
     fn checked_build() {
-        let refusal = |sources: &Sources, built: &str| {
-            let e = check_build_at(&sources.0, built).unwrap_err();
+        /// tool/install.sh built it, and PRIME_HELPER_IMAGE is not set.
+        const INSTALLED: (bool, bool) = (true, false);
+        let check = |sources: &Sources, built: &str, (fresh, custom): (bool, bool)| {
+            check_build_at(&Build {
+                repo: &sources.0,
+                built,
+                fresh,
+                custom,
+            })
+        };
+        let refusal = |sources: &Sources, built: &str, how: (bool, bool)| {
+            let e = check(sources, built, how).unwrap_err();
             assert!(e.is::<Advice>(), "{e}");
             let e = e.to_string();
             assert!(e.ends_with("\nNothing was done on the calculator."), "{e}");
+            // The repository's path stands on a line of its own.
+            narrow(&e.replace(&sources.0.display().to_string(), "REPO"));
             e
         };
         let sources = Sources::new("build");
         let built = tree::build(&sources.0);
-        check_build_at(&sources.0, &built).unwrap();
+        check(&sources, &built, INSTALLED).unwrap();
 
-        // prime's own code changed since it was built.
-        sources.write("tool/src/main.rs", "fn main() { /* changed */ }");
-        let e = refusal(&sources, &built);
-        assert!(e.contains("built from other sources than"), "{e}");
-        assert!(e.contains("cargo install --path tool"), "{e}");
-        let built = tree::build(&sources.0);
-        check_build_at(&sources.0, &built).unwrap();
+        // Not installed by tool/install.sh, or PRIME_HELPER_IMAGE is set.
+        let e = refusal(&sources, &built, (false, false));
+        assert!(e.contains("not installed by tool/install.sh"), "{e}");
+        let path = format!("`sh tool/install.sh` in\n  {}\n", sources.0.display());
+        assert!(e.contains(&path), "{e}");
+        for fresh in [true, false] {
+            let e = refusal(&sources, &built, (fresh, true));
+            assert!(e.contains("PRIME_HELPER_IMAGE is set"), "{e}");
+        }
+
+        // prime's own code changed since it was built, or how it is built
+        // and installed.
+        let mut built = built;
+        for path in [
+            "tool/src/main.rs",
+            "tool/.cargo/config.toml",
+            "tool/install.sh",
+        ] {
+            sources.write(path, "changed");
+            let e = refusal(&sources, &built, INSTALLED);
+            let repo = format!("than\n  {}\nholds now", sources.0.display());
+            assert!(
+                e.contains("built from other sources") && e.contains(&repo),
+                "{e}"
+            );
+            assert!(e.contains("`sh tool/install.sh`"), "{e}");
+            built = tree::build(&sources.0);
+            check(&sources, &built, INSTALLED).unwrap();
+        }
 
         // The helper's sources changed, and helper/build.sh did not run.
         sources.write("helper/src/main.rs", "fn main() { /* changed */ }");
-        let e = refusal(&sources, &built);
-        assert!(e.contains("Run helper/build.sh"), "{e}");
-        // It ran, and prime was not built again.
+        let e = refusal(&sources, &built, INSTALLED);
+        assert!(
+            e.contains("Run `sh helper/build.sh`, then `sh tool/install"),
+            "{e}"
+        );
+        // It ran, and prime was not installed again.
         sources.record();
-        let e = refusal(&sources, &built);
+        let e = refusal(&sources, &built, INSTALLED);
         assert!(e.contains("built from other sources than"), "{e}");
         let built = tree::build(&sources.0);
-        check_build_at(&sources.0, &built).unwrap();
+        check(&sources, &built, INSTALLED).unwrap();
 
         // A new image, without its record.
         sources.write(tree::IMAGE, "another image");
-        let e = refusal(&sources, &built);
-        assert!(e.contains("Run helper/build.sh"), "{e}");
+        let e = refusal(&sources, &built, INSTALLED);
+        assert!(e.contains("`sh helper/build.sh`"), "{e}");
 
         // The sources are gone.
         let gone = Sources::new("gone");
         let built = tree::build(&gone.0);
         fs::remove_file(gone.0.join(tree::RECORD)).unwrap();
-        let e = refusal(&gone, &built);
-        assert!(
-            e.contains("can't find the sources it was built from"),
-            "{e}"
+        let e = refusal(&gone, &built, INSTALLED);
+        let path = format!(
+            "can't find the sources it was built from:\n  {}\n",
+            gone.0.display()
         );
+        assert!(e.contains(&path), "{e}");
     }
 }
