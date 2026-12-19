@@ -272,6 +272,10 @@ fn check(first: u32, count: u32) -> Transfer {
     command(Command::CheckBlocks { first, count })
 }
 
+fn announce(first: u32, count: u32) -> Transfer {
+    command(Command::Announce { first, count })
+}
+
 /// What the computer sends for a block: its pages, then the trailer.
 fn transfer(pages: &[u8], block: u32, flags: u32) -> Transfer {
     let mut data = pages.to_vec();
@@ -437,6 +441,10 @@ fn refusals() {
         (check(4095, 2), info(), Status::OutOfRange),
         (check(0, 0), info(), Status::OutOfRange),
         (check(0, 1), no_nand, Status::NoNand),
+        (announce(4095, 2), info(), Status::OutOfRange),
+        (announce(0, 0), info(), Status::OutOfRange),
+        (announce(u32::MAX, 2), info(), Status::OutOfRange),
+        (announce(0, 1), no_nand, Status::NoNand),
         (write(2000, 1), info(), Status::Locked),
         (erase(2000, 1), info(), Status::Locked),
         (write_fcb(0), info(), Status::Locked),
@@ -511,6 +519,7 @@ fn small_buffers() {
     for transfer in [
         check(4, 1),
         command(Command::ReadBlocks { first: 4, count: 1 }),
+        announce(4, 1),
     ] {
         let run = Setup {
             page: Some(2111),
@@ -1171,7 +1180,6 @@ fn a_failure_ends_the_command() {
     assert_eq!(blocks.count(), 1);
 }
 
-/// Rule 1: status bit 7 must follow WP#, if it did at the start.
 /// Rule 13 on the helper's side too: no restart while an erase or write
 /// that changed the flash has not finished all its blocks.
 #[test]
@@ -1304,6 +1312,119 @@ fn unfinished_blocks() {
         ]
     );
     assert!(!run.unfinished.contains(&true));
+}
+
+/// Rule 13 for a job of several commands: from its first erase on, all the
+/// blocks it announced are unfinished, so that nothing restarts the
+/// calculator between two commands, whatever comes there.
+#[test]
+fn announced_blocks() {
+    use Status::{Ok as Done, Unfinished};
+    // What `Info` and the screen say about unfinished blocks, in order.
+    let told = |run: &Run| -> (Vec<u32>, Vec<u32>) {
+        let info = run.link.sent.iter().filter_map(|transfer| {
+            let body = transfer.get(HEADER_LEN..)?;
+            Some(Info::decode(body).ok()?.unfinished)
+        });
+        let screen = run.events.iter().filter_map(|event| match event {
+            Event::Unfinished(blocks) => Some(*blocks),
+            _ => None,
+        });
+        (info.collect(), screen.collect())
+    };
+    let ask = || command(Command::Info);
+    let write_all = |range: Range<u32>| {
+        let mut all = vec![unlock(), write(range.start, range.len() as u32)];
+        all.extend(range.map(|n| transfer(&pattern(n, 3), n, 0)));
+        all
+    };
+
+    // Blocks 13 and 14, then 12, as an install or a restore of HP's program
+    // orders them. The link is lost after 13 and 14.
+    let mut incoming = vec![announce(13, 2), announce(12, 1), ask()];
+    incoming.extend(write_all(13..15));
+    incoming.extend([Err(LinkError::Disconnected), ask(), restart()]);
+    // Commands that finish others change nothing about block 12.
+    incoming.extend([check(12, 1), unlock(), erase(2000, 1), restart()]);
+    incoming.extend(write_all(12..13));
+    incoming.extend([ask(), restart()]);
+    let run = Setup::new(FakeChip::g2()).run(incoming);
+    let headers: Vec<Status> = [
+        &[Done; 3][..],
+        &[Done, Done, Done, Unfinished],
+        &[Done, Done, Done, Unfinished],
+        &[Done, Done, Done, Done],
+    ]
+    .concat();
+    assert_eq!(run.headers(), headers);
+    assert_eq!(told(&run), (vec![0, 1, 0], vec![1, 0]));
+    for n in 12..15 {
+        assert!(run.chip.block(n) == pattern(n, 3), "{n}");
+    }
+
+    // The announcement alone changes nothing: a restart does no harm, also
+    // after an erase that was refused.
+    let run = Setup::new(FakeChip::g2()).run(vec![
+        announce(1215, 2),
+        unlock(),
+        erase(1215, 1),
+        ask(),
+        restart(),
+    ]);
+    assert_eq!(run.results()[0].status, Status::MarkedBad);
+    assert_eq!(told(&run), (vec![0], vec![]));
+    assert_eq!(run.chip.changes(), []);
+    let set: Vec<usize> = (0..4096).filter(|&n| run.unfinished[n]).collect();
+    assert_eq!(set, [1215, 1216]);
+
+    // Nor after another job that ended well.
+    let mut incoming = vec![announce(12, 1)];
+    incoming.extend(write_all(12..13));
+    incoming.extend([announce(13, 1), ask(), restart()]);
+    let run = Setup::new(FakeChip::g2()).run(incoming);
+    assert_eq!(told(&run), (vec![0], vec![]));
+
+    // It counts, even if its answer gets lost.
+    let run = Setup {
+        fail_send: Some(0),
+        ..Setup::new(FakeChip::g2())
+    }
+    .run_unfinished(vec![announce(4095, 1), unlock(), erase(2000, 1), restart()]);
+    assert!(run.unfinished[4095]);
+    assert_eq!(told(&run), (vec![], vec![1]));
+
+    // A write that fails leaves its block unfinished; an erase that ends
+    // well finishes one too. The FCB's blocks may be announced as well.
+    let mut chip = FakeChip::g2();
+    chip.fail_program.insert(2000 * 64 + 1);
+    let mut fcb = vec![0xFF; 135_168];
+    fcb[..2112].copy_from_slice(&chip.fcb_page(0x11));
+    let run = Setup::new(chip).run(vec![
+        announce(0, 1),
+        announce(2000, 1),
+        unlock(),
+        write(2000, 1),
+        transfer(&pattern(2000, 3), 2000, 0),
+        ask(),
+        unlock(),
+        erase(2000, 1),
+        ask(),
+        unlock(),
+        write_fcb(0),
+        transfer(&fcb, 0, 1),
+        restart(),
+    ]);
+    assert_eq!(told(&run), (vec![2, 1], vec![2, 1, 0]));
+
+    // It comes before the unlock, which covers the next command only.
+    let run = Setup::new(FakeChip::g2()).run(vec![
+        unlock(),
+        announce(2000, 1),
+        erase(2000, 1),
+        restart(),
+    ]);
+    assert_eq!(run.headers(), [Done, Done, Status::Locked, Done]);
+    assert_eq!(run.chip.changes(), []);
 }
 
 /// Rule 10: a read sends what the chip holds, never the block that a write
@@ -1478,6 +1599,7 @@ fn lazy_reads_of_marks() {
     assert_eq!(run.chip.changes(), [Op::Erase(1214)]);
 }
 
+/// Rule 1: status bit 7 must follow WP#, if it did at the start.
 #[test]
 fn write_protection() {
     let data = pattern(2000, 2);

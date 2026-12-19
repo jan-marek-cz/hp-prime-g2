@@ -17,8 +17,9 @@
 //!
 //! 1. Build the program, or take the file.
 //! 2. Start the helper: the helper Linux, or with `--rust` the Rust helper.
-//!    Read the boot table, then the bad blocks, HP's spare boot program and
-//!    the blocks the program goes to ([`plan`], the same for both).
+//!    Read the boot table and the list of bad blocks, then HP's spare boot
+//!    program and the blocks the program goes to ([`plan`], the same for
+//!    both).
 //! 3. Erase, write, read back and compare. With `--ask`, ask first.
 
 use std::fs;
@@ -27,8 +28,8 @@ use std::path::Path;
 
 use crate::Result;
 use crate::flash;
-use crate::format::{Block, FCB_BLOCKS, Geometry, block_list, compare_block, linux_bad};
-use crate::nand::{self, Fcb};
+use crate::format::{Block, Geometry, block_list, compare_block, linux_bad};
+use crate::nand::{self, Fcb, TABLE_BLOCKS, Tables};
 use crate::rust_helper::{self, Advice, RustHelper, Transport};
 use crate::rust_write::{self, Job};
 use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart_into};
@@ -194,11 +195,8 @@ fn after_reset(name: &str) -> String {
 
 fn with_rust_helper(intro: &str, name: &str, image: &[u8], ask_first: bool) -> Result<()> {
     println!(
-        "\n{intro}\n\n\
-         With the Rust helper. This prime may write: {}\n\n{RECOVERY_STEPS}{}{}",
-        rust_helper::installed(),
-        uuu::sudo_note(),
-        rust_helper::IF_STUCK
+        "\n{intro}\n\nWith the Rust helper. This prime may write: {}",
+        rust_helper::installed()
     );
     let mut helper = rust_write::start(Job::Install)?;
     let confirm = |question: &str| Ok(!ask_first || ask(question)? == "yes");
@@ -242,7 +240,7 @@ fn install<T: Transport>(
         Ok(finding) => Advice(wrapped(&format!(
             "{finding}\nNothing was written in this run, and the same command would find the same \
              again.\n{}",
-            rust_helper::AFTER_NAND_REFUSED
+            helper.leave()
         )))
         .into(),
         Err(e) => rust_write::nothing_written(Job::Install, e),
@@ -353,20 +351,22 @@ impl<T: Transport> Flash for RustHelper<T> {
     }
 }
 
-/// Read the boot table, the bad blocks, HP's spare boot program and the blocks
-/// where the program goes, and encode the program for them. An error is a
-/// [`Finding`], or else comes from reading.
+/// Read the boot table, the list of bad blocks, HP's spare boot program and
+/// the blocks where the program goes, and encode the program for them. An
+/// error is a [`Finding`], or else comes from reading.
 fn plan(flash: &mut impl Flash, image: &[u8], out: &mut impl Write) -> Result<Plan> {
     let geometry = flash.geometry();
     let per_block = geometry.pages_per_block();
 
-    writeln!(out, "\nReading the boot table ...")?;
-    let [tables] = flash.read([("fcb", FCB_BLOCKS.start, FCB_BLOCKS.len() as u32)])?;
-    let fcb = nand::boot_table(&geometry, &tables).map_err(finding)?;
+    writeln!(
+        out,
+        "\nReading the boot table and the list of bad blocks ..."
+    )?;
+    let [tables] = flash.read([("tables", 0, TABLE_BLOCKS)])?;
+    let Tables { fcb, bad } = Tables::read(&geometry, &tables).map_err(finding)?;
 
     let (first, raw) = nand::encode_firmware(&fcb, image, &geometry).map_err(finding)?;
     let count = (raw.len() / geometry.raw_block()) as u32;
-    let (dbbt_block, dbbt_page) = fcb.dbbt_place(&geometry).map_err(finding)?;
     let (spare_page, spare_pages) = fcb.firmware[1];
     let spare_from = spare_page % per_block;
     let spare_blocks = fcb.firmware_blocks(1, &geometry);
@@ -380,16 +380,14 @@ fn plan(flash: &mut impl Flash, image: &[u8], out: &mut impl Write) -> Result<Pl
     let blocks: Vec<u32> = (first..first + count).collect();
     writeln!(
         out,
-        "Reading the bad-block list, HP's spare boot program and {} {} ...",
+        "Reading HP's spare boot program and {} {} ...",
         blocks_word(count),
         block_list(&blocks)
     )?;
-    let [dbbt, spare, now] = flash.read([
-        ("dbbt", dbbt_block, 1),
+    let [spare, now] = flash.read([
         ("spare", spare_blocks.start, spare_blocks.len() as u32),
         ("now", first, count),
     ])?;
-    let bad = nand::bad_blocks(&fcb, &geometry, &dbbt, dbbt_page).map_err(finding)?;
     let format = check_format(
         &fcb,
         &geometry,
@@ -590,8 +588,8 @@ mod tests {
         assert_eq!(result.unwrap(), End::Written);
         assert_eq!(
             out,
-            "\nReading the boot table ...\n\
-             Reading the bad-block list, HP's spare boot program and block 12 ...\n\
+            "\nReading the boot table and the list of bad blocks ...\n\
+             Reading HP's spare boot program and block 12 ...\n\
              Page format checked: 10 of 10 pages of HP's spare boot program come out\n\
              bit for bit.\n\
              Now in block 12: the start of HP's boot program. Only a backup made\n\
@@ -683,8 +681,8 @@ mod tests {
             text.ends_with(
                 "Nothing was written in this run. Run the same command again. If it stops there \
                  again, the Rust helper can't read this NAND. To go on with the helper Linux: get \
-                 to recovery mode again, then `prime install` (or `prime restore` with your \
-                 backup) without --rust."
+                 to recovery mode again (with the tweezers, if Esc does not work), then `prime \
+                 install` (or `prime restore` with your backup) without --rust."
             ),
             "{text}"
         );
@@ -706,11 +704,16 @@ mod tests {
                 "the boot table in blocks 0-3 can't be read: block 0 holds no boot table",
             ),
             (
-                Box::new(move |raw| set_block(raw, 4, &erased())),
+                Box::new(move |raw| (4..8).for_each(|n| set_block(raw, n, &erased()))),
                 "no list of bad blocks (DBBT) where the boot table says",
             ),
+            // Any copy of the list counts.
             (
                 Box::new(|raw| set_block(raw, 4, &bad_block_list(&[12, BAD]))),
+                "blocks 12 are bad, and the boot ROM would skip them.",
+            ),
+            (
+                Box::new(|raw| set_block(raw, 6, &bad_block_list(&[12, BAD]))),
                 "blocks 12 are bad, and the boot ROM would skip them.",
             ),
             (
@@ -748,8 +751,8 @@ mod tests {
             assert!(
                 text.ends_with(
                     "Nothing was written in this run, and the same command would find the same \
-                     again. Press RESET on the calculator's back: it then starts the program in \
-                     its flash."
+                     again. To leave it at that, press RESET on the calculator's back: it then \
+                     starts the program in its flash."
                 ),
                 "{text}"
             );
@@ -799,6 +802,69 @@ mod tests {
         }
         assert!(before > 10 && after > 5, "{before} {after}");
         assert_eq!(transfers, before + after);
+    }
+
+    /// The cable is pulled before each transfer in turn, and another command
+    /// of `prime` comes first: it restarts the calculator only if the flash is
+    /// as it was, or the install is complete. Nothing in between: that would
+    /// leave only the tweezers as a way to recovery mode.
+    #[test]
+    fn no_restart_half_way() {
+        let mut bench = Bench::new(chip(&nand()));
+        install_hello(&mut bench, &large()).0.unwrap();
+        let mut seen = [0; 3];
+        for at in 0..bench.link.transfers() {
+            let mut bench = Bench::new(chip(&nand()));
+            bench.link.unplug = Some(at);
+            install_hello(&mut bench, &large()).0.unwrap_err();
+            bench.link.plug_in();
+            bench.settle();
+            let now = bench.nand();
+            let state = match now {
+                now if now == nand() => 0,
+                now if now == with(&large()) => 2,
+                _ => 1,
+            };
+            seen[state] += 1;
+            match bench.restart() {
+                Ok(()) => assert_ne!(state, 1, "{at}"),
+                Err(e) => assert!(state == 1 && e.is::<Unfinished>(), "{at}: {e}"),
+            }
+        }
+        assert!(seen[0] > 10 && seen[1] > 3 && seen[2] > 1, "{seen:?}");
+    }
+
+    /// An install that stopped half way: the next one that has nothing to
+    /// write, or may not, does not say to press RESET.
+    #[test]
+    fn advice_after_half() {
+        let mut bench = Bench::new(chip(&nand()));
+        install_hello(&mut bench, &large()).0.unwrap();
+        // Block 13 is written, read back, and the unlock for block 12 lost.
+        let transfers = bench.link.transfers();
+        let mut bench = Bench::new(chip(&nand()));
+        bench.link.unplug = Some(transfers - 8);
+        install_hello(&mut bench, &large()).0.unwrap_err();
+        assert_eq!(bench.erased(), [13]);
+        bench.link.plug_in();
+
+        let too_long = program(201, 3);
+        let (result, _) = install_hello(&mut bench, &too_long);
+        let text = flat(&printed(
+            "install hello --rust",
+            result.unwrap_err().as_ref(),
+        ));
+        assert!(
+            text.ends_with(
+                "Nothing was written in this run, and the same command would find the same again. \
+                 Don't press RESET yet: an earlier command stopped half way through its writing, \
+                 so the program in the flash may not start. Run that command again first."
+            ),
+            "{text}"
+        );
+        assert_eq!(install_hello(&mut bench, &large()).0.unwrap(), End::Written);
+        assert_eq!(bench.erased(), [13, 12]);
+        bench.restart().unwrap();
     }
 
     /// The blocks of the model that `install` may change are few.

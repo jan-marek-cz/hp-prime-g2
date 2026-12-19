@@ -30,13 +30,13 @@ use prime_protocol::{
 
 use crate::Result;
 use crate::flash;
-use crate::format::Geometry;
+use crate::format::{Geometry, consecutive};
 use crate::helper::work_dir;
 use crate::nand::LINUX;
-use crate::session::report_restart_into;
+use crate::session::{RECOVERY_STEPS, report_restart_into};
 use crate::tree;
 use crate::usb::{self, UsbLink};
-use crate::util::{times, wrapped};
+use crate::util::{plural, times, wrapped};
 use crate::uuu::{self, Mode};
 
 /// The helper's boot image, built by `helper/build.sh` and kept with the
@@ -50,8 +50,9 @@ const IMAGE_NAME: &str = "prime-helper.imx";
 /// the record is not about this image.
 pub const HELPER_BUILD: [u8; 8] = build_id(Some(env!("PRIME_HELPER_BUILD")));
 
-/// How long to look for a calculator before uuu waits for one.
-const LOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to look for a calculator before uuu waits for one: time enough
+/// to get it into recovery mode.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(60);
 const LOOK_AGAIN: Duration = Duration::from_millis(300);
 /// From `uuu SDP: boot` until the helper is on USB. It sets up the screen
 /// and the NAND first, about a second.
@@ -150,9 +151,10 @@ impl std::fmt::Display for ReadFailed {
 
 impl std::error::Error for ReadFailed {}
 
-/// The helper refused to restart the calculator ([`Status::Unfinished`]): an
-/// erase or write, of this `prime` or an earlier one, did not finish all its
-/// blocks, so the flash may hold a half-written program (`PLAN.md` rule 13).
+/// The helper refused to restart the calculator ([`Status::Unfinished`]): a
+/// command that writes, of this `prime` or an earlier one, did not finish all
+/// its blocks, so the flash may hold a half-written program (`PLAN.md` rule
+/// 13).
 #[derive(Debug)]
 pub struct Unfinished;
 
@@ -490,6 +492,21 @@ impl<T: Transport> RustHelper<T> {
         })
     }
 
+    /// Tells the helper which `blocks` this command of `prime` is about to
+    /// write, all of them, before the first one is erased. Until each is
+    /// written, the helper does not restart the calculator, also if the
+    /// connection is lost between two write commands, and whatever else
+    /// `prime` runs with it then (`PLAN.md` rule 13).
+    pub fn announce(&mut self, blocks: &[u32]) -> Result<()> {
+        self.guarded(|helper| {
+            for (first, count) in consecutive(blocks, u32::MAX) {
+                let what = format!("announcing blocks {first} to {}", last(first, count));
+                helper.start_blocks(Command::Announce { first, count }, 0, &what)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Allows the next command, and only it, to erase or write (`PLAN.md`
     /// rule 2). A refusal is [`Advice`]: the same command would be refused
     /// again.
@@ -517,9 +534,9 @@ impl<T: Transport> RustHelper<T> {
         Ok(())
     }
 
-    /// Sends a command about `count` blocks, and checks the header of its
-    /// answer: one [`BlockResult`] per block follows.
-    fn start_blocks(&mut self, command: Command, count: u32, what: &str) -> Result<()> {
+    /// Sends a command about some blocks, and checks the header of its
+    /// answer, which announces `results` [`BlockResult`]s.
+    fn start_blocks(&mut self, command: Command, results: u32, what: &str) -> Result<()> {
         self.link
             .send(&command.encode())
             .map_err(|e| format!("{what}: sending the command: {e}"))?;
@@ -528,7 +545,7 @@ impl<T: Transport> RustHelper<T> {
             .receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)
             .map_err(|e| format!("{what}: {e}"))?;
         let header = reply_header(&reply, what)?;
-        let expected = u64::from(count) * RESULT_LEN as u64;
+        let expected = u64::from(results) * RESULT_LEN as u64;
         if reply.len() != HEADER_LEN || u64::from(header.length) != expected {
             return Err(format!(
                 "{what}: the helper's answer does not fit ({} bytes, announcing {})",
@@ -562,9 +579,8 @@ impl<T: Transport> RustHelper<T> {
 
     /// Have the helper restart the calculator, so that the program in the
     /// flash starts (normally the HP system). It answers first. It refuses
-    /// while an erase or write has not finished all its blocks:
-    /// [`Unfinished`].
-    pub fn restart(mut self) -> Result<()> {
+    /// while a block is left to write, or half written: [`Unfinished`].
+    pub fn restart(&mut self) -> Result<()> {
         let what = "restarting the calculator";
         self.link
             .send(&Command::Restart.encode())
@@ -584,34 +600,74 @@ impl<T: Transport> RustHelper<T> {
     /// and say what it does then. `program` starts from the flash,
     /// `complete` says what was done: a restart that fails does not change
     /// that.
-    pub fn finish(self, program: &str, complete: &str) {
+    pub fn finish(mut self, program: &str, complete: &str) {
         match self.restart() {
             Ok(()) => report_restart_into(program),
-            Err(e) => {
-                println!("\n{}", not_restarted(e.as_ref(), complete));
-                // After a refusal there is no restart to look for.
-                if !e.is::<Unfinished>() {
-                    report_restart_into(program);
-                }
-            }
+            Err(e) => println!("\n{}", self.not_restarted(e.as_ref(), complete)),
         }
+    }
+
+    /// What to say when the restart at the end failed with `e`, for
+    /// [`RustHelper::finish`].
+    fn not_restarted(&mut self, e: &(dyn std::error::Error + 'static), complete: &str) -> String {
+        wrapped(&if e.is::<Unfinished>() {
+            format!(
+                "The helper did not restart the calculator, but {complete}. It refuses to restart \
+                 because an earlier command did not finish all its blocks: the flash may hold a \
+                 half-written program.\n\
+                 If a `prime restore --rust` or `prime install --rust` was interrupted, run it \
+                 again now: the helper still runs. Otherwise press RESET on the calculator's back."
+            )
+        } else {
+            let next = self.leave();
+            format!("The restart at the end did not work ({e}), but {complete}.\n{next}")
+        })
+    }
+
+    /// What to do about the calculator when a command of `prime` is over and
+    /// the helper runs on: RESET starts the program in the flash, but not
+    /// while some command has left that half written.
+    pub fn leave(&mut self) -> &'static str {
+        match self.unfinished() {
+            Some(0) => PRESS_RESET,
+            Some(_) => NO_RESET,
+            None => LOOK_AT_SCREEN,
+        }
+    }
+
+    /// How many blocks are left to write, by what the helper says now
+    /// ([`Info::unfinished`]). `None`: it does not answer.
+    fn unfinished(&mut self) -> Option<u32> {
+        self.link.send(&Command::Info.encode()).ok()?;
+        let reply = self.link.receive(INFO_READ, 0, REPLY_TIMEOUT).ok()?;
+        let info = Info::decode(reply.get(HEADER_LEN..)?).ok()?;
+        Some(info.unfinished)
     }
 }
 
-/// What to say when the restart at the end failed, for
-/// [`RustHelper::finish`].
-fn not_restarted(e: &(dyn std::error::Error + 'static), complete: &str) -> String {
-    wrapped(&if e.is::<Unfinished>() {
-        format!(
-            "The helper did not restart the calculator, but {complete}. It refuses to restart \
-             because an earlier erase or write did not finish all its blocks: the flash may hold \
-             a half-written program.\n\
-             If a `prime restore --rust` or `prime install --rust` was interrupted, run it again \
-             now: the helper still runs. Otherwise press RESET on the calculator's back."
-        )
-    } else {
-        format!("The restart at the end did not work ({e}), but {complete}.")
-    })
+/// [`RustHelper::leave`]: nothing is left to write.
+const PRESS_RESET: &str = "\
+To leave it at that, press RESET on the calculator's back: it then starts the program in its \
+flash.";
+
+/// [`RustHelper::leave`]: blocks are left to write.
+const NO_RESET: &str = "\
+Don't press RESET yet: an earlier command stopped half way through its writing, so the program \
+in the flash may not start. Run that command again first.";
+
+/// [`RustHelper::leave`]: the helper did not say. Its screen does.
+const LOOK_AT_SCREEN: &str = "\
+If the calculator's screen says that blocks are left to write, run the command that stopped half \
+way again. Otherwise press RESET on its back: it then starts the program in its flash.";
+
+/// For the start of a command, when an earlier one left `blocks` to write.
+fn unfinished_note(blocks: u32) -> String {
+    wrapped(&format!(
+        "Note: an earlier command stopped half way through its writing, with {} left. The program \
+         in the flash may not start now, so don't press RESET. Run that command again, if this is \
+         not it: it writes what is still missing.",
+        plural(blocks as usize, "block")
+    ))
 }
 
 /// The last of `count` blocks from `first` on.
@@ -652,8 +708,8 @@ pub fn status_text(status: Status) -> String {
         Status::WriteProtect => "the write protection did not follow WP#: writing is off",
         Status::Reserved => "blocks 0-3 (the FCB) go one at a time, with the FCB flag only",
         Status::Unfinished => {
-            "an erase or write did not finish, so the flash may hold a half-written \
-             program: it does not restart"
+            "blocks are left to write, so the flash may hold a half-written program: \
+             it does not restart"
         }
         Status::Other(n) => return format!("status {n}"),
     };
@@ -714,8 +770,9 @@ fn other_version(version: u16, origin: &Origin) -> Advice {
         Origin::Running => format!(
             "a different helper runs on the calculator: it speaks protocol {version}, this\n\
              prime speaks {VERSION}. Nothing was read or written. Press RESET on the\n\
-             calculator's back, put it into recovery mode again, and run the same\n\
-             command: then prime starts its own helper."
+             calculator's back, put it into recovery mode again (with the tweezers, if\n\
+             Esc does not work), and run the same command: then prime starts its own\n\
+             helper."
         ),
         // Starting it again would not help.
         Origin::Started => format!(
@@ -787,8 +844,8 @@ fn other_build(build: &[u8; 8], expected: &[u8; 8], origin: &Origin) -> Advice {
             "a different helper runs on the calculator: it reports the build\n\
              {theirs}, but the one built into this prime is {ours}.\n\
              Nothing was read or written. Press RESET on the calculator's back, put it\n\
-             into recovery mode again, and run the same command: then prime starts its\n\
-             own helper."
+             into recovery mode again (with the tweezers, if Esc does not work), and run\n\
+             the same command: then prime starts its own helper."
         ),
     })
 }
@@ -988,9 +1045,10 @@ enum OnUsb<D> {
     Nothing,
 }
 
-/// Looks for a calculator on USB, for at most `timeout`. After the cable was
-/// out, a helper that runs on takes a moment to show up again. uuu, which
-/// waits for recovery mode only, would never see it.
+/// Looks for a calculator on USB, for at most `timeout`, and says what to do
+/// if none is there at once. After the cable was out, a helper that runs on
+/// takes a moment to show up again. uuu, which waits for recovery mode only,
+/// would never see it.
 fn look<D>(
     helper: impl Fn() -> Result<Option<D>>,
     modes: impl Fn() -> Vec<Mode>,
@@ -1013,7 +1071,7 @@ fn look<D>(
             return Ok(OnUsb::Nothing);
         }
         if !said {
-            println!("\nLooking for the calculator on USB ...");
+            println!("\n{}", nothing_yet());
             said = true;
         }
         thread::sleep(LOOK_AGAIN);
@@ -1021,7 +1079,8 @@ fn look<D>(
 }
 
 /// Start the helper on the calculator (needs recovery mode), or use the one
-/// that already runs there, and ask it what it found.
+/// that already runs there, and ask it what it found. Says what to do on the
+/// calculator, if anything.
 pub fn start() -> Result<RustHelper<UsbLink>> {
     let (device, origin) = match look(usb::find, uuu::connected, LOOK_TIMEOUT)? {
         OnUsb::RustHelper(device) => {
@@ -1053,6 +1112,9 @@ pub fn start() -> Result<RustHelper<UsbLink>> {
         helper.nand_status(),
         helper.soc_uid().as_deref().unwrap_or("unknown"),
     );
+    if helper.info.unfinished > 0 {
+        println!("\n{}", unfinished_note(helper.info.unfinished));
+    }
     Ok(helper)
 }
 
@@ -1071,7 +1133,10 @@ fn boot() -> Result<(DeviceInfo, Origin)> {
     if let Some(note) = usb::strangers_note() {
         println!("\n{note}");
     }
-    println!("\nStarting the Rust helper on the calculator ({from}) ...");
+    println!(
+        "\nStarting the Rust helper on the calculator ({from}) ...\n{}{IF_STUCK}",
+        uuu::sudo_note()
+    );
     uuu::run(&dir, &["SDP:", "boot", "-f", IMAGE_NAME])?;
     println!("Waiting for the helper on USB ...");
     let hint = if cfg!(target_os = "macos") {
@@ -1109,22 +1174,33 @@ fn helper_linux_runs() -> Box<dyn std::error::Error> {
 
 const HELPER_LINUX_RUNS: &str = "\
 the helper Linux runs on the calculator, not the Rust helper. Nothing was
-read or written. Press RESET on its back, put it into recovery mode again,
-and run the same command.";
+read or written. Press RESET on its back, put it into recovery mode again
+(with the tweezers, if Esc does not work), and run the same command.";
 
 /// What to do after a [`NandRefused`], but in test B (`main` adds it).
 pub const AFTER_NAND_REFUSED: &str =
     "Press RESET on the calculator's back: it then starts the program in its flash.";
 
-/// Nothing on USB: from here on, uuu waits.
+/// Nothing on USB yet. A helper that still runs may have blocks to write,
+/// and RESET would stop it: only without one is recovery mode the way on.
+fn nothing_yet() -> String {
+    format!(
+        "No calculator shows up on USB yet, waiting for one.\n\
+         If the Rust helper still runs on it (its screen says so), don't press RESET:\n\
+         check the USB cable. Otherwise:\n{}",
+        RECOVERY_STEPS.trim_end()
+    )
+}
+
+/// Nothing on USB for [`LOOK_TIMEOUT`]: from here on, uuu waits.
 const NOT_THERE: &str = "\
-No calculator shows up on USB. uuu now waits for one in recovery mode.
+Still no calculator on USB. From now on uuu waits for one in recovery mode.
 If the Rust helper still runs on the calculator (its screen says so), don't
 press RESET: press Ctrl-C here, check the USB cable, and run the same command
 again.";
 
-/// For the start of a command, like `session::IF_STUCK`.
-pub const IF_STUCK: &str = "\
+/// Before uuu runs, like `session::IF_STUCK`.
+const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.
 The Rust helper needs no sudo itself; on Linux it needs a udev rule
 (README.md, \"Backup with the Rust helper\").";
@@ -1146,11 +1222,12 @@ pub const SAME_COMMAND: &str = "\
 Run the same command again. If the helper no longer runs on the calculator
 (its screen says so), put the calculator into recovery mode first.";
 
-/// After an error: what to do next.
+/// After an error of a command that writes nothing: what to do next.
 pub const AFTER_ERROR: &str = "\
 If the Rust helper still runs on the calculator (its screen says so), the
 same command uses it again. Or press RESET on its back: the calculator then
-starts the program in its flash.";
+starts the program in its flash. But if the screen says that blocks are left
+to write, first run the command again that stopped half way.";
 
 /// A helper on a thread for the tests: the real command loop from
 /// `prime_protocol`, a NAND in memory, and a [`Transport`] to it.
@@ -1585,27 +1662,99 @@ mod tests {
         let found = super::look(|| Ok(None::<u32>), modes, some).unwrap();
         assert_eq!((found, looks.get()), (OnUsb::Recovery, 3));
         narrow(NOT_THERE);
+
+        // RESET only where no helper runs: it may have blocks to write.
+        let text = nothing_yet();
+        narrow(&text);
+        let running = text.find("still runs on it (its screen says so), don't press RESET");
+        let recovery = text.find("recovery mode (black screen):\n  - press RESET with");
+        assert!(running.is_some() && running < recovery, "{text}");
     }
 
     /// What a command says when all went well but the restart at its end.
     #[test]
     fn restart_at_the_end() {
-        let text = not_restarted(&Unfinished, "the copy is complete");
-        narrow(&text);
+        let (link, thread) = calculator(info(), Vec::new(), None);
+        let mut helper = connect(link).unwrap();
+        let mut say = |e: &(dyn std::error::Error + 'static), complete: &str| {
+            let text = helper.not_restarted(e, complete);
+            narrow(&text);
+            flat(&text)
+        };
         assert_eq!(
-            flat(&text),
+            say(&Unfinished, "the copy is complete"),
             "The helper did not restart the calculator, but the copy is complete. It refuses to \
-             restart because an earlier erase or write did not finish all its blocks: the flash \
-             may hold a half-written program. If a `prime restore --rust` or `prime install \
-             --rust` was interrupted, run it again now: the helper still runs. Otherwise press \
-             RESET on the calculator's back."
+             restart because an earlier command did not finish all its blocks: the flash may hold \
+             a half-written program. If a `prime restore --rust` or `prime install --rust` was \
+             interrupted, run it again now: the helper still runs. Otherwise press RESET on the \
+             calculator's back."
         );
         let e: Box<dyn std::error::Error> = "no answer".into();
-        let text = not_restarted(e.as_ref(), "nothing was written");
         assert_eq!(
-            text,
-            "The restart at the end did not work (no answer), but nothing was written."
+            say(e.as_ref(), "nothing was written"),
+            format!(
+                "The restart at the end did not work (no answer), but nothing was written. \
+                 {PRESS_RESET}"
+            )
         );
+
+        // An announcement alone changes nothing. Once its first block is
+        // erased, the others are left to write: no RESET. They are counted as
+        // they are now, not as they were when `prime` connected.
+        helper.announce(&[13, 14, 12]).unwrap();
+        assert_eq!(helper.leave(), PRESS_RESET);
+        helper.erase_blocks(13, 1).unwrap();
+        assert_eq!(helper.info.unfinished, 0);
+        assert_eq!(helper.leave(), NO_RESET);
+        assert!(helper.restart().unwrap_err().is::<Unfinished>());
+        let mut helper = connect(helper.link).unwrap();
+        assert_eq!(helper.info.unfinished, 2);
+        helper.erase_blocks(14, 1).unwrap();
+        assert_eq!(helper.leave(), NO_RESET);
+        helper.erase_blocks(12, 1).unwrap();
+        assert_eq!(helper.leave(), PRESS_RESET);
+
+        // The helper does not answer.
+        helper.link.unplug = Some(helper.link.transfers());
+        let e = helper.restart().unwrap_err();
+        assert_eq!(
+            flat(&helper.not_restarted(e.as_ref(), "the copy is complete")),
+            format!(
+                "The restart at the end did not work (restarting the calculator: sending the \
+                 command: the cable is out), but the copy is complete. {LOOK_AT_SCREEN}"
+            )
+        );
+        helper.link.plug_in();
+        helper.restart().unwrap();
+        assert_eq!(thread.join().unwrap(), Finish::Restart);
+
+        for text in [unfinished_note(1), unfinished_note(62)] {
+            narrow(&text);
+        }
+        assert!(flat(&unfinished_note(62)).contains("with 62 blocks left. The program"));
+    }
+
+    /// An answer to an announcement that no helper should give.
+    #[test]
+    fn wrong_answers_to_an_announcement() {
+        let refused = Header {
+            status: Status::OutOfRange,
+            length: 0,
+        };
+        for (answer, why) in [
+            (refused.encode().to_vec(), "not on its NAND"),
+            (header(RESULT_LEN), "answer does not fit"),
+            (b"hello".to_vec(), "not one from prime's helper"),
+        ] {
+            let replies = [info_reply(&info()), header(0), answer];
+            let mut helper = connect(Scripted::new(replies)).unwrap();
+            let e = helper.announce(&[13, 14, 12, 15]).unwrap_err().to_string();
+            assert!(e.starts_with("announcing blocks 12 to 12: "), "{e}");
+            assert!(e.contains(why), "{e}");
+            let sent = [(13, 2), (12, 1)]
+                .map(|(first, count)| Command::Announce { first, count }.encode().to_vec());
+            assert_eq!(helper.link.sent[1..], sent);
+        }
     }
 
     fn noise(len: usize, seed: u32) -> Vec<u8> {
@@ -1671,7 +1820,7 @@ mod tests {
     #[test]
     fn info_and_restart() {
         let (link, thread) = calculator(info(), physical(4), None);
-        let helper = connect(link).unwrap();
+        let mut helper = connect(link).unwrap();
         assert_eq!(helper.info, info());
         assert_eq!(
             helper.geometry,
@@ -1852,7 +2001,7 @@ mod tests {
         for build in [other, [0; 8]] {
             let (link, thread) = calculator(Info { build, ..info() }, Vec::new(), None);
             let custom = Origin::Custom("/tmp/helper.elf".to_owned());
-            let helper = RustHelper::connect(link, &custom).unwrap();
+            let mut helper = RustHelper::connect(link, &custom).unwrap();
             helper.restart().unwrap();
             assert_eq!(thread.join().unwrap(), Finish::Restart);
         }

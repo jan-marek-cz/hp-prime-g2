@@ -348,7 +348,8 @@ the two backups, it may have changed a few blocks.
   error. If something goes wrong, the screen says more than `prime` can.
 - **If it stops halfway:** the helper usually keeps running, and the same
   command uses it again, with no recovery mode needed. Or press RESET: the
-  calculator then starts the program in its flash.
+  calculator then starts the program in its flash. But don't if the screen says
+  that blocks are left to write (see "Writing with the Rust helper").
 - **Only the G2's flash chip:** in which order the helper Linux gives the bytes
   of a raw page depends on the chip: Linux picks its error correction by the
   chip's needs. `prime` knows that order only for the G2's Hynix H27U4G8F2DTR
@@ -461,13 +462,15 @@ prime restore --rust BACKUP
   from the backup, the restore writes nothing and says so. Then use `prime
   restore` without `--rust`, or leave those blocks as they are with
   `--skip 0-3`.
-- **`--only 12-13`** (only for `restore`) looks at no other blocks, and
-  **`--skip 20,30-31`** leaves blocks as they are.
+- **`--only 12-13`** (only for `restore`) writes no other blocks, and
+  **`--skip 20,30-31`** leaves blocks as they are. If that would leave a boot
+  program in pieces, the restore warns before it asks.
 - **If it stops halfway,** because the cable was pulled for example: don't press
-  RESET. The helper keeps running on the calculator's battery. Plug the cable
-  in again and run the same command: it compares first, and writes what still
-  differs. The helper doesn't restart the calculator while a block is
-  written only in part.
+  RESET. The helper keeps running on the calculator's battery, and its screen
+  says in red how many blocks are left to write. Plug the cable in again and
+  run the same command: it compares first, and writes what still differs. Until
+  then, the helper refuses to restart the calculator, whatever other command
+  of `prime` you run.
 - **If the calculator no longer starts:** recovery mode with the tweezers always
   works, since the boot ROM checks them before it reads the flash. Then
   restore the backup.
@@ -585,6 +588,7 @@ again: it writes the blocks that still differ.
 | The program freezes, and after 5 s the screen goes dark | A task ran too long without `.await`; the watchdog restarted the calculator into recovery mode. See the rules above |
 | Red screen | A panic. The message says where. RESET, or Shift and then On |
 | "Touchscreen: ..." | The touch chip did not answer; the framework tries again every second |
+| "... blocks left to write: don't press RESET" | `prime install --rust` or `prime restore --rust` stopped half way. Check the cable and run the same command again |
 
 The green LED goes on as soon as the program starts, before the screen.
 

@@ -22,8 +22,9 @@
 //! - once a block's erase has begun, USB can't stop it: the link is used
 //!   again only for the block's result; and while it is unlocked, it waits
 //!   for the computer only a few seconds at a time (rule 11);
-//! - no restart while an erase or write that changed the flash has left a
-//!   block of its unfinished (rule 13).
+//! - no restart while a block is unfinished: one that an erase or write may
+//!   have left half done, or that the computer announced for the same job
+//!   ([`Command::Announce`]) and has not written yet (rule 13).
 
 use crate::{
     BlockResult, COMMAND_LEN, Command, Crc32, FCB_BLOCKS, Geometry, HEADER_LEN, Header, INFO_LEN,
@@ -175,6 +176,9 @@ pub enum Event {
         count: u32,
         result: BlockResult,
     },
+    /// So many blocks are unfinished now (rule 13). Comes before the next
+    /// [`Event::Waiting`] when the number changed.
+    Unfinished(u32),
 }
 
 /// The screen (or nothing).
@@ -206,15 +210,17 @@ pub struct Buffers<'a> {
     /// How often each block was erased in this session: one byte per block
     /// of the NAND, all 0 at the start.
     pub erases: &'a mut [u8],
-    /// The blocks that an erase or write may have left half done, one per
-    /// block of the NAND, all false at the start: no [`Command::Restart`]
-    /// while one is set (rule 13).
+    /// The blocks that an erase or write may have left half done, and those
+    /// that the computer announced and has not written yet; one per block of
+    /// the NAND, all false at the start: no [`Command::Restart`] while one is
+    /// set, once something was erased (rule 13).
     pub unfinished: &'a mut [bool],
 }
 
 /// Answers commands. If `block`, `page`, `erases` or `unfinished` in
 /// `buffers` are too small for the NAND in `info`, every command about
-/// blocks is refused with [`Status::Internal`].
+/// blocks is refused with [`Status::Internal`]. [`Info::unfinished`] is
+/// counted anew for each answer; the one in `info` does not matter.
 pub async fn serve<L: Link, N: RawNand, U: Ui>(
     link: &mut L,
     nand: &mut N,
@@ -235,9 +241,19 @@ pub async fn serve<L: Link, N: RawNand, U: Ui>(
         unlocked: false,
         open: false,
         writes_off: false,
+        changed: false,
     };
     let mut received = [0u8; COMMAND_LEN + 1];
+    let mut shown = 0;
     loop {
+        let unfinished = server.unfinished();
+        if unfinished == 0 {
+            server.changed = false;
+        }
+        if unfinished != shown {
+            shown = unfinished;
+            server.ui.event(Event::Unfinished(unfinished));
+        }
         server.ui.event(Event::Waiting);
         let wait = server.wait();
         let length = server.link.receive(&mut received, wait).await;
@@ -273,6 +289,10 @@ struct Server<'a, L, N, U> {
     /// Status bit 7 did not follow WP# once: nothing is erased or written
     /// any more until the helper restarts (rule 1).
     writes_off: bool,
+    /// Something was erased since no block was unfinished. Until then, the
+    /// flash is as it was before the blocks were announced, and they don't
+    /// count.
+    changed: bool,
 }
 
 impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
@@ -285,13 +305,17 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
         match command {
             Command::Info => {
                 let wait = self.wait();
+                let info = Info {
+                    unfinished: self.unfinished(),
+                    ..*self.info
+                };
                 let reply = &mut self.buffers.reply[..REPLY_LEN];
                 let header = Header {
                     status: Status::Ok,
                     length: INFO_LEN as u32,
                 };
                 reply[..HEADER_LEN].copy_from_slice(&header.encode());
-                reply[HEADER_LEN..].copy_from_slice(&self.info.encode());
+                reply[HEADER_LEN..].copy_from_slice(&info.encode());
                 self.link.send(reply, wait).await?;
                 self.ui.event(Event::Info);
             }
@@ -310,7 +334,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
             }
             // Rule 13, kept here too: a restart could start a half-written
             // program, and then only the tweezers lead to recovery mode.
-            Command::Restart if self.buffers.unfinished.contains(&true) => {
+            Command::Restart if self.unfinished() > 0 => {
                 self.refuse(Status::Unfinished).await?;
             }
             Command::Restart => {
@@ -353,8 +377,25 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
                     Err(status) => self.refuse(status).await?,
                 }
             }
+            Command::Announce { first, count } => match self.check(first, count) {
+                Ok(()) => {
+                    let blocks = first as usize..(first + count) as usize;
+                    self.buffers.unfinished[blocks].fill(true);
+                    self.header(Status::Ok, 0).await?;
+                }
+                Err(status) => self.refuse(status).await?,
+            },
         }
         Ok(None)
+    }
+
+    /// How many blocks are unfinished (rule 13).
+    fn unfinished(&self) -> u32 {
+        if !self.changed {
+            return 0;
+        }
+        let unfinished = self.buffers.unfinished.iter();
+        unfinished.filter(|&&unfinished| unfinished).count() as u32
     }
 
     /// Whether the chip may be erased and written at all: it is set up, was
@@ -643,9 +684,11 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
         }
         *erases += 1;
         result.erases = *erases;
-        // From here on the flash changes: this block and the command's
-        // blocks after it are unfinished until each ends well (rule 13).
+        // From here on the flash changes: this block, the command's blocks
+        // after it, and the announced ones are unfinished until each ends
+        // well (rule 13).
         self.buffers.unfinished[block as usize..end as usize].fill(true);
+        self.changed = true;
         let done = match self.nand.erase_block(block).await {
             Ok(done) => done,
             Err(NandError(code)) => {

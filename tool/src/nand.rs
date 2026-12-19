@@ -392,6 +392,22 @@ impl Fcb {
         first / per_block..(first + pages).div_ceil(per_block)
     }
 
+    /// The blocks that the boot program with this first page (data, decoded)
+    /// needs: from where the boot table says on, as many as its header says,
+    /// at most what the boot table gives it. None: it is none that the boot
+    /// ROM could start.
+    pub fn program_blocks(
+        &self,
+        first_page: &[u8],
+        geometry: &Geometry,
+    ) -> Option<std::ops::Range<u32>> {
+        let per_block = geometry.pages_per_block();
+        let (first, most) = self.firmware[0];
+        let pages = boot_length(first_page)?.div_ceil(geometry.page_size as usize);
+        let pages = u32::try_from(pages).unwrap_or(most).clamp(1, most.max(1));
+        Some(first / per_block..(first + pages).div_ceil(per_block))
+    }
+
     /// Whether a boot program with this first page (data, decoded) is HP's:
     /// it fills exactly the pages the boot table gives it. None: it is none
     /// that the boot ROM could start.
@@ -931,6 +947,47 @@ mod tests {
         set_block(&mut other, 0, &shorter);
         let fcb = read(&other).unwrap().fcb;
         assert_eq!(fcb.is_hps(&page(&raw, 768), &G), Some(false));
+    }
+
+    /// The blocks that a boot program needs, by the length in its header.
+    #[test]
+    fn program_blocks() {
+        use super::testing::{FIRMWARE, program};
+        let fcb = Fcb {
+            firmware: FIRMWARE,
+            dbbt_page: 256,
+            layout: layout(),
+        };
+        let mut page = program(20, 1);
+        page.truncate(2048);
+        let mut needs = |bytes: u32| {
+            page[IVT_OFFSET + 0x24..][..4].copy_from_slice(&bytes.to_le_bytes());
+            fcb.program_blocks(&page, &G)
+        };
+        for (bytes, end) in [
+            (0, 13),
+            (1, 13),
+            (20 * 2048, 13),
+            (64 * 2048, 13),
+            (64 * 2048 + 1, 14),
+            (128 * 2048, 14),
+            (199 * 2048, 16),
+            (200 * 2048, 16),
+            // Not more than the boot table gives it.
+            (257 * 2048, 16),
+            (u32::MAX, 16),
+        ] {
+            assert_eq!(needs(bytes), Some(12..end), "{bytes}");
+        }
+        assert_eq!(fcb.program_blocks(&[0xFF; 2048], &G), None);
+        // HP's own, on the calculator.
+        let hp = Fcb {
+            firmware: [(768, 3918), (4736, 175)],
+            ..fcb
+        };
+        let first_page = &program(3918, 1)[..2048];
+        assert_eq!(hp.program_blocks(first_page, &G), Some(12..74));
+        assert_eq!(hp.is_hps(first_page, &G), Some(true));
     }
 
     #[test]
