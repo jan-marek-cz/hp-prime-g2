@@ -1,8 +1,7 @@
 //! The Rust helper: `prime`'s own program for the calculator (`../helper`),
-//! in place of the helper Linux. Reading, and erasing and writing a block,
-//! work on a real G2 (steps 1 and 2 of `PLAN.md`); `rust_write.rs` writes
-//! more than a block with it, for `prime install --rust` and `prime restore
-//! --rust`, which are being tested.
+//! in place of the helper Linux, for `prime backup --rust`, `prime install
+//! --rust` and `prime restore --rust` (steps 1 and 2 of `PLAN.md`). The
+//! last two write through `rust_write.rs`.
 //!
 //! `prime` starts it from RAM through recovery mode, the way `prime flash`
 //! starts a program. It then shows up on USB as a device of its own and
@@ -1219,8 +1218,9 @@ run the same command.";
 /// before it wrote anything. Not RESET: an earlier run may have left the
 /// flash half written, and the same command goes on from there.
 pub const SAME_COMMAND: &str = "\
-Run the same command again. If the helper no longer runs on the calculator
-(its screen says so), put the calculator into recovery mode first.";
+Check the USB cable, then run the same command again. If the helper no longer
+runs on the calculator (its screen says so), put the calculator into recovery
+mode first.";
 
 /// After an error of a command that writes nothing: what to do next.
 pub const AFTER_ERROR: &str = "\

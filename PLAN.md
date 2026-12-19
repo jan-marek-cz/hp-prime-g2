@@ -3,7 +3,7 @@
 This file says where `prime` stands and how to go on. It was written on
 2026-12-18, after step 1 worked on the calculator. It was updated on
 2026-12-19 after an independent check of the plan against the code, the
-datasheet and the backups.
+datasheet and the backups, and on 2026-12-20 after milestone 2c.
 
 Do the steps in order. Each one ends with a test on the real G2 before the
 next one starts. Anything that writes the NAND in a new way needs the project
@@ -62,14 +62,12 @@ whole NAND then read the same as before, bit for bit.
   (`tool/protocol/src/fake.rs`), and `prime write-test` against the same loop
   on a thread.
 
-**Milestone 2c is written: `prime install --rust` and `prime restore
---rust`** (2026-12-19). On the calculator, test B passed once more with the
-new helper, and so did the comparison of the whole NAND after it. Test C
-passed too: `prime install --rust hello`, and test D: `prime restore --rust`
-brought `flight` back, and the first half of test E: a comparison with the
-cable pulled in the middle. The second half, an interrupted write, was
-finished by the same command (2.7). Next: the backup and comparison at the
-end of test E.
+**Milestone 2c is done: `prime install --rust` and `prime restore --rust`
+work on the G2** (2026-12-19 and 20). With the new helper, test B passed once
+more, then tests C (`install --rust hello`), D (`restore --rust` brought
+`flight` back) and E (the cable pulled while reading and while writing: the
+same command finished the work). After all of them, the whole NAND was the
+same as before, bit for bit (2.7). Next, with the owner's go: 2d, blocks 0-3.
 - Both write through `tool/src/rust_write.rs`, which holds to the rules of
   2.1. Their tests run against the helper's own command loop and a model of
   the NAND, with the boot ROM's tables, HP's boot program, a small program
@@ -115,12 +113,13 @@ Earlier reviews:
   - `60` means WP# is wired, and the helper holds it low, as intended.
     `e0` would have meant that the pin does nothing on the G2.
   - **Result (2026-12-19, tests 0 and A): `60`.** WP# reaches the chip.
-- [ ] Try the error paths on the calculator, each with
+- [x] Unplug the cable in the middle of a read, plug it back in, and run the
+  command again. Done by test E (2.7), 2026-12-20, with
+  `prime restore --rust --dry-run`, which reads the same way as a backup.
+- [ ] Try the other error paths on the calculator, each with
   `prime backup --rust x.bin`:
   - Ctrl-C in the middle, then the same command again. It should reuse the
     helper that still runs ("The Rust helper already runs ...") and finish.
-  - Unplug the cable in the middle, plug it back in, and run the command
-    again.
   - Enter recovery mode with the tweezers. At the end, the calculator should
     land in recovery mode again, with a black screen. RESET then starts the
     program in flash. This is expected: after the tweezers, the boot mode stays
@@ -486,8 +485,8 @@ Each milestone ends with its tests on the calculator (2.7).
 - **2c:** `prime install --rust` and `prime restore --rust`, with the deny
   list, `--skip`, `--only`, and rules 6, 12 and 13. Tests C, D and E.
 
-  Status: written, tested on the computer, and reviewed (2026-12-19). On the
-  calculator, tests C and D passed (2026-12-19); E is next.
+  Status: done. Written, tested on the computer, and reviewed (2026-12-19);
+  tests C, D and E passed on the calculator (2026-12-19 and 20, see 2.7).
   - `prime restore --rust` leaves blocks 0-3 alone: if they differ from the
     backup, it writes nothing, unless `--skip 0-3` is given. That is 2d.
   - Left for a later protocol version: a `BlockResult` has a magic but no
@@ -772,7 +771,11 @@ while FW1 holds a framework program.
    the result of block 23. The helper finished that block: 10 of the 30 blocks
    were done, and it counted 20 left. The same command then wrote all 30 again
    and read them back, the same bit for bit. The calculator restarted, and
-   `flight` came up. Due now: the last comparison with `before.bin`.
+   `flight` came up.
+
+   **The whole NAND, 2026-12-20:** `prime backup --rust final.bin` (3 min 55 s,
+   2.4 MB/s), then `prime compare before.bin final.bin`: the same, bit for bit.
+   So tests B to E left nothing behind.
 6. **F: HP's boot program back** (2d, optional). Restore only blocks 12-13 from
    the 1116 backup (`--only 12-13`).
    - Check the blocks exactly before the restart.
@@ -849,11 +852,6 @@ while FW1 holds a framework program.
     helper's restart lands in recovery mode again.
   - Powering off through the PF1550, as `system::power_off` does, would let
     the On key start the program instead of RESET.
-- **Plainer words when the cable is pulled.** Test E showed "unknown (error
-  0xe00002ed)", macOS's "device not responding", and a note that SET_INTERFACE
-  did not work. `prime` should say that the calculator went away from USB, as
-  it does for `TransferError::Disconnected` (`transfer_error` in
-  `tool/src/usb.rs`), and leave out the note then.
 - **The macOS "allow accessory" dialog.**
   - It comes up for each new USB device.
   - If the dialog stays open long enough, the first run can time out. The
@@ -867,14 +865,13 @@ while FW1 holds a framework program.
   turn off, On to turn on.
   - `python` and then `flight` were installed on the calculator with
     `prime install`.
-  - `flight` is in FW1 now and probably started after the step-1 restarts, but
-    no results were recorded.
+  - `flight` is in FW1 now and runs (seen after tests D and E).
   - The other examples ran only in the simulation, or their test on the
     calculator was not recorded.
 - **Framework changes from step 1** (`src/exceptions.rs`, the `.dma` section,
-  the MMU mapping of the NAND's registers). The helper runs on them, so they
-  work. The `flight` in the flash was built before them, so run one example
-  once (`prime flash hello`) to be sure.
+  the MMU mapping of the NAND's registers). They work: the helper runs on
+  them, and so did `hello`, built from these sources and installed in test C.
+  The `flight` in the flash was built before them.
 
 ## Where things are
 

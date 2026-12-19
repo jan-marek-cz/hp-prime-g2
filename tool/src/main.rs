@@ -34,7 +34,7 @@ prime: back up and restore the HP Prime G2, and start programs on it
       Copy the whole NAND flash (HP firmware and your data) into FILE,
       hp-prime-backup-<date>.bin by default. Nothing is written to the
       calculator. --rust: with prime's own helper program instead of the
-      helper Linux. Being tested; check its backup with `prime compare`.
+      helper Linux: no download, and faster.
 
   prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]
                 [--rust [--only BLOCKS] [--skip BLOCKS]]
@@ -42,20 +42,19 @@ prime: back up and restore the HP Prime G2, and start programs on it
       includes the boot ROM's table in blocks 0-3. --dry-run only compares.
       --yes does not ask. --rewrite 0-3 writes those blocks even if they are
       the same. --rust: with prime's own helper, which does not write blocks
-      0-3 yet. Being tested. With it, --only 12-13 writes no other blocks,
-      and --skip leaves some as they are.
+      0-3 yet. With it, --only 12-13 writes no other blocks, and --skip
+      leaves some as they are.
 
   prime install [EXAMPLE | FILE] [--ask] [--rust]
       Put a program into the flash, in place of HP's boot program: after
       RESET the calculator starts it by itself. Make a backup first:
       `prime restore BACKUP` brings the HP system back. Writes without
-      asking; --ask asks first. --rust: with prime's own helper. Being
-      tested.
+      asking; --ask asks first. --rust: with prime's own helper.
 
   prime compare OLD NEW
       Compare two backup files block by block, allowing for the odd flipped
       bit of raw reads, and say whether they hold the same. Reads only the
-      two files. Being tested, like --rust.
+      two files.
 
   prime version
       Say which Rust helper this prime carries, and whether it may write
