@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_futures::yield_now;
 use embassy_time::{Duration, Instant, Timer};
-use prime_protocol::device::{Link, LinkError};
+use prime_protocol::device::{Link, LinkError, Wait};
 use prime_protocol::{EP_IN, EP_OUT};
 
 use crate::regs;
@@ -59,11 +59,13 @@ const SETUP_TRIES: usize = 16;
 /// after a whole packet, the transfer is over at the next short packet, or
 /// when no packet came for this long.
 const TRANSFER_GAP: Duration = Duration::from_millis(100);
-/// How long the transfer of one block of a write may take to arrive. The
-/// computer sends it right after the result of the block before, and gives
-/// up itself after 2 s (`SEND_TIMEOUT` in `tool/src/usb.rs`). After this the
-/// command ends, so that the helper locks again and Shift+On works again.
-const BLOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long the helper waits for the computer while it is unlocked for
+/// writing: for the command after the unlock, for a block of a write, and
+/// for the computer to take a result ([`Wait::Short`], `PLAN.md` rule 11).
+/// The computer does each right after the step before, and gives up itself
+/// sooner (2 s for a block, `SEND_TIMEOUT` in `tool/src/usb.rs`). After this
+/// the command ends, so that the helper locks again and Shift+On works again.
+const COMPUTER_WAIT: Duration = Duration::from_secs(10);
 
 /// There is one controller, so one `Usb`.
 static TAKEN: AtomicBool = AtomicBool::new(false);
@@ -773,7 +775,10 @@ impl Link for Usb {
     /// One transfer, cut to `buf.len()`. After a whole packet the transfer
     /// may go on: the packets after it are taken too, until it ends (see
     /// [`TRANSFER_GAP`]), so that its rest can't pass for the next command.
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
+    /// A [`Wait::Short`] ends after [`COMPUTER_WAIT`], whatever came until
+    /// then; the endpoint stays primed for the next command.
+    async fn receive(&mut self, buf: &mut [u8], wait: Wait) -> Result<usize, LinkError> {
+        let started = Instant::now();
         let mut kept = 0;
         // When the last packet came, if it was a whole one.
         let mut going_on: Option<Instant> = None;
@@ -798,6 +803,16 @@ impl Link for Usb {
                 }
                 None => {}
             }
+            if over(wait, started) {
+                show(
+                    Row::Error,
+                    format_args!(
+                        "USB: no command from the computer for {} s",
+                        COMPUTER_WAIT.as_secs()
+                    ),
+                );
+                return Err(LinkError::Failed);
+            }
             yield_now().await;
         }
     }
@@ -807,7 +822,7 @@ impl Link for Usb {
     /// with dTDs for exactly `buf.len()` bytes, and is idle again on return.
     /// A transfer that a short packet ends early returns its length; the
     /// dTDs after it are cancelled, so that they don't take the next one.
-    /// Waits at most [`BLOCK_WAIT`]. Its own failures are
+    /// Waits at most [`COMPUTER_WAIT`]. Its own failures are
     /// [`LinkError::Failed`], with the details on the screen.
     async fn receive_block(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
         if !queue::in_dma(buf) {
@@ -845,12 +860,12 @@ impl Link for Usb {
                 return Err(error);
             }
             match self.queue.bulk_out_done(&mut batch) {
-                None if started.elapsed() >= BLOCK_WAIT => {
+                None if over(Wait::Short, started) => {
                     show(
                         Row::Error,
                         format_args!(
                             "USB: no block from the computer for {} s",
-                            BLOCK_WAIT.as_secs()
+                            COMPUTER_WAIT.as_secs()
                         ),
                     );
                     self.cancel_out();
@@ -876,7 +891,9 @@ impl Link for Usb {
         }
     }
 
-    async fn send(&mut self, data: &[u8]) -> Result<(), LinkError> {
+    /// A [`Wait::Short`] ends after [`COMPUTER_WAIT`]: what the computer did
+    /// not take by then is cancelled.
+    async fn send(&mut self, data: &[u8], wait: Wait) -> Result<(), LinkError> {
         // The controller reads `data` by DMA, as it is; that needs memory
         // without a cache in between, like serve's buffer in `.dma`. (A
         // zero-length packet reads nothing.)
@@ -887,6 +904,7 @@ impl Link for Usb {
         self.poll();
         self.ready()?;
         let zlp = data.len().is_multiple_of(self.packet);
+        let started = Instant::now();
         let mut from = 0;
         loop {
             regs::write(ENDPTCOMPLETE, EP1_IN);
@@ -903,6 +921,17 @@ impl Link for Usb {
                     return Err(error);
                 }
                 match self.queue.bulk_in_done(&mut batch) {
+                    None if over(wait, started) => {
+                        show(
+                            Row::Error,
+                            format_args!(
+                                "USB: the computer took no answer for {} s",
+                                COMPUTER_WAIT.as_secs()
+                            ),
+                        );
+                        self.cancel_bulk();
+                        return Err(LinkError::Failed);
+                    }
                     None => yield_now().await,
                     Some(Ok(())) => break,
                     Some(Err(token)) => {
@@ -921,6 +950,11 @@ impl Link for Usb {
             from = batch.end;
         }
     }
+}
+
+/// Whether a wait for the computer since `started` has to end.
+fn over(wait: Wait, started: Instant) -> bool {
+    wait == Wait::Short && started.elapsed() >= COMPUTER_WAIT
 }
 
 fn failed(reason: &'static str) -> UsbError {

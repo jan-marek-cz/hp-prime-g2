@@ -20,7 +20,8 @@
 //! - every erase and program is read back exactly, and the whole block once
 //!   more at the end (rule 10);
 //! - once a block's erase has begun, USB can't stop it: the link is used
-//!   again only for the block's result (rule 11);
+//!   again only for the block's result; and while it is unlocked, it waits
+//!   for the computer only a few seconds at a time (rule 11);
 //! - no restart while an erase or write that changed the flash has left a
 //!   block of its unfinished (rule 13).
 
@@ -50,9 +51,22 @@ pub enum LinkError {
     /// The cable was pulled (or never plugged in).
     Disconnected,
     /// The transfer failed on the helper's side: the USB controller
-    /// reported an error, or a block of a write did not come in time. The
-    /// current command is over; the driver shows the details.
+    /// reported an error, or the computer took too long for a
+    /// [`Wait::Short`]. The current command is over; the driver shows the
+    /// details.
     Failed,
+}
+
+/// How long a [`Link`] call may wait for the computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// As long as it takes: the helper is locked, and the calculator can be
+    /// turned off.
+    Long,
+    /// The helper is unlocked, and Shift+On is off: the driver gives up after
+    /// a few seconds, with [`LinkError::Failed`], so that the helper locks
+    /// again (`PLAN.md` rule 11).
+    Short,
 }
 
 /// The USB connection to the computer.
@@ -61,7 +75,7 @@ pub trait Link {
     /// Waits for the next transfer from the computer on [`crate::EP_OUT`]
     /// and copies it to `buf`. Returns its length; a longer transfer is cut
     /// to `buf.len()`, and [`serve`] treats that as a bad command.
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<usize, LinkError>;
+    async fn receive(&mut self, buf: &mut [u8], wait: Wait) -> Result<usize, LinkError>;
 
     /// Waits for one block of a write on [`crate::EP_OUT`]: a transfer of
     /// `buf.len()` bytes ([`Geometry::write_chunk`]) that goes straight into
@@ -69,7 +83,7 @@ pub trait Link {
     /// is less if a short packet ended it early. The computer may send the
     /// block only from this call on: the driver must not let it (prime the
     /// endpoint for it) before, nor while the block is being written
-    /// (`PLAN.md` rule 8).
+    /// (`PLAN.md` rule 8). Always a [`Wait::Short`].
     async fn receive_block(&mut self, buf: &mut [u8]) -> Result<usize, LinkError>;
 
     /// Sends `data` on [`crate::EP_IN`] as one transfer that ends with a
@@ -77,7 +91,7 @@ pub trait Link {
     /// size), and returns when the computer has taken all of it. `data` is
     /// always inside [`Buffers::block`] or [`Buffers::reply`], so the driver
     /// can hand it to the USB controller's DMA as it is.
-    async fn send(&mut self, data: &[u8]) -> Result<(), LinkError>;
+    async fn send(&mut self, data: &[u8], wait: Wait) -> Result<(), LinkError>;
 }
 
 /// An error code of the NAND driver, not 0. The driver documents its codes;
@@ -147,8 +161,10 @@ pub enum Event {
     /// write. Until [`Event::Locked`], Shift+On must not turn the calculator
     /// off (`PLAN.md` rule 3).
     Unlocked,
-    /// The command after the unlock is over, or the link broke before it
-    /// came: nothing is erased or written until the next unlock.
+    /// Nothing is erased or written until the next unlock: the last block of
+    /// the command after the unlock is done (its result goes to the computer
+    /// only after this), the command ended some other way, or it did not
+    /// come.
     Locked,
     /// A block of [`Command::CheckBlocks`], [`Command::EraseBlocks`] or
     /// [`Command::WriteBlocks`] (`first..first + count`) is done, and
@@ -217,12 +233,14 @@ pub async fn serve<L: Link, N: RawNand, U: Ui>(
         info,
         buffers,
         unlocked: false,
+        open: false,
         writes_off: false,
     };
     let mut received = [0u8; COMMAND_LEN + 1];
     loop {
         server.ui.event(Event::Waiting);
-        let length = server.link.receive(&mut received).await;
+        let wait = server.wait();
+        let length = server.link.receive(&mut received, wait).await;
         // An unlock covers the one command after it, and only if the link
         // held until then (rule 2).
         let armed = core::mem::take(&mut server.unlocked);
@@ -230,8 +248,8 @@ pub async fn serve<L: Link, N: RawNand, U: Ui>(
             Ok(length) => server.command(&received[..length], armed).await,
             Err(_) => Ok(None),
         };
-        if armed && !server.unlocked {
-            server.ui.event(Event::Locked);
+        if !server.unlocked {
+            server.lock();
         }
         match result {
             Ok(Some(finish)) => return finish,
@@ -249,6 +267,9 @@ struct Server<'a, L, N, U> {
     buffers: Buffers<'a>,
     /// The next command may erase or write.
     unlocked: bool,
+    /// [`Event::Unlocked`] was shown, and no [`Event::Locked`] since: the
+    /// calculator can't be turned off.
+    open: bool,
     /// Status bit 7 did not follow WP# once: nothing is erased or written
     /// any more until the helper restarts (rule 1).
     writes_off: bool,
@@ -263,6 +284,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
         };
         match command {
             Command::Info => {
+                let wait = self.wait();
                 let reply = &mut self.buffers.reply[..REPLY_LEN];
                 let header = Header {
                     status: Status::Ok,
@@ -270,7 +292,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
                 };
                 reply[..HEADER_LEN].copy_from_slice(&header.encode());
                 reply[HEADER_LEN..].copy_from_slice(&self.info.encode());
-                self.link.send(reply).await?;
+                self.link.send(reply, wait).await?;
                 self.ui.event(Event::Info);
             }
             Command::ReadBlocks { first, count } => {
@@ -300,6 +322,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
                 if soc_uid == self.info.soc_uid() && self.may_write() {
                     self.header(Status::Ok, 0).await?;
                     self.unlocked = true;
+                    self.open = true;
                     self.ui.event(Event::Unlocked);
                 } else {
                     self.refuse(Status::Locked).await?;
@@ -396,10 +419,23 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
         Ok(())
     }
 
+    /// How long to wait for the computer now (rule 11).
+    fn wait(&self) -> Wait {
+        if self.open { Wait::Short } else { Wait::Long }
+    }
+
+    /// The unlock is over: the calculator can be turned off again.
+    fn lock(&mut self) {
+        if core::mem::take(&mut self.open) {
+            self.ui.event(Event::Locked);
+        }
+    }
+
     async fn header(&mut self, status: Status, length: u32) -> Result<(), LinkError> {
+        let wait = self.wait();
         let reply = &mut self.buffers.reply[..HEADER_LEN];
         reply.copy_from_slice(&Header { status, length }.encode());
-        self.link.send(reply).await
+        self.link.send(reply, wait).await
     }
 
     async fn refuse(&mut self, status: Status) -> Result<(), LinkError> {
@@ -410,6 +446,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
     async fn read_blocks(&mut self, first: u32, count: u32) -> Result<(), LinkError> {
         let geometry = self.info.geometry;
         let (raw_page, raw_block) = (geometry.raw_page(), geometry.raw_block());
+        let wait = self.wait();
         let buffer = &mut self.buffers.block[..geometry.chunk()];
         for block in first..first + count {
             // The buffer still holds the block before, one that was just
@@ -440,7 +477,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
                 crc: crc.finish(),
             };
             buffer[raw_block..].copy_from_slice(&trailer.encode());
-            self.link.send(buffer).await?;
+            self.link.send(buffer, wait).await?;
             if status != 0 {
                 self.ui.event(Event::ReadError { block, status });
             }
@@ -468,12 +505,17 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
         }
     }
 
+    /// Shows the result for a block of the command on `first..first +
+    /// count`, and sends it. `over`: it is the command's last one. Then no
+    /// NAND work is left, and the helper is locked before the computer takes
+    /// the result (rule 11).
     async fn send_result(
         &mut self,
         kind: Kind,
         first: u32,
         count: u32,
         result: BlockResult,
+        over: bool,
     ) -> Result<(), LinkError> {
         self.ui.event(Event::Block {
             kind,
@@ -481,15 +523,21 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
             count,
             result,
         });
+        if over {
+            self.lock();
+        }
+        let wait = self.wait();
         let reply = &mut self.buffers.reply[..RESULT_LEN];
         reply.copy_from_slice(&result.encode());
-        self.link.send(reply).await
+        self.link.send(reply, wait).await
     }
 
     async fn check_blocks(&mut self, first: u32, count: u32) -> Result<(), LinkError> {
-        for block in first..first + count {
+        let end = first + count;
+        for block in first..end {
             let result = self.marks(block).await;
-            self.send_result(Kind::Check, first, count, result).await?;
+            self.send_result(Kind::Check, first, count, result, block + 1 == end)
+                .await?;
         }
         Ok(())
     }
@@ -501,8 +549,10 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
             if result.status == Status::Ok && self.erase(&mut result, end).await {
                 self.buffers.unfinished[block as usize] = false;
             }
-            self.send_result(Kind::Erase, first, count, result).await?;
-            if result.status != Status::Ok {
+            let over = result.status != Status::Ok || block + 1 == end;
+            self.send_result(Kind::Erase, first, count, result, over)
+                .await?;
+            if over {
                 break;
             }
         }
@@ -526,8 +576,10 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
             if result.status == Status::Ok {
                 self.buffers.unfinished[block as usize] = false;
             }
-            self.send_result(Kind::Write, first, count, result).await?;
-            if result.status != Status::Ok {
+            let over = result.status != Status::Ok || block + 1 == end;
+            self.send_result(Kind::Write, first, count, result, over)
+                .await?;
+            if over {
                 break;
             }
         }
@@ -562,13 +614,17 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
         result
     }
 
-    /// Whether all pages of `block` read 0xFF.
-    async fn erased(&mut self, block: u32) -> bool {
+    /// Whether all pages of the block of `result` read 0xFF. If not,
+    /// `result` says which page does not, and, if it could not be read, the
+    /// driver's error code.
+    async fn erased(&mut self, result: &mut BlockResult) -> bool {
         let geometry = self.info.geometry;
         for n in 0..geometry.pages_per_block {
             let page = &mut self.buffers.page[..geometry.raw_page()];
-            let at = block * geometry.pages_per_block + n;
-            if reads_back(self.nand, at, page, None).await.is_err() {
+            let at = result.block * geometry.pages_per_block + n;
+            if let Err(code) = reads_back(self.nand, at, page, None).await {
+                result.page = Some(n as u16);
+                result.error = code;
                 return false;
             }
         }
@@ -604,16 +660,9 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
             result.status = status;
             return false;
         }
-        let geometry = self.info.geometry;
-        for n in 0..geometry.pages_per_block {
-            let page = &mut self.buffers.page[..geometry.raw_page()];
-            let at = block * geometry.pages_per_block + n;
-            if let Err(code) = reads_back(self.nand, at, page, None).await {
-                result.status = Status::VerifyFailed;
-                result.page = Some(n as u16);
-                result.error = code;
-                return false;
-            }
+        if !self.erased(result).await {
+            result.status = Status::VerifyFailed;
+            return false;
         }
         true
     }
@@ -637,7 +686,7 @@ impl<L: Link, N: RawNand, U: Ui> Server<'_, L, N, U> {
             let hp_fcb = result.bits == RESULT_FCB && result.marks[1] == 0xFF;
             if hp_fcb {
                 result.status = Status::Ok;
-            } else if result.status == Status::Ok && !self.erased(block).await {
+            } else if result.status == Status::Ok && !self.erased(&mut result).await {
                 // Neither an FCB nor erased: nothing this helper knows.
                 result.status = Status::Reserved;
             }

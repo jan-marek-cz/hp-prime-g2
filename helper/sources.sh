@@ -9,6 +9,8 @@
 # folders whose names start with a dot (.DS_Store), and the image and its
 # record (helper/prime-helper.imx*).
 set -e
+# A CDPATH could take the cd below to another folder of the same name.
+unset CDPATH
 cd "$(dirname "$0")/.."
 
 sources=".cargo/config.toml Cargo.lock Cargo.toml build.rs helper macros memory.x

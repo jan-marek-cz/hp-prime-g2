@@ -266,9 +266,10 @@ impl Header {
     }
 }
 
-/// A backup file: its header, and access to its blocks.
-pub struct Backup {
-    file: File,
+/// A backup file: its header, and access to its blocks. `F` is the file, or
+/// in the tests a copy in memory.
+pub struct Backup<F = File> {
+    file: F,
     pub header: Header,
 }
 
@@ -284,6 +285,14 @@ impl Backup {
             return Err(format!("{} is incomplete or too long", path.display()).into());
         }
         Ok(Backup { file, header })
+    }
+}
+
+impl<F: Read + Seek> Backup<F> {
+    /// The backup in `file`, which has this header.
+    #[cfg(test)]
+    pub fn new(file: F, header: Header) -> Backup<F> {
+        Backup { file, header }
     }
 
     /// Compare the data with the SHA-256 in the header.
@@ -400,6 +409,19 @@ pub fn plan_runs(blocks: &[u32], erased: impl Fn(u32) -> bool) -> Vec<Run> {
     runs
 }
 
+/// Blocks as runs of consecutive ones, in the order given: first and count,
+/// at most `max` blocks each.
+pub fn consecutive(blocks: &[u32], max: u32) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &block in blocks {
+        match runs.last_mut() {
+            Some((first, count)) if *first + *count == block && *count < max => *count += 1,
+            _ => runs.push((block, 1)),
+        }
+    }
+    runs
+}
+
 /// Read a list of blocks like "0-3, 7": sorted, without repeats.
 pub fn parse_block_list(text: &str) -> Result<Vec<u32>> {
     let mut blocks = Vec::new();
@@ -501,6 +523,20 @@ mod tests {
         assert!(parse_block_list("3-1").is_err());
         assert!(parse_block_list("x").is_err());
         assert_eq!(block_list(&parse_block_list("0-3,5").unwrap()), "0-3, 5");
+    }
+
+    #[test]
+    fn runs_of_blocks() {
+        assert_eq!(
+            consecutive(&[0, 1, 2, 3, 1215, 1664, 1665, 4095], u32::MAX),
+            [(0, 4), (1215, 1), (1664, 2), (4095, 1)]
+        );
+        // At most 3 in a run, and in the order given.
+        assert_eq!(
+            consecutive(&[13, 14, 15, 16, 20, 12], 3),
+            [(13, 3), (16, 1), (20, 1), (12, 1)]
+        );
+        assert_eq!(consecutive(&[], 3), []);
     }
 
     #[test]

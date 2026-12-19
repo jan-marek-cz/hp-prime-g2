@@ -6,9 +6,9 @@
 //! view to [`assemble`], which writes the file.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -17,7 +17,7 @@ use crate::format::{Geometry, HEADER_SIZE, Header, linux_bad};
 use crate::helper::DESCRIPTION;
 use crate::rust_helper::{self, RustHelper, Transport};
 use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart};
-use crate::util::{hex, mib, now};
+use crate::util::{Meter, duration, hex, mib, now, rate};
 use crate::uuu::{self, Script};
 
 const USAGE: &str = "usage: prime backup [FILE] [--rust]";
@@ -142,11 +142,7 @@ fn with_rust_helper(file: &Path, created: String) -> Result<()> {
         duration(started.elapsed()),
         rate(geometry.raw_size(), started.elapsed())
     );
-    // The copy is complete; a failed restart only means pressing RESET.
-    if let Err(e) = helper.restart() {
-        println!("\nThe restart at the end did not work ({e}); the copy is complete.");
-    }
-    report_restart();
+    helper.finish("the HP system", "the copy is complete");
     Ok(())
 }
 
@@ -182,7 +178,7 @@ pub fn copy<T: Transport>(
     let geometry = helper.geometry;
     let soc_uid = helper.soc_uid();
     let notes = helper.notes();
-    let mut meter = Progress::new(geometry, progress);
+    let mut meter = Meter::new(geometry.blocks, geometry.raw_block(), progress);
     let blocks = (0..geometry.blocks)
         .step_by(per_command as usize)
         .map(|first| {
@@ -269,73 +265,6 @@ fn write_file(path: &Path, fill: impl FnOnce(&mut File) -> Result<Summary>) -> R
     let summary = fill(&mut out)?;
     out.sync_all()?;
     Ok(summary)
-}
-
-/// "1234 of 4096 blocks, 12.3 MB/s", on one line that is written over on a
-/// terminal, now and then on a line of its own in a log.
-struct Progress {
-    geometry: Geometry,
-    show: bool,
-    terminal: bool,
-    done: u32,
-    start: Instant,
-    shown: Option<Instant>,
-}
-
-impl Progress {
-    fn new(geometry: Geometry, show: bool) -> Progress {
-        Progress {
-            geometry,
-            show,
-            terminal: io::stdout().is_terminal(),
-            done: 0,
-            start: Instant::now(),
-            shown: None,
-        }
-    }
-
-    fn block(&mut self) {
-        self.done += 1;
-        let every = Duration::from_millis(if self.terminal { 250 } else { 10_000 });
-        let due = self.shown.is_none_or(|t| t.elapsed() >= every);
-        if self.show && (due || self.done == self.geometry.blocks) {
-            let bytes = self.done as u64 * self.geometry.raw_block() as u64;
-            let line = format!(
-                "  {} of {} blocks, {:.1} MB/s",
-                self.done,
-                self.geometry.blocks,
-                rate(bytes, self.start.elapsed())
-            );
-            if self.terminal {
-                print!("\r{line} ");
-                let _ = io::stdout().flush();
-            } else {
-                println!("{line}");
-            }
-            self.shown = Some(Instant::now());
-        }
-    }
-
-    fn finish(&self) {
-        if self.show && self.terminal && self.shown.is_some() {
-            println!();
-        }
-    }
-}
-
-/// Megabytes (10^6 bytes) per second.
-fn rate(bytes: u64, time: Duration) -> f64 {
-    bytes as f64 / time.as_secs_f64().max(1e-3) / 1e6
-}
-
-/// "2 min 13 s"
-fn duration(time: Duration) -> String {
-    let seconds = time.as_secs();
-    if seconds < 60 {
-        format!("{seconds} s")
-    } else {
-        format!("{} min {} s", seconds / 60, seconds % 60)
-    }
 }
 
 #[cfg(test)]

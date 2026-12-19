@@ -54,26 +54,38 @@ from RAM, the same way `prime flash` starts a program.
 **Step 2, milestones 2a and 2b: done; tests 0, A and B passed on the
 calculator** (2026-12-19). Test B was the first erase and write without
 Linux: block 2400 was written, read back exactly and erased again, and the
-whole NAND then read the same as before, bit for bit. Next: milestone 2c
-(2.2), `install` and `restore` through the Rust helper, with tests C, D and
-E.
+whole NAND then read the same as before, bit for bit.
 - The helper erases and writes (protocol version 4). WP# goes high only for
   each erase or program.
 - `prime write-test` (hidden) drives tests A and B.
 - Tests on the computer: the helper's command loop against a fake NAND
   (`tool/protocol/src/fake.rs`), and `prime write-test` against the same loop
   on a thread.
-- Four independent reviews (2026-12-19) found nothing that could damage
-  the NAND. What they did find is fixed: rules 4, 9, 10, 13 and 15 below say
-  how, and so do 2.4, 2.5 and 2.7. Still open: the waits in rule 11. The
-  third review's findings changed only tests and `prime`'s side: the
-  helper image stayed the same, byte for byte. After the fourth, the helper
-  reports its build ID (protocol 4), so that `prime` uses only the helper
-  it carries; `tool/install.sh` installs `prime`, built from nothing; and
-  any refusal of test B's block stops the tests. The fifth review, of the
-  helper's side too, found nothing that could damage the NAND either. Its
-  small findings changed only `prime`'s side, its tests and these notes
-  (test B's advice, the install's checks): the helper image stayed the
+
+**Milestone 2c is written: `prime install --rust` and `prime restore
+--rust`** (2026-12-19). It is tested on the computer, not yet on the
+calculator. Next: test B once more, because the helper changed, then tests
+C, D and E (2.7).
+- Both write through `tool/src/rust_write.rs`, which holds to the rules of
+  2.1. Their tests run against the helper's own command loop and a model of
+  the NAND, with the boot ROM's tables, HP's boot program, a small program
+  and bad blocks in it. In two of them the cable is pulled before each USB
+  transfer in turn: the same command then always finishes the work.
+- The helper's image is a new one: its waits got a time limit (rule 11). The
+  machine code of its NAND driver is the same as in the image that passed
+  test B, apart from the addresses.
+
+Earlier reviews:
+- Four independent reviews (2026-12-19) found nothing that could damage the
+  NAND. What they did find is fixed: rules 4, 9, 10, 13 and 15 below say how,
+  and so do 2.4, 2.5 and 2.7. The third review's findings changed only tests
+  and `prime`'s side: the helper image stayed the same, byte for byte. After
+  the fourth, the helper reports its build ID (protocol 4), so that `prime`
+  uses only the helper it carries; `tool/install.sh` installs `prime`, built
+  from nothing; and any refusal of test B's block stops the tests. The fifth
+  review, of the helper's side too, found nothing that could damage the NAND
+  either. Its small findings changed only `prime`'s side, its tests and these
+  notes (test B's advice, the install's checks): the helper image stayed the
   same.
 
 ## Step 1b: loose ends of step 1 (read-only)
@@ -182,13 +194,19 @@ against a second one. Write only with a charged battery or with USB power.
      counts as marked too, and never passes on the 0xFF that the block before
      left in the buffer (found by the review of 2026-12-19, test
      `lazy_reads_of_marks`).
-   - **`prime` keeps a deny list:**
+   - **`prime` keeps a deny list** (`Plan::new` in
+     `tool/src/restore/rust.rs`):
      - blocks marked in the backup (`format::linux_bad`; raw offset 2048 is
        physical byte 2048);
-     - blocks in the DBBT;
+     - blocks in the DBBT: in any of its four copies (`nand::Tables`), the
+       calculator's or the backup's;
      - blocks marked now.
-   - **A block marked in the backup but not now** is reported as "mark lost".
-     Marking it again is a separate step that needs the owner's go.
+
+     The restore names each such block that differs, with the reason, and
+     leaves it alone, also if `--rewrite` asks for it. `install` refuses to
+     write if one is where the program goes.
+   - **A block marked in the backup but not now** is reported: its mark was
+     lost. Marking it again is a separate step that needs the owner's go.
    - **With `--other-calculator`,** marked blocks and blocks 4-7 are never
      written.
    - **Test the rule before any erase**, with a check-only command: blocks 0-3
@@ -221,10 +239,14 @@ against a second one. Write only with a charged battery or with USB power.
      (`MAX_ERASES`) and refuses more. `prime write-test` checks the count
      before it writes: test B erases its block twice.
    - **Retries:** `prime` retries a failed block at most once, with a fresh
-     erase and a full rewrite.
-   - **The DBBT is not updated.** Restoring blocks 4-7 is refused if the
-     current DBBT lists blocks that the backup's DBBT doesn't.
-   - **Blocks marked now but not in the backup** are listed.
+     erase and a full rewrite. A block failed if the helper says so, or if
+     the computer's own read back differs in any bit. After that second try,
+     or when a fourth block of one run needs one, it stops.
+   - **No second try** where it would be wrong: a block that is marked bad
+     after all, and write protection that doesn't follow WP# (rule 1).
+   - **The DBBT is not updated.** Blocks 4-7 stay as they are if the current
+     DBBT lists blocks that the backup's DBBT doesn't.
+   - **Blocks marked now but not in the backup** are listed, if they differ.
 
 **C. Programming**
 
@@ -319,13 +341,14 @@ against a second one. Write only with a charged battery or with USB power.
     helper finishes the program and the check, whatever USB does.
     - No NAND work runs in a `select` against USB events.
     - The result is kept, the helper locks again, and the screen shows it.
-    - **Open (for 2c):** two waits of the helper have no time limit: for the
-      command after an `Unlock`, and for the computer to take a result. If
-      `prime` is killed right then, the helper stays unlocked, and Shift+On
-      stays off, until RESET or the next `prime` run (which resets the
-      connection first). No NAND work runs meanwhile, and the screen's bottom
-      line says that Shift+On is off. Bound both waits, and lock as soon as
-      the last block's NAND work is done.
+    - **No long wait while unlocked.** The helper waits at most 10 s
+      (`COMPUTER_WAIT` in `helper/src/usb.rs`) for the command after an
+      `Unlock`, for a block's data, and for the computer to take a result.
+      Then it locks, and Shift+On works again. So a `prime` that was killed
+      can't leave it unlocked. It also locks before it sends the last result
+      of a command, as soon as the last block's NAND work is done (tests
+      `short_waits_while_unlocked`, `one_block_at_a_time`). While it is
+      locked, it waits for the next command without a limit.
 12. **A block with no result is unknown.** `prime` treats a block whose result
     it did not get as unknown.
     - The next run starts with a full comparison, then erases and rewrites
@@ -338,6 +361,11 @@ against a second one. Write only with a charged battery or with USB power.
     - `prime` leaves the helper running and says to run the same command
       again.
     - `Restart` comes only after every block is checked.
+    - **The order of the blocks** keeps a program in FW1 that can start, for
+      as long as possible. `install` writes the block where the program
+      starts last, and so does a restore of HP's boot program: until then, a
+      small program that was there still starts, and with it Esc at the
+      start. A restore of a small program writes its blocks first, in order.
     - **The helper holds to it too,** block by block: it refuses `Restart`
       (status Unfinished) while a block is unfinished. At the first erase of
       an erase or write command, that block and all the command's blocks
@@ -345,7 +373,9 @@ against a second one. Write only with a charged battery or with USB power.
       erase or write of it ends well, in that command or a later one. So a
       half-written FW1 block keeps the helper from restarting, whatever else
       ends well in between, and so does a write that stopped between two
-      blocks (test `unfinished_blocks`).
+      blocks (test `unfinished_blocks`). `prime` then says that the flash may
+      hold a half-written program, and to run the interrupted command again
+      (`rust_helper::Unfinished`).
 14. **Power:** write only with a charged battery or with USB power.
 
 **F. The helper image**
@@ -385,7 +415,9 @@ against a second one. Write only with a charged battery or with USB power.
     - **`prime` matches its sources when it writes.** `build.rs` hands `prime`
       the hash of everything it is built from (the helper's sources, its
       own, how it is built and installed, the image and its record). Before
-      test B, `prime` computes it again in the repository it was built from,
+      test B, `install --rust` and `restore --rust`
+      (`rust_helper::check_build`), `prime` computes it again in the
+      repository it was built from,
       and checks the record: it refuses, before anything happens on the
       calculator, if the sources changed since it was built (then
       `sh tool/install.sh`), or the image does not match them (then
@@ -397,14 +429,12 @@ against a second one. Write only with a charged battery or with USB power.
       variable is set but cargo builds elsewhere (a `build.build-dir` in a
       cargo config: `tool/install.sh` sets `CARGO_BUILD_BUILD_DIR` to its
       folder). `prime version` tells the same without a calculator, and,
-      like test B before it starts, names the repository whose sources it
+      like the commands that write, names the repository whose sources it
       checked. Tests `build_hashed_alike`, `checked_build` and
-      `version_texts`. `install --rust` and `restore --rust` must do the
-      same (2c).
-    - **`CDPATH`.** `tool/install.sh` unsets it, so that its `cd` can't go to
-      another folder of the same name. `helper/build.sh` and
-      `helper/sources.sh` should too; that waits for the next change of the
-      helper, since editing them changes the helper's build ID.
+      `version_texts`.
+    - **`CDPATH`.** `tool/install.sh`, `helper/build.sh` and
+      `helper/sources.sh` unset it, so that their `cd` can't go to another
+      folder of the same name.
 
 ### 2.2 Milestones
 
@@ -421,31 +451,20 @@ Each milestone ends with its tests on the calculator (2.7).
   Tests A (check only, nothing written) and B (one empty block).
 
   Status: done. Tests 0, A and B passed on the calculator, 2026-12-19 (2.7).
-- **2c:** `prime install --rust` and `prime restore --rust`, with:
-  - the transport trait;
-  - the deny list;
-  - `--skip` and `--only`;
-  - rules 6, 12 and 13.
+- **2c:** `prime install --rust` and `prime restore --rust`, with the deny
+  list, `--skip`, `--only`, and rules 6, 12 and 13. Tests C, D and E.
 
-  Tests C, D and E. Also:
-  - After a refused `Restart` (Unfinished), `backup --rust` prints "Press
-    RESET on its back for the HP firmware": for 2c that has to say that the
-    flash may hold a half-written block, and to run the same command.
-  - The test link's helper thread (`rust_helper::testing`) takes the epoch
-    when it dequeues a transfer, so a reply to a command sent before a reset
-    can land in the new epoch. The real helper drops such replies. Fix it
-    before the tests of lost transfers that 2c needs.
-  - `install --rust` and `restore --rust` call `rust_helper::check_build`
-    before they start the helper (rule 15).
-  - A `BlockResult` has a magic but no CRC: a bit flipped on the way could
-    turn its status into another one. USB's own CRC makes that unlikely, and
-    the exact read backs catch a wrong Ok, but a later protocol version
-    could add a CRC.
-  - The screen's const assert of the refusal texts' width lists the block
-    statuses by hand; make it exhaustive like `known_commands_only`.
+  Status: written, and tested on the computer (2026-12-19). Not yet run on
+  the calculator.
+  - `prime restore --rust` leaves blocks 0-3 alone: if they differ from the
+    backup, it writes nothing, unless `--skip 0-3` is given. That is 2d.
+  - Left for a later protocol version: a `BlockResult` has a magic but no
+    CRC, so a bit flipped on the way could turn its status into another one.
+    USB's own CRC makes that unlikely, and the exact read backs catch a
+    wrong Ok.
 - **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
-  and G. Also: `erased()` on the FCB path drops the NAND driver's code of a
-  failed read (Reserved with error 0); pass it on, as the other checks do.
+  and G. The helper's side is done and tested on the computer; `prime` has
+  to send the flag, with its own checks of rule 5.
 
 ### 2.3 NAND driver (`helper/src/nand/`)
 
@@ -469,11 +488,11 @@ Each milestone ends with its tests on the calculator (2.7).
   point straight into that buffer, cut the way IN transfers are cut today
   (`usb/chain.rs`). Do this only when block data is expected (rule 8).
 - **Tests:** test the cutting in `tool/helper-tests`.
-- **A limit:** the helper waits at most 10 s for a block's transfer. Then the
-  command ends and the helper locks again, so that Shift+On works again. The
-  helper's own failures there (this limit, a transfer error) end the command
-  as `LinkError::Failed`, shown as "transfer failed", not as a reset by the
-  computer. The other waits: rule 11.
+- **A limit:** while it is unlocked, the helper waits at most 10 s for the
+  computer (rule 11). Then the command ends and the helper locks again, so
+  that Shift+On works again. The helper's own failures there (this limit, a
+  transfer error) end the command as `LinkError::Failed`, shown as "transfer
+  failed", not as a reset by the computer.
 
 ### 2.5 Protocol (`tool/protocol`), version 2, now 4
 
@@ -532,19 +551,28 @@ Each milestone ends with its tests on the calculator (2.7).
 
 ### 2.6 The computer's side (`tool/src`)
 
-- **Checks that come from the Linux session today:**
-  - install refuses blocks in Linux's own bad-block list (from its messages);
-  - restore compares the geometry and the chip ID with the backup.
-
-  The trait in front of "read these blocks" and "write these blocks" must also
-  supply the geometry and the chip ID; the Rust helper's `Info` has both.
-  Linux's bad-block list is replaced by the mark check (`format::linux_bad`),
-  which finds the same 8 blocks on this G2, plus the DBBT.
-- **New options:** the deny list (rule 4), `--skip BLOCKS` (rule 6), and
-  `--only BLOCKS` for restore, to write back only some blocks (for example
-  HP's start, blocks 12-13).
-- **Chip order:** before sending, turn the Linux raw view into chip order with
-  `nand::LINUX.physical_from_raw`.
+- **`install`** reads and checks the same things in both ways (`plan` in
+  `install.rs`, over the trait `Flash`): the boot table, the DBBT, HP's spare
+  boot program, and what is there now. Linux's own list of bad blocks, from
+  its messages, is replaced by the mark check (`format::linux_bad`), which
+  finds the same 8 blocks on this G2, plus the DBBT.
+- **`restore`** has the Rust helper's way in a file of its own,
+  `restore/rust.rs`. It compares the geometry and the chip ID with the
+  backup like the Linux way (`compare_calculators`).
+- **New options of `restore`,** only with `--rust`: `--skip BLOCKS` (rule 6),
+  and `--only BLOCKS`, to write back only some blocks (for example HP's
+  start, blocks 12-13). With `--only`, blocks 0-7 are still read and
+  compared, for the boot ROM's tables, but not written.
+- **After `--dry-run`** the helper keeps running, so that the restore after it
+  needs no recovery mode.
+- **A helper that comes back:** before `prime` starts uuu, which waits for
+  recovery mode only, it looks for a calculator on USB for up to 10 s
+  (`rust_helper::look`). So the same command may be run right after the
+  cable is plugged in again.
+- **Writing** (`rust_write.rs`): up to 16 blocks a command, each read back by
+  the computer and compared in every bit. Before sending, each page is
+  turned from Linux's raw view into chip order
+  (`nand::LINUX.physical_from_raw`).
 - **No U-Boot.** FCB blocks are written with the flag (milestone 2d).
 - **`Restart` only after every block is checked** (rule 13). The helper clears
   the boot override itself (`system::restart_into_flash`).
@@ -575,6 +603,11 @@ while FW1 holds a framework program.
    (NAND status 0xe0 while unlocked, no failure); the pattern read back bit
    for bit, then every byte read 0xFF. `prime compare before.bin after.bin`
    found the whole NAND the same as before the test, bit for bit.
+   - **After each change of the helper's image, do this test again,** before
+     any of the tests below: the same command, and the backup and `prime
+     compare` after it. Its block is empty, so nothing is lost if the new
+     image is wrong. Due now: the image of milestone 2c has new time limits
+     (rule 11).
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
      only with a `prime` that `tool/install.sh` built from the sources as
@@ -643,20 +676,30 @@ while FW1 holds a framework program.
        in this run" and to run the same command again (recovery mode first
        if the helper no longer runs), without RESET as a way out.
 3. **C: install** (2c). `prime install --rust hello`.
-   - It must report 1 block written.
-   - Its own exact read-back of block 12 must match what install computed.
+   - It must report 1 block written, block 12, and that it read back the
+     same, bit for bit.
    - hello must start.
 
    Comparing with a Linux-way `prime install hello` afterwards proves nothing.
    That install would find hello already there and write nothing.
 4. **D: restore** (2c). `prime restore --rust before.bin --dry-run`, then the
-   same without `--dry-run`.
+   same without `--dry-run`. The helper keeps running in between.
+   - Both must name block 12 as the only one to write.
    - The program that was in block 12 in `before.bin` (`flight`) must start.
    - A new backup must be the same as `before.bin`, bit for bit.
-5. **E: interrupted on purpose** (2c). Pull the cable during a restore of a
-   few blocks, then run the same command again.
-   - It must finish.
-   - A new backup must be the same as the target, bit for bit.
+5. **E: interrupted on purpose** (2c). Blocks 14-43 hold a part of HP's boot
+   program that `flight` doesn't need, so it starts whatever happens to them.
+   - **Reading first:** start `prime restore --rust before.bin --dry-run`,
+     pull the cable in the middle of the comparison, plug it in again, and
+     run the same command. It must find the helper that still runs, and
+     finish. If it doesn't, stop: the helper can't come back on USB, and that
+     has to be repaired before the next step.
+   - **Then writing:** `prime restore --rust before.bin --only 14-43
+     --rewrite 14-43` writes these 30 blocks again, although they are the
+     same. Pull the cable two or three seconds after the answer "yes", plug
+     it in again, and run the same command. It must finish, and the
+     calculator must restart.
+   - A new backup must be the same as `before.bin`, bit for bit.
 6. **F: HP's boot program back** (2d, optional). Restore only blocks 12-13 from
    the 1116 backup (`--only 12-13`).
    - Check the blocks exactly before the restart.
@@ -761,10 +804,10 @@ while FW1 holds a framework program.
 |---|---|
 | The helper | `helper/src/main.rs`, `usb.rs` and `usb/`, `nand/`, `screen.rs` |
 | Shared protocol | `tool/protocol/src/lib.rs` (the messages), `device.rs` (the helper's command loop), `fake.rs` (the fake NAND for the tests) |
-| Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs`, `write_test.rs` (tests A and B) |
-| The Linux way (to replace) | `tool/src/session.rs`, `helper.rs`, `uuu.rs`, `install.rs`, `restore.rs`, `tool/mem32/` |
-| Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
-| Building the helper | `sh helper/build.sh`, then `sh tool/install.sh` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; the helper reports the hash's start as its build ID; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before test B that `tool/install.sh` built it from the sources as they are; `prime version` tells the same) |
+| Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs`, `rust_write.rs` (writing, for `install` and `restore`), `restore/rust.rs`, `install.rs` (both ways), `write_test.rs` (tests A and B) |
+| The Linux way (to replace) | `tool/src/session.rs`, `helper.rs`, `uuu.rs`, `restore.rs`, its part of `install.rs`, `tool/mem32/` |
+| Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT; a small model NAND for the tests), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
+| Building the helper | `sh helper/build.sh`, then `sh tool/install.sh` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; the helper reports the hash's start as its build ID; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before it writes that `tool/install.sh` built it from the sources as they are; `prime version` tells the same) |
 | Tests | `cd tool && cargo test --workspace` (prime, protocol, helper-tests) |
 | Research notes from step 1 | `docs/research/`: local working notes, kept out of git (USB bring-up, NAND/GPMI, USB on the computer, integration) |
 | Hynix datasheet | H27U4G8F2DTR, Rev 1.4: §3.2 page order, §3.15 RESET, §4.3 WP#, §8.2-8.3 bad blocks, Table 27 NOP = 4, Table 28 tRST |

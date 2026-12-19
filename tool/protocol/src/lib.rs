@@ -295,7 +295,7 @@ impl Status {
         }
     }
 
-    pub fn from_u32(n: u32) -> Status {
+    pub const fn from_u32(n: u32) -> Status {
         match n {
             0 => Status::Ok,
             1 => Status::BadCommand,

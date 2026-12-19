@@ -1,7 +1,8 @@
 //! The Rust helper: `prime`'s own program for the calculator (`../helper`),
-//! in place of the helper Linux. Reading works on a real G2 (step 1 of
-//! `PLAN.md`); erasing and writing (step 2) are being tested, so far only
-//! with `prime write-test`.
+//! in place of the helper Linux. Reading, and erasing and writing a block,
+//! work on a real G2 (steps 1 and 2 of `PLAN.md`); `rust_write.rs` writes
+//! more than a block with it, for `prime install --rust` and `prime restore
+//! --rust`, which are being tested.
 //!
 //! `prime` starts it from RAM through recovery mode, the way `prime flash`
 //! starts a program. It then shows up on USB as a device of its own and
@@ -17,12 +18,14 @@ use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use nusb::DeviceInfo;
 use prime_protocol::{
     BlockResult, Command, Geometry as NandGeometry, HEADER_LEN, Header, INFO_LEN, Info, PID,
-    RESULT_LEN, Status, Trailer, VERSION, VID, WRITE_FCB, WriteTrailer, build_id, crc32,
+    RESULT_LEN, RESULT_UNREADABLE, Status, Trailer, VERSION, VID, WRITE_FCB, WriteTrailer,
+    build_id, crc32,
 };
 
 use crate::Result;
@@ -30,8 +33,10 @@ use crate::flash;
 use crate::format::Geometry;
 use crate::helper::work_dir;
 use crate::nand::LINUX;
+use crate::session::report_restart_into;
 use crate::tree;
 use crate::usb::{self, UsbLink};
+use crate::util::{times, wrapped};
 use crate::uuu::{self, Mode};
 
 /// The helper's boot image, built by `helper/build.sh` and kept with the
@@ -45,6 +50,9 @@ const IMAGE_NAME: &str = "prime-helper.imx";
 /// the record is not about this image.
 pub const HELPER_BUILD: [u8; 8] = build_id(Some(env!("PRIME_HELPER_BUILD")));
 
+/// How long to look for a calculator before uuu waits for one.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(10);
+const LOOK_AGAIN: Duration = Duration::from_millis(300);
 /// From `uuu SDP: boot` until the helper is on USB. It sets up the screen
 /// and the NAND first, about a second.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -141,6 +149,20 @@ impl std::fmt::Display for ReadFailed {
 }
 
 impl std::error::Error for ReadFailed {}
+
+/// The helper refused to restart the calculator ([`Status::Unfinished`]): an
+/// erase or write, of this `prime` or an earlier one, did not finish all its
+/// blocks, so the flash may hold a half-written program (`PLAN.md` rule 13).
+#[derive(Debug)]
+pub struct Unfinished;
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&status_text(Status::Unfinished))
+    }
+}
+
+impl std::error::Error for Unfinished {}
 
 /// Where the helper that answers comes from: which one `prime` expects, and
 /// the advice when it is another.
@@ -376,6 +398,18 @@ impl<T: Transport> RustHelper<T> {
         raw
     }
 
+    /// A block in Linux's raw view, as backups hold it, in the order its
+    /// bytes are on the chip: what [`RustHelper::write_blocks`] takes.
+    pub fn chip_order(&self, raw: &[u8]) -> Vec<u8> {
+        let g = self.info.geometry;
+        let page_size = g.page_size as usize;
+        let mut pages = Vec::with_capacity(raw.len());
+        for page in raw.chunks(g.raw_page()) {
+            pages.extend(LINUX.physical_from_raw(page, page_size));
+        }
+        pages
+    }
+
     /// The bad-block marks of `count` blocks from `first` on, as the helper
     /// checks them before it erases a block. Writes nothing.
     pub fn check_blocks(&mut self, first: u32, count: u32) -> Result<Vec<BlockResult>> {
@@ -527,7 +561,9 @@ impl<T: Transport> RustHelper<T> {
     }
 
     /// Have the helper restart the calculator, so that the program in the
-    /// flash starts (normally the HP system). It answers first.
+    /// flash starts (normally the HP system). It answers first. It refuses
+    /// while an erase or write has not finished all its blocks:
+    /// [`Unfinished`].
     pub fn restart(mut self) -> Result<()> {
         let what = "restarting the calculator";
         self.link
@@ -537,9 +573,45 @@ impl<T: Transport> RustHelper<T> {
             .link
             .receive(read_size(HEADER_LEN), 0, REPLY_TIMEOUT)
             .map_err(|e| format!("{what}: {e}"))?;
+        if Header::decode(&reply).is_ok_and(|header| header.status == Status::Unfinished) {
+            return Err(Unfinished.into());
+        }
         reply_header(&reply, what)?;
         Ok(())
     }
+
+    /// The end of a command that did what it should: restart the calculator
+    /// and say what it does then. `program` starts from the flash,
+    /// `complete` says what was done: a restart that fails does not change
+    /// that.
+    pub fn finish(self, program: &str, complete: &str) {
+        match self.restart() {
+            Ok(()) => report_restart_into(program),
+            Err(e) => {
+                println!("\n{}", not_restarted(e.as_ref(), complete));
+                // After a refusal there is no restart to look for.
+                if !e.is::<Unfinished>() {
+                    report_restart_into(program);
+                }
+            }
+        }
+    }
+}
+
+/// What to say when the restart at the end failed, for
+/// [`RustHelper::finish`].
+fn not_restarted(e: &(dyn std::error::Error + 'static), complete: &str) -> String {
+    wrapped(&if e.is::<Unfinished>() {
+        format!(
+            "The helper did not restart the calculator, but {complete}. It refuses to restart \
+             because an earlier erase or write did not finish all its blocks: the flash may hold \
+             a half-written program.\n\
+             If a `prime restore --rust` or `prime install --rust` was interrupted, run it again \
+             now: the helper still runs. Otherwise press RESET on the calculator's back."
+        )
+    } else {
+        format!("The restart at the end did not work ({e}), but {complete}.")
+    })
 }
 
 /// The last of `count` blocks from `first` on.
@@ -586,6 +658,36 @@ pub fn status_text(status: Status) -> String {
         Status::Other(n) => return format!("status {n}"),
     };
     text.to_owned()
+}
+
+/// A block that failed, in words: what the helper says, and the details it
+/// gives.
+pub fn failure(result: &BlockResult) -> String {
+    let mut details = Vec::new();
+    if let Some(page) = result.page {
+        details.push(format!("page {page}"));
+    }
+    // The chip's status wherever it was asked, 0x00 too.
+    let asked = matches!(
+        result.status,
+        Status::EraseFailed | Status::ProgramFailed | Status::VerifyFailed | Status::WriteProtect
+    );
+    if asked || result.nand_status != 0 {
+        details.push(format!("NAND status {:#04x}", result.nand_status));
+    }
+    if result.error != 0 {
+        details.push(format!("the helper's NAND error {}", result.error));
+    }
+    details.push(format!(
+        "erased {} since the helper started",
+        times(result.erases)
+    ));
+    let what = if result.status == Status::MarkedBad && result.bits & RESULT_UNREADABLE != 0 {
+        "page 0 or 1 could not be read for the bad-block mark".to_owned()
+    } else {
+        status_text(result.status)
+    };
+    format!("{what} ({})", details.join(", "))
 }
 
 /// See [`RustHelper::nand_status`].
@@ -875,11 +977,54 @@ fn check_build_at(prime: &Build) -> Result<()> {
     Err(Advice(format!("{why}\nNothing was done on the calculator.")).into())
 }
 
+/// What runs on the calculator, as far as USB shows it.
+#[derive(Debug, PartialEq, Eq)]
+enum OnUsb<D> {
+    /// The Rust helper, since an earlier command.
+    RustHelper(D),
+    HelperLinux,
+    /// The boot ROM, in recovery mode.
+    Recovery,
+    Nothing,
+}
+
+/// Looks for a calculator on USB, for at most `timeout`. After the cable was
+/// out, a helper that runs on takes a moment to show up again. uuu, which
+/// waits for recovery mode only, would never see it.
+fn look<D>(
+    helper: impl Fn() -> Result<Option<D>>,
+    modes: impl Fn() -> Vec<Mode>,
+    timeout: Duration,
+) -> Result<OnUsb<D>> {
+    let start = Instant::now();
+    let mut said = false;
+    loop {
+        if let Some(device) = helper()? {
+            return Ok(OnUsb::RustHelper(device));
+        }
+        let modes = modes();
+        if modes.contains(&Mode::Helper) {
+            return Ok(OnUsb::HelperLinux);
+        }
+        if modes.contains(&Mode::Recovery) {
+            return Ok(OnUsb::Recovery);
+        }
+        if start.elapsed() >= timeout {
+            return Ok(OnUsb::Nothing);
+        }
+        if !said {
+            println!("\nLooking for the calculator on USB ...");
+            said = true;
+        }
+        thread::sleep(LOOK_AGAIN);
+    }
+}
+
 /// Start the helper on the calculator (needs recovery mode), or use the one
 /// that already runs there, and ask it what it found.
 pub fn start() -> Result<RustHelper<UsbLink>> {
-    let (device, origin) = match usb::find()? {
-        Some(device) => {
+    let (device, origin) = match look(usb::find, uuu::connected, LOOK_TIMEOUT)? {
+        OnUsb::RustHelper(device) => {
             println!("\nThe Rust helper already runs on the calculator, using it ...");
             let origin = match custom_image() {
                 Some(path) => Origin::Custom(Path::new(&path).display().to_string()),
@@ -887,10 +1032,12 @@ pub fn start() -> Result<RustHelper<UsbLink>> {
             };
             (device, origin)
         }
-        None if uuu::connected().contains(&Mode::Helper) => {
-            return Err(helper_linux_runs());
+        OnUsb::HelperLinux => return Err(helper_linux_runs()),
+        OnUsb::Recovery => boot()?,
+        OnUsb::Nothing => {
+            println!("\n{NOT_THERE}");
+            boot()?
         }
-        None => boot()?,
     };
     let helper = RustHelper::connect(usb::open(&device)?, &origin)?;
     let g = helper.info.geometry;
@@ -969,6 +1116,13 @@ and run the same command.";
 pub const AFTER_NAND_REFUSED: &str =
     "Press RESET on the calculator's back: it then starts the program in its flash.";
 
+/// Nothing on USB: from here on, uuu waits.
+const NOT_THERE: &str = "\
+No calculator shows up on USB. uuu now waits for one in recovery mode.
+If the Rust helper still runs on the calculator (its screen says so), don't
+press RESET: press Ctrl-C here, check the USB cable, and run the same command
+again.";
+
 /// For the start of a command, like `session::IF_STUCK`.
 pub const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.
@@ -984,6 +1138,13 @@ follow WP#. Nothing was written, and it stays so until the helper starts
 again. If an earlier message said to stop the tests, stop here. Otherwise
 press RESET on the calculator's back, put it into recovery mode again, and
 run the same command.";
+
+/// What to do after an error of the connection, for a command that writes,
+/// before it wrote anything. Not RESET: an earlier run may have left the
+/// flash half written, and the same command goes on from there.
+pub const SAME_COMMAND: &str = "\
+Run the same command again. If the helper no longer runs on the calculator
+(its screen says so), put the calculator into recovery mode first.";
 
 /// After an error: what to do next.
 pub const AFTER_ERROR: &str = "\
@@ -1003,22 +1164,40 @@ pub mod testing {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use prime_protocol::Info;
     use prime_protocol::device::{
-        Buffers, Done, Event, Finish, Link, LinkError, NandError, RawNand, Ui, serve,
+        Buffers, Done, Event, Finish, Link, LinkError, NandError, RawNand, Ui, Wait, serve,
     };
     use prime_protocol::fake::FakeChip;
+    use prime_protocol::{Info, VERSION};
 
-    use super::Transport;
+    use super::{HELPER_BUILD, Transport};
     use crate::Result;
 
-    enum ToHelper {
-        Command(Vec<u8>),
-        Reset,
+    /// What the helper of this `prime` reports on a Prime G2, where the
+    /// NAND's status was as in test A.
+    pub fn g2_info() -> Info {
+        Info {
+            version: VERSION,
+            nand_id: [0xad, 0xdc, 0x90, 0x95, 0x56, 0, 0, 0],
+            geometry: FakeChip::new().geometry,
+            nand_status: 0x60,
+            ocotp_cfg0: 0x89AB_CDEF,
+            ocotp_cfg1: 0x0123_4567,
+            build: HELPER_BUILD,
+            ..Info::default()
+        }
     }
 
-    /// The computer's end. A reset counts up `epoch`; what the helper sent
-    /// for an earlier epoch is dropped, as the helper flushes its endpoint.
+    enum ToHelper {
+        /// A transfer, and the epoch the computer sent it in.
+        Transfer(u64, Vec<u8>),
+        Reset,
+        Unplugged,
+    }
+
+    /// The computer's end. A reset counts up `epoch`; what the helper sends
+    /// in answer to a transfer of an earlier epoch is dropped, as the helper
+    /// flushes its endpoint. So does pulling the cable.
     pub struct TestLink {
         to_helper: Sender<ToHelper>,
         from_helper: Receiver<(u64, Vec<u8>)>,
@@ -1029,13 +1208,70 @@ pub mod testing {
         /// Lose the last byte of this transfer from the helper (counted the
         /// same way).
         pub cut: Option<usize>,
+        /// Flip a bit in this transfer to the helper (counted from 0).
+        pub damage_sent: Option<usize>,
+        /// Pull the cable just before this transfer, in either direction
+        /// (counted from 0 in both together): it is lost, and so is every
+        /// one after it until [`TestLink::plug_in`].
+        pub unplug: Option<usize>,
         received: usize,
+        sent: usize,
+        transfers: usize,
+        unplugged: bool,
+    }
+
+    impl TestLink {
+        /// Transfers so far, in both directions together.
+        pub fn transfers(&self) -> usize {
+            self.transfers
+        }
+
+        /// Transfers to the helper so far.
+        pub fn sent(&self) -> usize {
+            self.sent
+        }
+
+        /// Whether the cable is out.
+        pub fn unplugged(&self) -> bool {
+            self.unplugged
+        }
+
+        pub fn plug_in(&mut self) {
+            self.unplugged = false;
+        }
+
+        /// Counts a transfer. An error if the cable is out by now.
+        fn count(&mut self) -> Result<()> {
+            if self.unplug == Some(self.transfers) {
+                self.unplug = None;
+                self.unplugged = true;
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+                let _ = self.to_helper.send(ToHelper::Unplugged);
+            }
+            self.transfers += 1;
+            self.connected()
+        }
+
+        fn connected(&self) -> Result<()> {
+            if self.unplugged {
+                return Err("the cable is out".into());
+            }
+            Ok(())
+        }
     }
 
     impl Transport for TestLink {
         fn send(&mut self, data: &[u8]) -> Result<()> {
+            self.count()?;
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            let mut data = data.to_vec();
+            if self.damage_sent == Some(self.sent) {
+                let at = data.len() / 3;
+                data[at] ^= 0x10;
+            }
+            self.sent += 1;
             self.to_helper
-                .send(ToHelper::Command(data.to_vec()))
+                .send(ToHelper::Transfer(epoch, data))
                 .map_err(|_| "the helper is gone".into())
         }
 
@@ -1044,6 +1280,7 @@ pub mod testing {
                 max > 0 && max.is_multiple_of(512),
                 "not whole packets: {max}"
             );
+            self.count()?;
             loop {
                 let (epoch, mut data) = self
                     .from_helper
@@ -1070,10 +1307,27 @@ pub mod testing {
         }
 
         fn reset(&mut self) -> Result<()> {
+            self.connected()?;
             self.epoch.fetch_add(1, Ordering::SeqCst);
             self.to_helper
                 .send(ToHelper::Reset)
                 .map_err(|_| "the helper is gone".into())
+        }
+    }
+
+    /// So that a test can end a session and connect again over the same link,
+    /// as the next `prime` does with a helper that still runs.
+    impl<T: Transport> Transport for &mut T {
+        fn send(&mut self, data: &[u8]) -> Result<()> {
+            (**self).send(data)
+        }
+
+        fn receive(&mut self, max: usize, ahead: usize, timeout: Duration) -> Result<Vec<u8>> {
+            (**self).receive(max, ahead, timeout)
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            (**self).reset()
         }
     }
 
@@ -1082,12 +1336,17 @@ pub mod testing {
         from_computer: Receiver<ToHelper>,
         to_computer: SyncSender<(u64, Vec<u8>)>,
         epoch: Arc<AtomicU64>,
-        /// The epoch the current command came in.
+        /// The epoch the computer sent the last transfer in: the answers
+        /// belong to it, also if the computer has reset the connection since.
         current: u64,
     }
 
     impl Link for HelperLink {
-        async fn receive(&mut self, buf: &mut [u8]) -> std::result::Result<usize, LinkError> {
+        async fn receive(
+            &mut self,
+            buf: &mut [u8],
+            _: Wait,
+        ) -> std::result::Result<usize, LinkError> {
             self.next(buf)
         }
 
@@ -1095,7 +1354,7 @@ pub mod testing {
             self.next(buf)
         }
 
-        async fn send(&mut self, data: &[u8]) -> std::result::Result<(), LinkError> {
+        async fn send(&mut self, data: &[u8], _: Wait) -> std::result::Result<(), LinkError> {
             if self.epoch.load(Ordering::SeqCst) != self.current {
                 return Err(LinkError::Reset);
             }
@@ -1109,13 +1368,14 @@ pub mod testing {
         /// The next transfer from the computer.
         fn next(&mut self, buf: &mut [u8]) -> std::result::Result<usize, LinkError> {
             match self.from_computer.recv() {
-                Ok(ToHelper::Command(data)) => {
-                    self.current = self.epoch.load(Ordering::SeqCst);
+                Ok(ToHelper::Transfer(epoch, data)) => {
+                    self.current = epoch;
                     let n = data.len().min(buf.len());
                     buf[..n].copy_from_slice(&data[..n]);
                     Ok(n)
                 }
                 Ok(ToHelper::Reset) => Err(LinkError::Reset),
+                Ok(ToHelper::Unplugged) => Err(LinkError::Disconnected),
                 // The test is over: wait here until the process ends.
                 Err(_) => loop {
                     thread::park();
@@ -1234,7 +1494,12 @@ pub mod testing {
             epoch,
             damage: None,
             cut: None,
+            damage_sent: None,
+            unplug: None,
             received: 0,
+            sent: 0,
+            transfers: 0,
+            unplugged: false,
         };
         (link, thread, chip)
     }
@@ -1289,6 +1554,59 @@ mod tests {
     use super::testing::{Scripted, calculator};
     use super::*;
     use crate::usb::PRODUCT;
+    use crate::util::testing::{flat, narrow, narrow_error};
+
+    /// What is on USB before a command, also if it shows up only after a
+    /// moment.
+    #[test]
+    fn looking() {
+        use std::cell::Cell;
+        let (none, some) = (vec![], Duration::from_secs(60));
+        let look = |helper: Option<u32>, modes: &[Mode], timeout| {
+            look(|| Ok(helper), || modes.to_vec(), timeout).unwrap()
+        };
+        assert_eq!(look(Some(7), &none, some), OnUsb::RustHelper(7));
+        assert_eq!(look(Some(7), &[Mode::Recovery], some), OnUsb::RustHelper(7));
+        assert_eq!(look(None, &[Mode::Helper], some), OnUsb::HelperLinux);
+        assert_eq!(look(None, &[Mode::Recovery], some), OnUsb::Recovery);
+        assert_eq!(look(None, &none, Duration::ZERO), OnUsb::Nothing);
+
+        // The third time it is there.
+        let looks = Cell::new(0);
+        let third = || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        let helper = || Ok(third().then_some(7));
+        let found = super::look(helper, Vec::new, some).unwrap();
+        assert_eq!((found, looks.get()), (OnUsb::RustHelper(7), 3));
+        looks.set(0);
+        let modes = || Vec::from_iter(third().then_some(Mode::Recovery));
+        let found = super::look(|| Ok(None::<u32>), modes, some).unwrap();
+        assert_eq!((found, looks.get()), (OnUsb::Recovery, 3));
+        narrow(NOT_THERE);
+    }
+
+    /// What a command says when all went well but the restart at its end.
+    #[test]
+    fn restart_at_the_end() {
+        let text = not_restarted(&Unfinished, "the copy is complete");
+        narrow(&text);
+        assert_eq!(
+            flat(&text),
+            "The helper did not restart the calculator, but the copy is complete. It refuses to \
+             restart because an earlier erase or write did not finish all its blocks: the flash \
+             may hold a half-written program. If a `prime restore --rust` or `prime install \
+             --rust` was interrupted, run it again now: the helper still runs. Otherwise press \
+             RESET on the calculator's back."
+        );
+        let e: Box<dyn std::error::Error> = "no answer".into();
+        let text = not_restarted(e.as_ref(), "nothing was written");
+        assert_eq!(
+            text,
+            "The restart at the end did not work (no answer), but nothing was written."
+        );
+    }
 
     fn noise(len: usize, seed: u32) -> Vec<u8> {
         let mut x = seed;
@@ -1446,16 +1764,8 @@ mod tests {
     /// is [`Advice`]. No line of it is wider than a terminal.
     fn refusal(info: Info, origin: Origin) -> (String, bool) {
         let e = refused(info, origin);
-        narrow(&e.to_string());
+        narrow_error(&e.to_string());
         (e.to_string(), e.is::<Advice>())
-    }
-
-    /// No line wider than a terminal of 80 columns, after "Error: " on the
-    /// first.
-    fn narrow(text: &str) {
-        for line in format!("Error: {text}").lines() {
-            assert!(line.chars().count() <= 80, "{line}\n{text}");
-        }
     }
 
     #[test]
@@ -1569,7 +1879,7 @@ mod tests {
                     e.contains("Nothing was read or written. Press RESET"),
                     "{e}"
                 );
-                narrow(&e);
+                narrow_error(&e);
             }
             assert!(build_refusal(&build, &[0; 8], &custom).is_none());
         }
@@ -1701,7 +2011,7 @@ mod tests {
         let text = e.to_string();
         assert!(text.ends_with("Nothing was read or written."), "{text}");
         assert!(!text.contains("RESET"), "{text}");
-        narrow(&text);
+        narrow_error(&text);
         for command in ["backup --rust", "write-test 1-3 --check-only"] {
             let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
             let printed = crate::error_text(&args, e.as_ref());
@@ -1909,7 +2219,7 @@ mod tests {
             let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
             let text = crate::error_text(&args, e.as_ref());
             assert_eq!(text, format!("\nError: {HELPER_LINUX_RUNS}\n"), "{command}");
-            narrow(&text);
+            narrow_error(&text);
         }
     }
 
@@ -2002,7 +2312,7 @@ mod tests {
             let e = e.to_string();
             assert!(e.ends_with("\nNothing was done on the calculator."), "{e}");
             // The repository's path stands on a line of its own.
-            narrow(&e.replace(&sources.0.display().to_string(), "REPO"));
+            narrow_error(&e.replace(&sources.0.display().to_string(), "REPO"));
             e
         };
         let sources = Sources::new("build");

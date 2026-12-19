@@ -25,3 +25,8 @@ sha2 = "0.10"
 # `helper-tests` runs the tests of the helper's hardware-free files.
 [workspace]
 members = ["protocol", "helper-tests"]
+
+# The tests turn whole blocks into pages bit by bit: 5 times faster so. Checks
+# for overflows stay on.
+[profile.test]
+opt-level = 1

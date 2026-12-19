@@ -23,9 +23,9 @@ fn block_on<F: Future>(future: F) -> Option<F::Output> {
 /// What the link was asked to do, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Io {
-    Receive,
+    Receive(Wait),
     ReceiveBlock,
-    Send(usize),
+    Send(usize, Wait),
 }
 
 type Transfer = Result<Vec<u8>, LinkError>;
@@ -53,8 +53,8 @@ impl FakeLink {
 }
 
 impl Link for FakeLink {
-    async fn receive(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
-        self.io.push(Io::Receive);
+    async fn receive(&mut self, buf: &mut [u8], wait: Wait) -> Result<usize, LinkError> {
+        self.io.push(Io::Receive(wait));
         self.next(buf).await
     }
 
@@ -63,13 +63,13 @@ impl Link for FakeLink {
         self.next(buf).await
     }
 
-    async fn send(&mut self, data: &[u8]) -> Result<(), LinkError> {
+    async fn send(&mut self, data: &[u8], wait: Wait) -> Result<(), LinkError> {
         let n = self.sends;
         self.sends += 1;
         if self.fail_send == Some(n) {
             return Err(LinkError::Reset);
         }
-        self.io.push(Io::Send(data.len()));
+        self.io.push(Io::Send(data.len(), wait));
         self.sent.push(data.to_vec());
         Ok(())
     }
@@ -189,6 +189,17 @@ impl Setup {
             ui.0.contains(&Event::Restart) == (finish == Some(Finish::Restart)),
             "the screen does not show what happened"
         );
+        // Shift+On comes back once after each unlock, and is never off while
+        // the helper waits for a command that is not the one after it.
+        let mut open = false;
+        for event in &ui.0 {
+            match event {
+                Event::Unlocked => open = true,
+                Event::Locked => assert!(std::mem::take(&mut open), "locked twice"),
+                Event::Restart => assert!(!open, "restarted unlocked"),
+                _ => {}
+            }
+        }
         Run {
             finish,
             link,
@@ -630,16 +641,16 @@ fn one_block_at_a_time() {
     assert_eq!(
         run.link.io,
         [
-            Io::Receive,
-            Io::Send(HEADER_LEN),
-            Io::Receive,
-            Io::Send(HEADER_LEN),
+            Io::Receive(Wait::Long),
+            Io::Send(HEADER_LEN, Wait::Long),
+            Io::Receive(Wait::Short),
+            Io::Send(HEADER_LEN, Wait::Short),
             Io::ReceiveBlock,
-            Io::Send(RESULT_LEN),
+            Io::Send(RESULT_LEN, Wait::Short),
             Io::ReceiveBlock,
-            Io::Send(RESULT_LEN),
-            Io::Receive,
-            Io::Send(HEADER_LEN),
+            Io::Send(RESULT_LEN, Wait::Long),
+            Io::Receive(Wait::Long),
+            Io::Send(HEADER_LEN, Wait::Long),
         ]
     );
     let statuses: Vec<_> = run.results().iter().map(|r| r.status).collect();
@@ -860,6 +871,8 @@ fn fcb_blocks() {
     // HP's FCB looked like this before it was replaced.
     assert_eq!(results[0].marks, [0x00, 0xFF]);
     assert_eq!(results[0].bits, RESULT_FCB);
+    // What is not erased in block 0.
+    assert_eq!((results[4].page, results[4].error), (Some(0), 0));
     assert!(run.chip.block(1) == fcb(0x11));
     assert!(run.chip.block(2) == fcb(0x22));
     assert_eq!(
@@ -871,6 +884,32 @@ fn fcb_blocks() {
             Op::Program(128)
         ]
     );
+}
+
+/// Rule 5: a block 0-3 whose pages can't be read is left alone, and the
+/// result says which page, and the driver's error.
+#[test]
+fn fcb_block_that_does_not_read() {
+    let mut chip = FakeChip::g2();
+    chip.wipe(2);
+    chip.read_errors.insert(2 * 64 + 5, (0, u32::MAX, 7));
+    let mut data = vec![0xFF; 135_168];
+    data[..2112].copy_from_slice(&FakeChip::new().fcb_page(0x22));
+    let run = Setup::new(chip).run(vec![
+        unlock(),
+        write_fcb(2),
+        transfer(&data, 2, 1),
+        restart(),
+    ]);
+    assert_eq!(
+        run.results(),
+        [BlockResult {
+            page: Some(5),
+            error: 7,
+            ..result(2, Status::Reserved)
+        }]
+    );
+    assert!(run.chip.changes().is_empty());
 }
 
 /// Rule 6: at most `MAX_ERASES` erases of a block per session.
@@ -1534,4 +1573,101 @@ fn link_lost_during_write() {
     assert!(run.chip.log.is_empty());
     assert!(run.events.contains(&Event::LinkLost(LinkError::Reset)));
     assert_eq!(run.count(Event::Locked), 1);
+}
+
+/// Rule 11: while the helper is unlocked, it waits for the computer only a
+/// short time, and it locks before the computer takes the last result: from
+/// the last block's NAND work on, Shift+On may turn the calculator off.
+#[test]
+fn short_waits_while_unlocked() {
+    use Wait::{Long, Short};
+    let (header, result) = (HEADER_LEN, RESULT_LEN);
+    // What one unlock and the command after it ask of the link.
+    let io = |chip: FakeChip, incoming: Vec<Transfer>| {
+        let mut all = vec![unlock()];
+        all.extend(incoming);
+        let run = Setup::new(chip).run_all(all);
+        assert_eq!(run.count(Event::Unlocked), 1);
+        assert_eq!(run.count(Event::Locked), 1);
+        // The unlock itself, and the wait for what comes after.
+        let io = run.link.io;
+        assert_eq!(io[..2], [Io::Receive(Long), Io::Send(header, Long)]);
+        assert_eq!(io[2], Io::Receive(Short));
+        assert_eq!(io.last(), Some(&Io::Receive(Long)));
+        io[3..io.len() - 1].to_vec()
+    };
+
+    let data = |block| transfer(&pattern(block, 2), block, 0);
+    let written = io(FakeChip::g2(), vec![write(2000, 2), data(2000), data(2001)]);
+    assert_eq!(
+        written,
+        [
+            Io::Send(header, Short),
+            Io::ReceiveBlock,
+            Io::Send(result, Short),
+            Io::ReceiveBlock,
+            Io::Send(result, Long),
+        ]
+    );
+    let erased = io(FakeChip::g2(), vec![erase(2000, 2)]);
+    assert_eq!(
+        erased,
+        [
+            Io::Send(header, Short),
+            Io::Send(result, Short),
+            Io::Send(result, Long),
+        ]
+    );
+
+    // A block that fails is the last one, wherever it is.
+    let mut chip = FakeChip::g2();
+    chip.fail_erase.insert(2001);
+    let failed = io(chip, vec![erase(2000, 3)]);
+    assert_eq!(failed, erased);
+    let mut chip = FakeChip::g2();
+    chip.fail_program.insert(2000 * 64 + 1);
+    let failed = io(chip, vec![write(2000, 3), data(2000)]);
+    assert_eq!(
+        failed,
+        [
+            Io::Send(header, Short),
+            Io::ReceiveBlock,
+            Io::Send(result, Long),
+        ]
+    );
+
+    // The block does not come; a refusal; a check.
+    let gone = io(FakeChip::g2(), vec![write(2000, 2), Err(LinkError::Failed)]);
+    assert_eq!(gone, [Io::Send(header, Short), Io::ReceiveBlock]);
+    let refused = io(FakeChip::g2(), vec![erase(0, 1)]);
+    assert_eq!(refused, [Io::Send(header, Short)]);
+    let checked = io(FakeChip::g2(), vec![check(2000, 2)]);
+    assert_eq!(checked, erased);
+}
+
+/// Rule 11: the command after an unlock does not come in time. The helper
+/// locks, and one that comes later is refused.
+#[test]
+fn no_command_after_an_unlock() {
+    let run = Setup::new(FakeChip::g2()).run(vec![
+        unlock(),
+        Err(LinkError::Failed),
+        erase(2000, 1),
+        restart(),
+    ]);
+    assert!(run.chip.log.is_empty());
+    assert_eq!(run.headers(), [Status::Ok, Status::Locked, Status::Ok]);
+    assert_eq!(
+        run.events,
+        [
+            Event::Waiting,
+            Event::Unlocked,
+            Event::Waiting,
+            Event::Locked,
+            Event::Waiting,
+            Event::Refused(Status::Locked),
+            Event::Waiting,
+            Event::Restart,
+        ]
+    );
 }
