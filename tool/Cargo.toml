@@ -12,6 +12,14 @@ nusb = "0.2.9"
 # What `prime` and the Rust helper say to each other.
 prime-protocol = { path = "protocol" }
 
+[dev-dependencies]
+# The same, with a NAND in memory (`fake::FakeChip`) for the tests.
+prime-protocol = { path = "protocol", features = ["fake"] }
+
+[build-dependencies]
+# build.rs checks the embedded helper image against its sources' hash.
+sha2 = "0.10"
+
 # Not part of the hp-prime-g2 workspace: this runs on the computer.
 # `protocol` is shared with the helper on the calculator (`../helper`);
 # `helper-tests` runs the tests of the helper's hardware-free files.

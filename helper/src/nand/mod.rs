@@ -2,10 +2,14 @@
 //! without the ECC. Through the GPMI controller and channel 0 of its DMA
 //! engine, the APBH.
 //!
-//! **Read only.** The driver sends RESET, READ ID, READ STATUS and READ PAGE
-//! ([`Opcode`]); it has no code for PROGRAM or ERASE. It also holds the
-//! chip's write-protect pin WP# low, so that not even a bug could change the
-//! flash.
+//! **Write protected, except during one erase or program.** The driver holds
+//! the chip's write-protect pin WP# low. It raises it only around one ERASE
+//! or PROGRAM, and lowers it again only once the chip is ready (`PLAN.md`
+//! rule 1, see [`Writable`]). Which blocks may be erased or written is
+//! decided before, in `prime_protocol::device::serve`. The commands are all
+//! in [`Opcode`], and which bytes go out as commands is decided in
+//! `transfer`; the address bytes come from `address`. The tests of both run
+//! on the computer.
 //!
 //! A page is read in three steps, as Linux and U-Boot did on the G2:
 //! 1. a DMA chain sends READ (0x00), five address bytes and READ START (0x30);
@@ -15,7 +19,9 @@
 //! Every wait has a timeout and lets other tasks run. After a failed transfer
 //! the driver resets the DMA channel, the GPMI and the chip, so that the next
 //! read can work, and a page that failed gets a second try (see
-//! [`Nand::read_page`]). Nothing here has run on a real G2 yet.
+//! [`Nand::read_page`]). An erase or program that fails is not tried again:
+//! the computer is told, and decides. Reading has worked on the G2 since
+//! 2026-12-18; erasing and programming have not run on it yet.
 //!
 //! On the screen: the setup's steps on the NAND row (if one hangs, the row
 //! says where), what each step found on debug rows 0 to 3, and when
@@ -23,22 +29,25 @@
 //! rows to this driver until the setup has worked. A page that failed shows
 //! on the NAND row, with its second try and counts.
 
+mod address;
 mod dma;
 mod registers;
 mod setup;
+mod transfer;
 
 use core::fmt::{self, Display, Formatter};
+use core::mem;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use embassy_futures::yield_now;
 use embassy_time::{Duration, Instant, block_for};
 use prime_protocol::Geometry;
-use prime_protocol::device::{NandError, RawNand};
+use prime_protocol::device::{Done, NandError, RawNand};
 
-use crate::regs::read;
+use crate::regs::{clear, read, set};
 use crate::screen::{Row, show};
-use dma::Step;
 use registers::*;
+use transfer::{Opcode, Step};
 
 // Error codes. They reach the computer (in `Info::nand_error` and in a
 // block's trailer) and the screen; see `describe`.
@@ -54,6 +63,8 @@ const READ_ID: u16 = 20;
 const READ_STATUS: u16 = 30;
 const PAGE_COMMAND: u16 = 40;
 const PAGE_DATA: u16 = 50;
+const ERASE: u16 = 80;
+const PROGRAM: u16 = 90;
 const TIMED_OUT: u16 = 0;
 const STOPPED: u16 = 1;
 const BUS_ERROR: u16 = 2;
@@ -81,19 +92,23 @@ const STUCK: u16 = 70;
 /// | 3x | READ STATUS (0x70) failed, see x |
 /// | 4x | a page read's command (0x00, address, 0x30) failed, see x |
 /// | 5x | a page read's data transfer (2112 bytes) failed, see x |
-/// | 60 | `read_page`: the buffer is not 2112 bytes long |
-/// | 61 | `read_page`: the buffer is not in the uncached `.dma` section |
-/// | 62 | `read_page`: the buffer does not start on a 64-byte boundary |
-/// | 63 | `read_page`: no such page, or a chip this driver can't read |
+/// | 60 | `read_page`, `program_page`: the buffer is not 2112 bytes long |
+/// | 61 | the same: the buffer is not in the uncached `.dma` section |
+/// | 62 | the same: the buffer does not start on a 64-byte boundary |
+/// | 63 | no such page or block, or a chip this driver can't read |
 /// | 64 | the DMA channel was still busy before a start (a driver bug) |
 /// | 70 | an earlier failure could not be repaired: restart the helper |
+/// | 8x | ERASE (0x60, 3 row bytes, 0xD0) failed, see x |
+/// | 9x | PROGRAM (0x80, 5 address bytes, 2112 bytes, 0x10) failed, see x |
 ///
 /// x: 0 the DMA did not finish in time, 1 the GPMI ended the DMA early, 2
 /// the DMA could not reach the memory (bus error), 3 the chip stayed busy
 /// (R/B# low).
 ///
 /// A page read that fails gets a second try; a 4x or 5x code for a page is
-/// that of its last try (see [`Nand::read_page`]).
+/// that of its last try (see [`Nand::read_page`]). After an 8x or 9x code,
+/// the block's state is unknown: it was erased or programmed in part, or
+/// not at all.
 pub fn describe(error: NandError) -> &'static str {
     let code = error.0;
     match code {
@@ -105,7 +120,7 @@ pub fn describe(error: NandError) -> &'static str {
         BUFFER_LENGTH => "page buffer is not 2112 bytes",
         BUFFER_OUTSIDE => "page buffer is not in .dma",
         BUFFER_ALIGNMENT => "page buffer is not aligned",
-        PAGE_RANGE => "no such page",
+        PAGE_RANGE => "no such page or block",
         CHANNEL_BUSY => "DMA channel busy before start",
         STUCK => "stuck since an earlier error",
         _ => describe_transfer(code / 10 * 10, code % 10),
@@ -131,6 +146,14 @@ fn describe_transfer(operation: u16, failure: u16) -> &'static str {
         (PAGE_DATA, TIMED_OUT) => "page data: DMA timed out",
         (PAGE_DATA, STOPPED) => "page data: DMA ended early",
         (PAGE_DATA, BUS_ERROR) => "page data: DMA bus error",
+        (ERASE, TIMED_OUT) => "ERASE: DMA timed out",
+        (ERASE, STOPPED) => "ERASE: DMA ended early",
+        (ERASE, BUS_ERROR) => "ERASE: DMA bus error",
+        (ERASE, BUSY) => "ERASE: chip stayed busy",
+        (PROGRAM, TIMED_OUT) => "PROGRAM: DMA timed out",
+        (PROGRAM, STOPPED) => "PROGRAM: DMA ended early",
+        (PROGRAM, BUS_ERROR) => "PROGRAM: DMA bus error",
+        (PROGRAM, BUSY) => "PROGRAM: chip stayed busy",
         _ => "unknown",
     }
 }
@@ -161,22 +184,6 @@ fn code(operation: u16, failure: Failure) -> NandError {
     })
 }
 
-/// The NAND commands of this driver; a byte goes out as a command (with CLE)
-/// only from here. None of them changes the flash: PROGRAM (0x80, 0x10) and
-/// ERASE (0x60, 0xD0) are missing on purpose.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Opcode {
-    Reset = 0xFF,
-    /// Followed by address 0x00.
-    ReadId = 0x90,
-    ReadStatus = 0x70,
-    /// Followed by 2 column and 3 row (page) address bytes.
-    Read = 0x00,
-    /// After `Read`: the chip loads the page, busy for up to 25 µs (tR).
-    ReadStart = 0x30,
-}
-
 /// Bytes of a raw page of the G2's chip: 2048 data and 64 spare.
 const RAW_PAGE: usize = 2048 + 64;
 /// Page buffers start on a cache line, like every buffer of the reference
@@ -194,6 +201,13 @@ const RESET_READY_TIMEOUT: Duration = Duration::from_millis(10);
 /// The chip pulls R/B# low at most 100 ns after a command (tWB). Polled
 /// before that, it would still look ready.
 const BUSY_DELAY: Duration = Duration::from_micros(2);
+/// Programming a page takes at most 700 µs (tPROG), erasing a block 10 ms
+/// (tBERS).
+const PROGRAM_READY_TIMEOUT: Duration = Duration::from_millis(10);
+const ERASE_READY_TIMEOUT: Duration = Duration::from_millis(50);
+/// After WP# changes: before the chip may see an erase or program (tWW,
+/// 100 ns), and before its status shows the change.
+const WP_SETTLE: Duration = Duration::from_micros(2);
 
 /// Set while a `Nand` exists: the DMA memory is there only once.
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -202,7 +216,10 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 pub struct Nand {
     id: [u8; 8],
     status: u8,
-    /// Pages this driver can read: those of a chip with 2112-byte raw pages.
+    /// The chip's layout, if this driver can read and write it: one with
+    /// 2112-byte raw pages.
+    layout: Option<Geometry>,
+    /// Pages this driver can read: all of such a chip, or none.
     pages: u32,
     /// A failure could not be repaired: the controller is in an unknown
     /// state, and no more reads are tried.
@@ -218,8 +235,8 @@ pub struct Nand {
 
 impl Nand {
     /// Clocks, pins, controller and DMA reset and set up, then the chip's
-    /// reset, its ID and its status. The write-protect pin stays low: this
-    /// driver only reads.
+    /// reset, its ID and its status. The write-protect pin is low from the
+    /// start.
     pub async fn init() -> Result<Nand, NandError> {
         if STARTED.swap(true, Relaxed) {
             return Err(NandError(IN_USE));
@@ -242,6 +259,135 @@ impl Nand {
     pub fn status(&self) -> u8 {
         self.status
     }
+}
+
+// Erasing and programming (`PLAN.md` rule 1).
+
+/// WP# high (GPMI CTRL1 DEV_RESET) while it lives, for one erase or
+/// program. [`Writable::lower`] ends it, once the chip is ready. If it is
+/// dropped instead (an early return, or the future dropped half way), the
+/// CPU first waits until the chip is ready, as long as an erase may take:
+/// WP# going low while the chip is busy would stop the operation half done
+/// (datasheet §4.3).
+struct Writable;
+
+impl Writable {
+    fn raise() -> Writable {
+        set(GPMI_CTRL1, GPMI_CTRL1_DEV_RESET);
+        settle();
+        Writable
+    }
+
+    /// The chip must be ready.
+    fn lower(self) {
+        mem::forget(self);
+        protect();
+    }
+}
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + ERASE_READY_TIMEOUT;
+        while !chip_ready() && Instant::now() < deadline {}
+        protect();
+    }
+}
+
+/// WP# low: the chip refuses to erase or program.
+fn protect() {
+    clear(GPMI_CTRL1, GPMI_CTRL1_DEV_RESET);
+    settle();
+}
+
+/// Lets a change of WP# reach the pin and the chip.
+fn settle() {
+    // The write has reached the GPMI once a read from it returns.
+    read(GPMI_CTRL1);
+    block_for(WP_SETTLE);
+}
+
+/// R/B# is high.
+fn chip_ready() -> bool {
+    read(GPMI_STAT) & GPMI_STAT_READY_BUSY_CS0 != 0
+}
+
+impl Nand {
+    /// One erase or program: WP# high, `steps` (the command, the address,
+    /// and for PROGRAM the page), the wait until the chip is ready, its
+    /// status; then WP# low, and the status again. A failure on the way is
+    /// cleaned up by [`Nand::abandon`], and shown on the NAND row: the
+    /// computer gets only its code. `target`: the block or page, for the
+    /// screen.
+    async fn change(
+        &mut self,
+        operation: u16,
+        target: Target,
+        steps: &mut [Step<'_>],
+        timeout: Duration,
+    ) -> Result<Done, NandError> {
+        let writable = Writable::raise();
+        let ready = match run_change(operation, steps, timeout).await {
+            Ok(status) => status,
+            Err(error) => {
+                self.abandon(writable, error).await;
+                self.show_failure(target, error);
+                return Err(error);
+            }
+        };
+        writable.lower();
+        match read_status().await {
+            Ok(protected) => Ok(Done { ready, protected }),
+            Err(error) => {
+                show_registers();
+                self.restore(error).await;
+                self.show_failure(target, error);
+                Err(error)
+            }
+        }
+    }
+
+    /// An erase or program that failed, on the NAND row; unless `restore`
+    /// has put there that the driver is stuck.
+    fn show_failure(&self, target: Target, error: NandError) {
+        if !self.stuck {
+            show(
+                Row::Nand,
+                format_args!("{target}: error {}\n{}", error.0, describe(error)),
+            );
+        }
+    }
+
+    /// After an erase or program failed on the way: WP# goes low only once
+    /// the chip is ready. The chip gets as long as an erase may take; if it
+    /// is still busy then, RESET stops it. The block is half done either
+    /// way, which the caller reports. Then the controller is brought back as
+    /// after a failed read. Never the read path's second try: `recover`
+    /// resets the GPMI, which lowers WP#.
+    async fn abandon(&mut self, writable: Writable, error: NandError) {
+        show_registers();
+        // Stops the DMA; WP# stays as it is.
+        let channel = dma::reset_channel().await;
+        if wait_ready(ERASE_READY_TIMEOUT).await.is_err() && channel {
+            let _ = reset_chip().await;
+        }
+        writable.lower();
+        self.restore(error).await;
+    }
+}
+
+/// `steps`, then the wait until the chip is ready, then its status.
+async fn run_change(
+    operation: u16,
+    steps: &mut [Step<'_>],
+    timeout: Duration,
+) -> Result<u8, NandError> {
+    dma::run(steps, DATA_TIMEOUT)
+        .await
+        .map_err(|failure| code(operation, failure))?;
+    wait_ready(timeout)
+        .await
+        .map_err(|failure| code(operation, failure))?;
+    read_status().await
 }
 
 impl RawNand for Nand {
@@ -285,24 +431,80 @@ impl RawNand for Nand {
             }
         }
     }
+
+    async fn erase_block(&mut self, block: u32) -> Result<Done, NandError> {
+        let Some(layout) = self.layout.filter(|layout| block < layout.blocks) else {
+            return Err(NandError(PAGE_RANGE));
+        };
+        if self.stuck {
+            return Err(NandError(STUCK));
+        }
+        let row = address::block_row(block, layout.pages_per_block);
+        let mut steps = [
+            Step::Command(Opcode::Erase, &row),
+            Step::Command(Opcode::EraseStart, &[]),
+        ];
+        let target = Target::Block(block);
+        self.change(ERASE, target, &mut steps, ERASE_READY_TIMEOUT)
+            .await
+    }
+
+    async fn program_page(&mut self, page: u32, data: &[u8]) -> Result<Done, NandError> {
+        check_buffer(data)?;
+        if page >= self.pages {
+            return Err(NandError(PAGE_RANGE));
+        }
+        if self.stuck {
+            return Err(NandError(STUCK));
+        }
+        let address = address::page_address(page);
+        let mut steps = [
+            Step::Command(Opcode::Program, &address),
+            Step::Write(data),
+            Step::Command(Opcode::ProgramStart, &[]),
+        ];
+        let target = Target::Page(page);
+        self.change(PROGRAM, target, &mut steps, PROGRAM_READY_TIMEOUT)
+            .await
+    }
+}
+
+/// What an erase or program was about, for the screen.
+#[derive(Clone, Copy)]
+enum Target {
+    Block(u32),
+    Page(u32),
+}
+
+impl Display for Target {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Target::Block(block) => write!(f, "erase of block {block}"),
+            Target::Page(page) => write!(f, "program of page {page}"),
+        }
+    }
 }
 
 impl Nand {
     /// After a failed transfer: the registers on the screen, then
-    /// [`recover`], which also stops the DMA before the page's buffer goes
-    /// back to the caller. If that fails, no more reads are tried, and
-    /// `error` is returned.
+    /// [`Nand::restore`]. Returns `error` if that failed.
     async fn repair(&mut self, error: NandError) -> Result<(), NandError> {
         show_registers();
+        self.restore(error).await;
+        if self.stuck { Err(error) } else { Ok(()) }
+    }
+
+    /// [`recover`], which also stops the DMA before a buffer goes back to
+    /// the caller. If that fails, nothing more is tried.
+    async fn restore(&mut self, error: NandError) {
         let Err(step) = recover().await else {
-            return Ok(());
+            return;
         };
         self.stuck = true;
         show(
             Row::Nand,
             format_args!("stuck after error {}: {step} failed", error.0),
         );
-        Err(error)
     }
 
     /// Counts a page that failed with `error` and shows it on the NAND row,
@@ -420,10 +622,12 @@ async fn start() -> Result<Nand, NandError> {
         Row::Nand,
         format_args!("ID {}, status {status:02x}", Hex(&id)),
     );
+    let layout = Geometry::from_id(&id).filter(|layout| layout.raw_page() == RAW_PAGE);
     Ok(Nand {
         id,
         status,
-        pages: readable_pages(&id),
+        layout,
+        pages: layout.map_or(0, |layout| layout.blocks * layout.pages_per_block),
         stuck: false,
         lasting: false,
         retried: 0,
@@ -484,17 +688,6 @@ fn show_gpmi() {
     );
 }
 
-/// All pages of a chip with 2112-byte raw pages, by its ID; none of any
-/// other chip.
-fn readable_pages(id: &[u8; 8]) -> u32 {
-    match Geometry::from_id(id) {
-        Some(geometry) if geometry.raw_page() == RAW_PAGE => {
-            geometry.blocks * geometry.pages_per_block
-        }
-        _ => 0,
-    }
-}
-
 fn check_buffer(buf: &[u8]) -> Result<(), NandError> {
     let address = buf.as_ptr() as usize;
     let code = if buf.len() != RAW_PAGE {
@@ -539,9 +732,7 @@ async fn read_status() -> Result<u8, NandError> {
 
 /// READ PAGE, raw: all 2112 bytes of `page` into `buf`.
 async fn read_raw(page: u32, buf: &mut [u8]) -> Result<(), NandError> {
-    let [row1, row2, row3, _] = page.to_le_bytes();
-    // The column (0: from the start of the page), then the row (the page).
-    let address = [0, 0, row1, row2, row3];
+    let address = address::page_address(page);
     let mut steps = [
         Step::Command(Opcode::Read, &address),
         Step::Command(Opcode::ReadStart, &[]),
@@ -560,8 +751,7 @@ async fn read_raw(page: u32, buf: &mut [u8]) -> Result<(), NandError> {
 /// Waits until the chip is ready again after a command that makes it busy.
 async fn wait_ready(timeout: Duration) -> Result<(), Failure> {
     block_for(BUSY_DELAY);
-    let ready = || read(GPMI_STAT) & GPMI_STAT_READY_BUSY_CS0 != 0;
-    if wait_until(timeout, ready).await {
+    if wait_until(timeout, chip_ready).await {
         Ok(())
     } else {
         Err(Failure::Busy)

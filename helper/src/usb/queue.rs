@@ -24,6 +24,10 @@ use crate::regs;
 pub const BULK_IN_TDS: usize = 16;
 /// The command buffer: one high-speed packet. Commands are 16 bytes.
 pub const COMMAND_BYTES: usize = 512;
+/// dTDs for a block of a write from the computer, in one go: each holds at
+/// least 16 KiB, so these hold 256 KiB, more than a block and its trailer
+/// (132 KiB).
+pub const BULK_OUT_TDS: usize = 16;
 
 /// The controller takes a primed dTD within microseconds.
 const PRIME_LIMIT: Duration = Duration::from_millis(2);
@@ -95,6 +99,7 @@ struct Memory {
     control_out: Td,
     command: Td,
     bulk_in: [Td; BULK_IN_TDS],
+    bulk_out: [Td; BULK_OUT_TDS],
     control_buffer: ControlBuffer,
     command_buffer: CommandBuffer,
 }
@@ -111,6 +116,25 @@ pub struct Batch {
     retired: usize,
     /// The offset in the data after this go.
     pub end: usize,
+}
+
+/// A transfer from the computer straight into a buffer, see
+/// [`Queue::prime_bulk_out`].
+pub struct OutBatch {
+    tds: usize,
+    retired: usize,
+    /// What each dTD was set up to take.
+    lengths: [u32; BULK_OUT_TDS],
+    /// What the retired dTDs took.
+    received: usize,
+}
+
+/// How a transfer into an [`OutBatch`] ended.
+pub struct Received {
+    pub length: usize,
+    /// A short packet ended it before its last dTD: the dTDs after that one
+    /// are still primed, and would take the next transfer.
+    pub early: bool,
 }
 
 /// The DMA memory. There is one, for the one `Usb`.
@@ -312,6 +336,65 @@ impl Queue {
         Some(Ok(()))
     }
 
+    /// Lets the computer send one transfer of up to `buf.len()` bytes
+    /// straight into `buf` (in `.dma`) on the bulk OUT endpoint: dTDs for
+    /// all of it, in one go, each but the last a whole number of packets.
+    /// `None` if they can't hold it all; the bool is false if the controller
+    /// did not take the dTDs in time.
+    pub fn prime_bulk_out(&self, buf: &mut [u8]) -> Option<(OutBatch, bool)> {
+        let start = address(buf.as_mut_ptr());
+        let length = buf.len() as u32;
+        let mut pieces = [Piece::default(); BULK_OUT_TDS];
+        let (tds, end) = chain::cut(start, length, 0, &mut pieces);
+        if tds == 0 || end != length {
+            return None;
+        }
+        let mut batch = OutBatch {
+            tds,
+            retired: 0,
+            lengths: [0; BULK_OUT_TDS],
+            received: 0,
+        };
+        for (n, piece) in pieces[..tds].iter().enumerate() {
+            let last = n + 1 == tds;
+            let next = if last {
+                TERMINATE
+            } else {
+                address(self.bulk_out_td(n + 1))
+            };
+            fill(self.bulk_out_td(n), piece.address, piece.length, next, last);
+            batch.lengths[n] = piece.length;
+        }
+        let primed = self.prime(BULK_OUT, self.bulk_out_td(0), EP1_OUT);
+        Some((batch, primed))
+    }
+
+    /// Whether the transfer into `batch` has ended: `None` while it goes
+    /// on, else how, or the token of a dTD that failed.
+    pub fn bulk_out_done(&self, batch: &mut OutBatch) -> Option<Result<Received, u32>> {
+        while batch.retired < batch.tds {
+            let n = batch.retired;
+            let token = retired(self.bulk_out_td(n))?;
+            if token & ERRORS != 0 {
+                return Some(Err(token));
+            }
+            let left = token >> LENGTH_SHIFT & LENGTH;
+            batch.received += batch.lengths[n].saturating_sub(left) as usize;
+            batch.retired += 1;
+            // A short packet ends the transfer.
+            if left != 0 {
+                return Some(Ok(Received {
+                    length: batch.received,
+                    early: batch.retired < batch.tds,
+                }));
+            }
+        }
+        Some(Ok(Received {
+            length: batch.received,
+            early: false,
+        }))
+    }
+
     /// Starts the list of dTDs at `first` on the endpoint of queue head
     /// `index` (ENDPTPRIME `bit`), which is idle. False if the controller
     /// did not take it in time.
@@ -361,6 +444,11 @@ impl Queue {
     fn bulk_in_td(&self, n: usize) -> *mut Td {
         // Safety: as in `head`.
         unsafe { &raw mut (*self.memory).bulk_in[n] }
+    }
+
+    fn bulk_out_td(&self, n: usize) -> *mut Td {
+        // Safety: as in `head`.
+        unsafe { &raw mut (*self.memory).bulk_out[n] }
     }
 
     fn control_buffer(&self) -> *mut u8 {

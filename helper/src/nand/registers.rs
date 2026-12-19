@@ -128,6 +128,7 @@ pub const fn dma_command(direction: u32, last: bool, count: u32) -> u32 {
 const _: () = assert!(dma_command(CMD_COMMAND_DMA_READ, false, 6) == 0x0006_3386);
 const _: () = assert!(dma_command(CMD_COMMAND_DMA_READ, true, 1) == 0x0001_33CA);
 const _: () = assert!(dma_command(CMD_COMMAND_DMA_WRITE, true, 2112) == 0x0840_33C9);
+const _: () = assert!(dma_command(CMD_COMMAND_DMA_READ, false, 2112) == 0x0840_3386);
 
 // GPMI, the NAND controller
 
@@ -145,6 +146,8 @@ pub const GPMI_VERSION: usize = GPMI + 0xD0;
 // COMMAND_MODE WRITE, chip select 0, ADDRESS = data.
 pub const GPMI_CTRL0_COMMAND_MODE_READ: u32 = 1 << 24;
 pub const GPMI_CTRL0_WORD_LENGTH_8_BIT: u32 = 1 << 23;
+/// The ADDRESS field (bits 19:17): 0 data, 1 CLE, 2 ALE.
+pub const GPMI_CTRL0_ADDRESS_MASK: u32 = 0b111 << 17;
 pub const GPMI_CTRL0_ADDRESS_NAND_CLE: u32 = 1 << 17;
 /// With CLE: the first byte goes out with CLE, the others with ALE.
 pub const GPMI_CTRL0_ADDRESS_INCREMENT: u32 = 1 << 16;
@@ -163,14 +166,36 @@ pub const fn gpmi_ctrl0_read(count: u32) -> u32 {
     GPMI_CTRL0_COMMAND_MODE_READ | GPMI_CTRL0_WORD_LENGTH_8_BIT | count
 }
 
+/// CTRL0 to send `count` data bytes (PROGRAM's page): WRITE mode, ADDRESS
+/// = data.
+pub const fn gpmi_ctrl0_write(count: u32) -> u32 {
+    GPMI_CTRL0_WORD_LENGTH_8_BIT | count
+}
+
 const _: () = assert!(gpmi_ctrl0_command(6) == 0x0083_0006);
+const _: () = assert!(gpmi_ctrl0_command(4) == 0x0083_0004);
 const _: () = assert!(gpmi_ctrl0_read(2112) == 0x0180_0840);
+const _: () = assert!(gpmi_ctrl0_write(2112) == 0x0080_0840);
+
+/// Whether a CTRL0 value sends its bytes as data: neither CLE nor ALE.
+const fn data_only(ctrl0: u32) -> bool {
+    ctrl0 & (GPMI_CTRL0_ADDRESS_MASK | GPMI_CTRL0_ADDRESS_INCREMENT) == 0
+}
+
+// Only command steps send with CLE (`PLAN.md` rule 9): the chip has
+// undocumented commands that lock it for good, and a data byte sent with
+// CLE would be taken for a command. Which steps use which of these is
+// decided in `transfer.rs`, whose tests check it.
+const _: () = assert!(data_only(gpmi_ctrl0_read(2112)) && data_only(gpmi_ctrl0_read(1)));
+const _: () = assert!(data_only(gpmi_ctrl0_write(2112)) && data_only(gpmi_ctrl0_write(1)));
+const _: () = assert!(!data_only(gpmi_ctrl0_command(1)));
 
 pub const GPMI_CTRL1_DECOUPLE_CS: u32 = 1 << 24;
 pub const GPMI_CTRL1_WRN_DLY_SEL_MASK: u32 = 0b11 << 22;
 pub const GPMI_CTRL1_BCH_MODE: u32 = 1 << 18;
 /// Drives the NAND_WP_B pad: 0 holds WP# low, and the chip refuses to
-/// program or erase.
+/// program or erase; 1 raises it (Linux sets it to "disable write
+/// protection").
 pub const GPMI_CTRL1_DEV_RESET: u32 = 1 << 3;
 /// R/B# high means ready.
 pub const GPMI_CTRL1_ATA_IRQRDY_POLARITY: u32 = 1 << 2;
@@ -180,7 +205,8 @@ pub const GPMI_CTRL1_GPMI_MODE: u32 = 1 << 0;
 /// CTRL1 for this driver: NAND mode, ready when R/B# is high, BCH mode (as
 /// Linux and U-Boot set it; the ECC stays off), chip select from CTRL0
 /// (DECOUPLE_CS), and DEV_RESET = 0, which holds WP# low: the chip stays
-/// write protected all the time.
+/// write protected, except during one erase or program (`Writable` in
+/// `mod.rs`).
 pub const GPMI_CTRL1_VALUE: u32 =
     GPMI_CTRL1_DECOUPLE_CS | GPMI_CTRL1_BCH_MODE | GPMI_CTRL1_ATA_IRQRDY_POLARITY;
 /// The CTRL1 fields that must read back as written. The other bits are

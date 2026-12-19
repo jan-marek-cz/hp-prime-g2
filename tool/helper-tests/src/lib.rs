@@ -5,9 +5,18 @@
 // The helper uses these files' items; here only their tests do.
 #![allow(dead_code)]
 
-/// How bulk IN transfers are cut into transfer descriptors.
+/// The NAND's address bytes: READ, PROGRAM and ERASE.
+#[path = "../../../helper/src/nand/address.rs"]
+mod address;
+/// How bulk transfers are cut into transfer descriptors.
 #[path = "../../../helper/src/usb/chain.rs"]
 mod chain;
+/// The NAND driver's register values; their `const` checks run here too.
+#[path = "../../../helper/src/nand/registers.rs"]
+mod registers;
 /// SETUP packets and the USB descriptors.
 #[path = "../../../helper/src/usb/requests.rs"]
 mod requests;
+/// Which steps of a NAND DMA chain send with CLE (`PLAN.md` rule 9).
+#[path = "../../../helper/src/nand/transfer.rs"]
+mod transfer;

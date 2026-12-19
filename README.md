@@ -354,8 +354,10 @@ the two backups, it may have changed a few blocks.
 - **After changing the helper:** `prime` carries the helper's boot image,
   `helper/prime-helper.imx`, and only a rebuilt `prime` carries a new one.
   After a change to `helper/`, `tool/protocol/` or the framework, run
-  `helper/build.sh`, then `cargo install --path tool` again. If the helper and
-  `prime` speak different protocol versions, `prime` stops and says which.
+  `helper/build.sh`, then `cargo install --path tool` again; `cargo install`
+  stops while the image does not match the helper's sources (the record
+  `helper/prime-helper.imx.sources` next to it). If the helper and `prime`
+  speak different protocol versions, `prime` stops and says which.
   To try out a changed helper without reinstalling, see `PRIME_HELPER_IMAGE`
   under "Settings".
 
@@ -652,6 +654,11 @@ way, wrong answers, a helper of another version and a flash chip other than
 the G2's are reported. How `prime` queues, stops and restarts USB transfers
 was tested against stand-ins for the endpoints; those error paths have not
 happened on the calculator yet.
+
+The Rust helper can also erase and write the flash (step 2 of `PLAN.md`), so
+far tested only on the computer, against a stand-in for the flash chip. It
+writes only right after `prime` unlocked it with the calculator's chip ID, one
+command at a time; `prime backup --rust` never does.
 
 ## Sources and licenses
 

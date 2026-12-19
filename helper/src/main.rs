@@ -1,6 +1,7 @@
 //! The helper: `prime` starts it from RAM through recovery mode, and it reads
-//! the NAND flash for `prime backup`. See `tool/protocol` for what it says
-//! over USB.
+//! the NAND flash for `prime backup`, and erases and writes it for `prime`
+//! once unlocked (`PLAN.md`, step 2). See `tool/protocol` for what it says
+//! over USB, and the rules for writing.
 //!
 //! In this order, everything on the screen as it happens: what the chip says
 //! about itself and the USB registers as the boot ROM left them are read,
@@ -24,24 +25,63 @@ use core::fmt;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use hp_prime_g2::leds::{Led, Leds};
 use hp_prime_g2::{Board, Spawner, system};
-use prime_protocol::device::{Event, Finish, Link, LinkError, NandError, RawNand, Ui, serve};
-use prime_protocol::{Geometry, Info, VERSION};
+use prime_protocol::device::{
+    Buffers, Done, Event, Finish, Kind, Link, LinkError, NandError, REPLY_LEN, RawNand, Ui, serve,
+};
+use prime_protocol::{Geometry, Info, Status, VERSION};
 
 use screen::{Row, ScreenUi, show};
 
 /// Room for one block of the NAND (64 pages of 2112 bytes) and its trailer,
-/// rounded up. Every reply is put together here, where the DMA of both USB
-/// and the NAND can reach it: in `.dma`, uncached.
+/// rounded up: a block read and sent, or received and written.
 const BUFFER: usize = 136 * 1024;
+/// One raw page, for reading back what was erased or written.
+const PAGE: usize = 2112;
+/// Headers, the `Info` and block results.
+const REPLY: usize = 128;
+/// One erase count and one "unfinished" flag per block of the G2's chip
+/// (`PLAN.md` rules 6 and 13).
+const BLOCKS: usize = 4096;
 
+const _: () = assert!(REPLY >= REPLY_LEN);
+
+/// Where the DMA of both USB and the NAND reaches: in `.dma`, uncached.
+/// The block buffer comes first, page aligned; the page buffer starts on a
+/// cache line, as the NAND driver wants.
 #[repr(C, align(4096))]
-struct Buffer(UnsafeCell<[u8; BUFFER]>);
+struct DmaBuffers {
+    block: [u8; BUFFER],
+    page: [u8; PAGE],
+    reply: [u8; REPLY],
+}
+
+struct Memory(UnsafeCell<DmaBuffers>);
 
 // Safety: only `main` uses it, once.
-unsafe impl Sync for Buffer {}
+unsafe impl Sync for Memory {}
 
 #[unsafe(link_section = ".dma")]
-static BUFFER_MEMORY: Buffer = Buffer(UnsafeCell::new([0; BUFFER]));
+static MEMORY: Memory = Memory(UnsafeCell::new(DmaBuffers {
+    block: [0; BUFFER],
+    page: [0; PAGE],
+    reply: [0; REPLY],
+}));
+
+const _: () = assert!(BUFFER.is_multiple_of(64) && PAGE.is_multiple_of(64));
+
+struct Erases(UnsafeCell<[u8; BLOCKS]>);
+
+// Safety: as for `Memory`.
+unsafe impl Sync for Erases {}
+
+static ERASES: Erases = Erases(UnsafeCell::new([0; BLOCKS]));
+
+struct Unfinished(UnsafeCell<[bool; BLOCKS]>);
+
+// Safety: as for `Memory`.
+unsafe impl Sync for Unfinished {}
+
+static UNFINISHED: Unfinished = Unfinished(UnsafeCell::new([false; BLOCKS]));
 
 // The drivers end their own waits with an error. These limits are the last
 // resort, so that the computer still hears from the helper, and the restart
@@ -117,14 +157,23 @@ async fn main(_spawner: Spawner, board: Board) {
         }
     };
 
-    // Safety: the only reference to the buffer.
-    let buffer = unsafe { &mut *BUFFER_MEMORY.0.get() };
+    // Safety: the only references to these buffers.
+    let memory = unsafe { &mut *MEMORY.0.get() };
+    let erases = unsafe { &mut *ERASES.0.get() };
+    let unfinished = unsafe { &mut *UNFINISHED.0.get() };
+    let buffers = Buffers {
+        block: &mut memory.block,
+        page: &mut memory.page,
+        reply: &mut memory.reply,
+        erases,
+        unfinished,
+    };
     let mut ui = Activity {
         screen: ScreenUi,
         leds,
         blinked: Instant::now(),
     };
-    let Finish::Restart = serve(&mut link, &mut flash, &mut ui, &info, buffer).await;
+    let Finish::Restart = serve(&mut link, &mut flash, &mut ui, &info, buffers).await;
 
     let Paced(usb) = link;
     if with_timeout(SHUT_DOWN_TIME, usb.shut_down()).await.is_err() {
@@ -147,6 +196,14 @@ struct Paced(usb::Usb);
 impl Link for Paced {
     async fn receive(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
         let result = self.0.receive(buf).await;
+        if result.is_err() {
+            Timer::after(RETRY).await;
+        }
+        result
+    }
+
+    async fn receive_block(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
+        let result = self.0.receive_block(buf).await;
         if result.is_err() {
             Timer::after(RETRY).await;
         }
@@ -266,6 +323,20 @@ impl RawNand for Flash {
             Flash::Missing(error) => Err(*error),
         }
     }
+
+    async fn erase_block(&mut self, block: u32) -> Result<Done, NandError> {
+        match self {
+            Flash::Ready(nand) => nand.erase_block(block).await,
+            Flash::Missing(error) => Err(*error),
+        }
+    }
+
+    async fn program_page(&mut self, page: u32, data: &[u8]) -> Result<Done, NandError> {
+        match self {
+            Flash::Ready(nand) => nand.program_page(page, data).await,
+            Flash::Missing(error) => Err(*error),
+        }
+    }
 }
 
 /// Sets the NAND up and fills in its part of `info`. Without a NAND the
@@ -342,23 +413,39 @@ impl fmt::Display for Hex<'_> {
 }
 
 /// Shows what `serve` does on the screen and on the LEDs: blue blinks while
-/// blocks go out, red stays on once something failed.
+/// blocks go out or come in, red stays on once something failed. While the
+/// helper is unlocked, Shift and On don't turn the calculator off, so that
+/// no block is left half written (`PLAN.md` rule 3).
 struct Activity {
     screen: ScreenUi,
     leds: Leds,
     blinked: Instant,
 }
 
+impl Activity {
+    fn blink(&mut self) {
+        if self.blinked.elapsed() >= BLINK {
+            self.leds.toggle(Led::Blue);
+            self.blinked = Instant::now();
+        }
+    }
+}
+
 impl Ui for Activity {
     fn event(&mut self, event: Event) {
         match event {
-            Event::Read { .. } => {
-                if self.blinked.elapsed() >= BLINK {
-                    self.leds.toggle(Led::Blue);
-                    self.blinked = Instant::now();
+            Event::Unlocked => system::set_shift_on_turns_off(false),
+            Event::Locked => system::set_shift_on_turns_off(true),
+            Event::Read { .. } => self.blink(),
+            Event::ReadError { .. } => self.leds.set(Led::Red, true),
+            Event::Block { kind, result, .. } => {
+                self.blink();
+                // A check that finds a mark has done its job.
+                let found = kind == Kind::Check && result.status == Status::MarkedBad;
+                if result.status != Status::Ok && !found {
+                    self.leds.set(Led::Red, true);
                 }
             }
-            Event::ReadError { .. } => self.leds.set(Led::Red, true),
             _ => self.leds.set(Led::Blue, false),
         }
         self.screen.event(event);

@@ -7,3 +7,7 @@ publish = false
 
 # No dependencies: this builds for the calculator (no_std) and for the computer.
 [dependencies]
+
+[features]
+# `fake::FakeChip`, a NAND in memory for tests on the computer (needs std).
+fake = []
