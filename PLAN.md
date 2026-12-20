@@ -3,8 +3,8 @@
 This file says where `prime` stands and how to go on. It was written on
 2026-12-18, after step 1 worked on the calculator. It was updated on
 2026-12-19 after an independent check of the plan against the code, the
-datasheet and the backups, and on 2026-12-20 after milestone 2c and when 2d
-was written and reviewed.
+datasheet and the backups, and on 2026-12-20 after milestone 2c and after
+test G of 2d.
 
 Do the steps in order. Each one ends with a test on the real G2 before the
 next one starts. Anything that writes the NAND in a new way needs the project
@@ -89,10 +89,11 @@ same as before, bit for bit (2.7).
   speaks protocol 5 (rule 13). The machine code of its NAND driver is the same
   as in the image that passed test B, apart from the addresses.
 
-**Milestone 2d is written, tested on the computer and reviewed** (2026-12-20):
-`prime restore --rust` also writes blocks 0-3, the four copies of the boot
-ROM's table. Next, with the owner's go: its tests on the calculator, G, and F
-if wanted (2.7).
+**Milestone 2d: `prime restore --rust` also writes blocks 0-3,** the four
+copies of the boot ROM's table. Test G passed on the G2 (2026-12-20): each copy
+was erased and written again, and the whole NAND then was the same as before,
+bit for bit (2.7). Next, with the owner's go: test F, HP's boot program back,
+which step 3 needs.
 - `prime` writes the copies last and one at a time, each only while the
   calculator has a good one that it can start from instead. It takes only this
   calculator's own copies, which say the same as the table that is there now
@@ -164,8 +165,9 @@ Linux, no U-Boot scrub and no mem32.
 a backup, under two conditions:
 - Recovery mode is entered with the tweezers. Esc+RESET needs a working
   program of this framework in FW1, which a failed write may break.
-- The restore uses a way proven on this G2. For blocks 0-3 that is today only
-  the Linux one, with the U-Boot scrub.
+- The restore uses a way proven on this G2. For blocks 0-3 that is the Linux
+  one, with the U-Boot scrub (2026-12-18), and since test G (2026-12-20) the
+  Rust helper's too. Step 3 lists where only the Linux one helps.
 
 A backup can't repair:
 - the factory's bad-block marks of blocks that are not on record. The four
@@ -564,8 +566,8 @@ Each milestone ends with its tests on the calculator (2.7).
 - **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
   and G.
 
-  Status: written, tested on the computer and reviewed (2026-12-20). The tests
-  on the calculator need the owner's go.
+  Status: written, tested on the computer and reviewed; test G passed on the
+  calculator (all 2026-12-20, see 2.7). Test F needs the owner's go.
 
 ### 2.3 NAND driver (`helper/src/nand/`)
 
@@ -876,9 +878,15 @@ while FW1 holds a framework program.
        about the copy in block 3, which the boot ROM does not need.
    - **Then the same with block 2, then 1, and at last 0,** the copy that the
      boot ROM looks at first: each time only if the one before went as it
-     should.
+     should. After block 0, `flight` starting does say something: all copies are
+     the helper's work then, and the boot ROM could read one.
+     **All four written 2026-12-20,** in this order, one command each: every one
+     at the first try, read back the same, bit for bit.
    - **At the end,** a new backup (`prime backup --rust`) must be the same as
      `before.bin`, bit for bit (`prime compare`).
+     **Passed 2026-12-20:** `prime backup --rust after-g.bin` (3 min 55 s, 2.4
+     MB/s), then `prime compare before.bin after-g.bin`: the same, bit for bit.
+     `flight` runs, so the boot ROM reads a copy that the helper wrote.
    - **If `prime` says that a block failed twice,** do not go on to the next
      one. Keep the output, and take a photo of the calculator's screen. The
      calculator can start from another copy, so press RESET, although its
@@ -894,7 +902,7 @@ while FW1 holds a framework program.
 
 - [ ] **Remove the Linux way only after all of these:**
   - tests A-G have passed bit for bit, including the interrupted write (E) and
-    HP's boot program (F);
+    HP's boot program (F). Only F is left (2026-12-20);
   - a known-good helper image (version and SHA-256) is pinned, which `prime`
     can still start as the writer to recover with.
 
