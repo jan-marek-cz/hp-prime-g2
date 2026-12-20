@@ -4,9 +4,8 @@
 started on the calculator. This plan replaced that Linux with a program of this
 repository, the helper (`helper/`). All three steps are done, and everything was
 tested on the calculator (2026-12-20). Steps 4 (Esc for the HP system) and 5
-(the On key) came afterwards. Only the last test of step 5 is still to be done:
-a short press on On. Else, what is left are ideas ("Later") and a few open
-items.
+(the On key) came afterwards, and passed there the same day. What is left are
+ideas ("Later") and a few open items.
 
 The file stays, because it is more than a record:
 - The safety rules (2.1) hold for every change to the code that writes.
@@ -1102,10 +1101,9 @@ On the calculator so far, by the owner (2026-12-20):
   (`before.bin` has `flight` and the end of an old install there, the calculator
   `lichen` and HP's block 13), and 1066-1068, where the HP system wrote when it
   ran in step 4.
-
-To do on the calculator, by the owner:
-- [ ] **Into the flash:** `prime install lichen`. Then on battery: Shift and On,
-  and a short press on On.
+- [x] **The whole change, passed:** `prime install lichen` at 17:52 wrote 1
+  block and read it back the same. Then on battery, after Shift and On, a short
+  press on On turned the calculator on.
 
 ## Later, in any order
 
