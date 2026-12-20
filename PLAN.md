@@ -527,24 +527,23 @@ against a second one. Write only with a charged battery or with USB power.
       `image_reports_helper_build` (the image holds the build ID's two words,
       as `movw`/`movt`).
     - **`prime` matches its sources when it writes.** `build.rs` hands `prime`
-      the hash of everything it is built from (the helper's sources, its
-      own, how it is built and installed, the image and its record). Before
-      test B, `install` and `restore` (`rust_helper::check_build`), `prime`
-      computes it again in the repository it was built from, and checks the
-      record: it refuses, before anything happens on the
-      calculator, if the sources changed since it was built (then
-      `sh tool/install.sh`), or the image does not match them (then
-      `sh helper/build.sh` first). It also refuses unless `tool/install.sh`
-      built it: from nothing, in a folder of its own, so that no older part
-      of an earlier build slips in (`build.rs` sets `PRIME_FRESH` when it
-      builds inside the folder that `PRIME_FRESH_INSTALL` names); and while
-      `PRIME_HELPER_IMAGE` is set. `build.rs` stops the build when that
-      variable is set but cargo builds elsewhere (a `build.build-dir` in a
-      cargo config: `tool/install.sh` sets `CARGO_BUILD_BUILD_DIR` to its
-      folder). `prime version` tells the same without a calculator, and,
-      like the commands that write, names the repository whose sources it
-      checked. Tests `build_hashed_alike`, `checked_build` and
-      `version_texts`.
+      the hash of everything it is built from (the helper's sources, its own,
+      how it is built and installed, the image and its record). Before test B,
+      `install` and `restore` (`rust_helper::check_build`), `prime` computes
+      it again in the repository it was built from, and checks the record: it
+      refuses, before anything happens on the calculator, if the sources
+      changed since it was built (then `sh tool/install.sh`), or the image
+      does not match them (then `sh helper/build.sh` first). It also refuses
+      unless `tool/install.sh` built it: from nothing, in a folder of its own,
+      so that no older part of an earlier build slips in (`build.rs` sets
+      `PRIME_FRESH` when it builds inside the folder that
+      `PRIME_FRESH_INSTALL` names); and while `PRIME_HELPER_IMAGE` is set.
+      `build.rs` stops the build when that variable is set but cargo builds
+      elsewhere (a `build.build-dir` in a cargo config: `tool/install.sh` sets
+      `CARGO_BUILD_BUILD_DIR` to its folder). `prime version` tells the same
+      without a calculator, and, like the commands that write, names the
+      repository whose sources it checked. Tests `build_hashed_alike`,
+      `checked_build` and `version_texts`.
     - **`CDPATH`.** `tool/install.sh`, `helper/build.sh` and
       `helper/sources.sh` unset it, so that their `cd` can't go to another
       folder of the same name.
@@ -732,9 +731,9 @@ while FW1 holds a framework program.
    - **After each change of the helper's image, do this test again,** before
      any of the tests below: the same command, then `prime restore before.bin
      --dry-run`, which must end with "Nothing to write." (the helper still
-     runs, and keeps running). That compares the whole NAND
-     with `before.bin`, like a backup and `prime compare`. The test's block
-     is empty, so nothing is lost if the new image is wrong.
+     runs, and keeps running). That compares the whole NAND with
+     `before.bin`, like a backup and `prime compare`. The test's block is
+     empty, so nothing is lost if the new image is wrong.
      - The image of milestone 2c (protocol 5, build `89e0b8abfe5aec4b`),
        with new time limits (rule 11) and announcements (rule 13):
        `prime write-test 2400` **passed 2026-12-19,** as the first time: 0x60
@@ -922,10 +921,11 @@ the calculator is left.
 - [x] **The conditions for it were met:**
   - tests A-G passed bit for bit, including the interrupted write (E) and HP's
     boot program (F);
-  - a known-good helper image is on record: protocol 5, build
-    `89e0b8abfe5aec4b`, SHA-256 `4cd6a078e09574889ddbae87771a87031cd91489f8ae4ca7d332f40331ec0182`
-    (`helper/prime-helper.imx.sources`). It is the image that passed tests B to
-    G, and it is still the one in `prime`. So test B need not be run again.
+  - a known-good helper image is on record (`helper/prime-helper.imx.sources`):
+    protocol 5, build `89e0b8abfe5aec4b`, SHA-256
+    `4cd6a078e09574889ddbae87771a87031cd91489f8ae4ca7d332f40331ec0182`. It is the
+    image that passed tests B to G, and it is still the one in `prime`. So test
+    B need not be run again.
 - [x] **The procedure of writing did not change:** the rules of 2.1, the order of
   the blocks, and what is checked before and after. Only texts did, and how the
   options get there.

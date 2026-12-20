@@ -469,10 +469,10 @@ photo of the calculator's screen. If only blocks 0-3 are in the way, `--skip`
 with the blocks that the error names restores all the others.
 
 The last resort is the older `prime`, which did all this with a small Linux on
-the calculator (up to commit `cace871`). It checks less: whatever is in blocks
-0-3 now, it erases them and writes them as they are in the backup. So use it
-only with a backup of this same calculator, and not with one that `prime` called
-damaged. In the folder of this repository:
+the calculator (up to commit `cace871`). It checks less: if one of blocks 0-3
+differs from the backup, it erases that block, whatever is in it, and writes it
+as it is in the backup. So use it only with a backup of this same calculator,
+and not with one that `prime` called damaged. In the folder of this repository:
 
 ```sh
 git worktree add ../prime-with-linux cace871
@@ -487,7 +487,8 @@ is not in `~/.cache/hp-prime-g2` yet. The second one asks before it writes. For
 blocks 0-3 it restarts the calculator once more, and then asks for recovery
 mode again. The README.md in that folder describes it in full. If git does not
 know the commit, take the one before `tool/mem32` was removed
-(`git log --oneline -- tool/mem32`).
+(`git log --oneline -- tool/mem32`). Afterwards,
+`git worktree remove ../prime-with-linux` deletes the folder again.
 
 ### How `prime install` writes the flash
 
