@@ -1,4 +1,4 @@
-# hp-prime-g2: bare-metal Rust framework for the HP Prime G2 calculator
+# Bare-metal Rust framework for the HP Prime G2 calculator
 
 A small framework for writing your own programs for the HP Prime G2 calculator in
 Rust, with [Embassy](https://embassy.dev) for async tasks and timers. Your
