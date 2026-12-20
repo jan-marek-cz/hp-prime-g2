@@ -41,6 +41,7 @@ pub unsafe fn enable(framebuffer: usize) {
         }
     };
     map(0x00A, 1, DEVICE); // interrupt controller
+    map(0x018, 1, DEVICE); // NAND: its DMA (APBH), controller (GPMI) and ECC (BCH)
     map(0x020, 3, DEVICE); // peripherals (AIPS 1-3)
     map(0x800, 256, CACHED); // DDR
     map(framebuffer >> 20, 1, UNCACHED);
@@ -77,6 +78,21 @@ pub unsafe fn enable(framebuffer: usize) {
             options(nostack),
         );
     }
+}
+
+/// Fill the `.dma` section with zeros. It is not part of the image (like the
+/// framebuffer), so it holds whatever was in the RAM before.
+///
+/// # Safety
+/// Must be called once, before anything uses `.dma`.
+pub unsafe fn clear_dma() {
+    unsafe extern "C" {
+        static mut __sdma: u8;
+        static mut __edma: u8;
+    }
+    let start = &raw mut __sdma;
+    let end = &raw mut __edma;
+    unsafe { core::ptr::write_bytes(start, 0, end as usize - start as usize) };
 }
 
 /// Invalidate one cache level by set/way. Both levels have 64-byte lines.

@@ -1,0 +1,20 @@
+[package]
+name = "prime-helper"
+version = "0.1.0"
+edition = "2024"
+description = "Runs from RAM on the calculator and reads its NAND flash for `prime`"
+publish = false
+
+[dependencies]
+hp-prime-g2 = { path = ".." }
+# Shared with `prime` on the computer, which runs its tests.
+prime-protocol = { path = "../tool/protocol" }
+
+# The versions the framework uses.
+embassy-executor = "0.10"
+embassy-futures = "0.1.2"
+embassy-sync = "0.9"
+embassy-time = "0.5.2"
+critical-section = "1.2"
+embedded-graphics = "0.8"
+heapless = "0.9"

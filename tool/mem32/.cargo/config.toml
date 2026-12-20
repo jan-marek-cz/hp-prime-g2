@@ -1,8 +1,0 @@
-# A static program for the helper Linux (32-bit ARM). There is no Rust target
-# for it without a C library, so it is built for the bare-metal target, with
-# its own entry point and system calls: a static ELF file that Linux runs.
-[build]
-target = "armv7a-none-eabihf"
-
-[target.armv7a-none-eabihf]
-rustflags = ["-C", "link-arg=-z", "-C", "link-arg=max-page-size=4096"]

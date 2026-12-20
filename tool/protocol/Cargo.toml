@@ -1,0 +1,13 @@
+[package]
+name = "prime-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "What `prime` and its helper on the calculator say to each other over USB"
+publish = false
+
+# No dependencies: this builds for the calculator (no_std) and for the computer.
+[dependencies]
+
+[features]
+# `fake::FakeChip`, a NAND in memory for tests on the computer (needs std).
+fake = []

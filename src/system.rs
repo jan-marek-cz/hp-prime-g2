@@ -43,10 +43,10 @@ pub use crate::pmic::Error as PowerError;
 //
 // This works on a real G2. Lefony OS tried the same registers with `bmode
 // usb`'s value, a boot device that doesn't exist, and got a black screen with
-// no USB every time. Their system ran its own USB driver, though, and so
-// does the helper Linux of `prime`, whose watchdog restart missed recovery mode
-// too. Programs built with this crate leave USB alone, and their restart has
-// reached recovery mode on a real Prime.
+// no USB every time. Their system ran its own USB driver, though. So did the
+// small Linux that `prime` used at first, and its watchdog restart missed
+// recovery mode too. Programs built with this crate leave USB alone, and their
+// restart has reached recovery mode on a real Prime.
 
 const GPR9: usize = SRC + 0x40;
 const GPR10: usize = SRC + 0x44;
@@ -112,6 +112,19 @@ pub fn restart_into_recovery() -> ! {
     restart()
 }
 
+/// Restart the calculator into the program in the flash, also when Esc at the
+/// start chose recovery mode before (this clears what
+/// [`restart_into_recovery`] set). After the tweezers the chip still goes to
+/// recovery mode, until RESET.
+///
+/// A program that used USB has to restart this way: after USB the boot ROM's
+/// recovery mode has hung with a black screen (see "Restarting" above).
+pub fn restart_into_flash() -> ! {
+    modify(GPR10, USE_GPR9, 0);
+    write(GPR9, 0);
+    restart()
+}
+
 /// Whether [`restart`] leads to recovery mode, and not to the program in the
 /// flash.
 pub fn restarts_into_recovery() -> bool {
@@ -147,11 +160,11 @@ pub(crate) fn check_esc_at_start() {
 //
 // The On key is not part of the keypad. It reaches the processor's power button
 // input (SNVS), which shows it in SNVS_HPSR, and the power chip. Turning off
-// works like Linux's `snvs_poweroff`: the processor stops asking the power chip
-// for power (SNVS_LPCR: DP_EN and TOP). The power chip is set up first so that it
-// then goes fully off, and so that On turns it on again, as Lefony OS does on a
-// G2 (see `pmic`). After that the calculator starts like after RESET. This works
-// on a real G2.
+// works like in HP's firmware and like Linux's `snvs_poweroff`: the processor
+// stops asking the power chip for power (SNVS_LPCR: DP_EN and TOP), and the chip
+// switches everything off but that input. On then makes the processor ask again,
+// and the calculator starts like after RESET. `let_on_key_turn_on` makes sure
+// that a short press is enough for that, and that the chip listens.
 
 const SNVS_HPSR: usize = SNVS + 0x14;
 /// In HPSR: whether the On key is down.
@@ -159,6 +172,10 @@ const ON_KEY: u32 = 1 << 6;
 const SNVS_LPCR: usize = SNVS + 0x38;
 /// In LPCR: "dumb" power chip mode (DP_EN), and turn off power (TOP).
 const TURN_OFF: u32 = 1 << 5 | 1 << 6;
+/// In LPCR: how long On has to be down to turn on (ON_TIME). Both bits 0 are
+/// 500 ms, and that is what the chip starts with.
+const ON_TIME: u32 = 3 << 20;
+const ON_TIME_50_MS: u32 = 1 << 20;
 /// How long after Shift the On key still turns off.
 const AFTER_SHIFT: Duration = Duration::from_secs(2);
 
@@ -227,6 +244,14 @@ pub(crate) fn off_keys_pressed() -> bool {
     })
 }
 
+/// Make sure that a short press on On turns the calculator on again after
+/// [`power_off`]. The processor keeps this setting while it is off.
+pub(crate) fn let_on_key_turn_on() {
+    modify(SNVS_LPCR, ON_TIME, ON_TIME_50_MS);
+    // Should this fail, On may have to be held for more than a second.
+    let _ = pmic::let_on_key_turn_on();
+}
+
 /// Turn the calculator off. On turns it on again, and then the program in the
 /// flash starts. A program that was uploaded is gone then: it only lived in
 /// RAM. Shift and then On does this, see [`set_shift_on_turns_off`].
@@ -238,7 +263,6 @@ pub fn power_off() -> ! {
         feed_watchdog();
         block_for(Duration::from_millis(10));
     }
-    let _ = pmic::prepare_power_off();
     modify(SNVS_LPCR, 0, TURN_OFF);
     // The power is gone within milliseconds. Should it stay on, start again
     // rather than sit there with a dark screen.

@@ -19,8 +19,8 @@ program runs directly on the hardware, with no operating system. It gets:
 
 The program is loaded into RAM over USB. Nothing is written to the calculator's
 flash: a press on RESET always brings back the normal HP firmware. To keep a
-program on the calculator, `prime install` puts it into the flash, and
-`prime restore` brings the HP firmware back (see "The prime tool").
+program on the calculator, `prime install` puts it into the flash, and with a
+backup it puts the HP firmware back (see "The prime tool").
 
 Only for the **G2** (model 2AP18AA, NXP i.MX6ULL, Cortex-A7). The older G1 has a
 completely different processor.
@@ -57,11 +57,16 @@ completely different processor.
    On macOS this asks for your password: only root may take the USB device
    over from the system. The screen turns on after about a second.
 
-**The next upload** needs recovery mode again: step 2 with the tweezers. Once
-a program made with this framework is in the flash (`prime install`, see "The
-prime tool"), there is a way without tweezers: hold **Esc**, press RESET, and
-keep holding Esc for two seconds. The program in the flash then goes to
-recovery mode instead of starting.
+**The next upload** needs recovery mode again: step 2 with the tweezers. There
+is a way without them: hold **Esc**, press RESET, and keep holding Esc. The
+calculator then goes to recovery mode instead of starting. This works:
+
+- with a program made with this framework in the flash (`prime install`): keep
+  holding Esc for two seconds
+- with the HP system, once `prime` has added the Esc check to it (`prime esc`):
+  keep holding Esc until the green LED lights up
+
+See "The prime tool". "A new calculator" there goes through it step by step.
 
 **Shift, then On** turns the calculator off, unless the program switched that
 off. **On** turns it on again, and the program in the flash starts (the HP
@@ -80,6 +85,7 @@ system, or yours). An uploaded program is gone then: it only lived in RAM.
 | `calculator` | A calculator with exact fractions, derivatives, integrals, solving and factoring ([tpt-symbolic](https://github.com/tpt-solutions/tpt-symbolic)) |
 | `gui` | Switches, buttons, a bar and a gauge with [embedded-gui](https://crates.io/crates/embedded-gui): the switches control the LEDs, the bar the brightness |
 | `flight` | A small 3D game: fly over a plain at sunset, past blocks, and collect crystals; the arrows steer. Its own little 3D renderer on a `Canvas` |
+| `lichen` | A board game on hexagonal cells, for two or against the computer (three levels), with a finger or the keys. The computer thinks while the screen goes on |
 | `python` | Write a Python program on the calculator and run it ([MicroPython](https://micropython.org)); starts with a demo program, see below |
 
 Run any of them with `cargo run --release --example <name>`. The first lines of
@@ -106,6 +112,17 @@ each file say how to use it.
   each). It gets faster. After a crash, an arrow starts the next flight. The
   green LED is on during a flight, blue flashes for a crystal, red shows a
   crash. The number at the bottom right counts frames per second (60 at most).
+- `lichen`: two lichens, Moss (green) and Rust (orange), spread over a stone. In
+  the menu, Up and Down choose a line, Left and Right change it: a friend or the
+  computer (easy, medium, hard), your side and one of five stones. Enter starts.
+  Choose one of your patches, then a free cell. Next to the patch (a dot) it
+  grows: the old patch stays. Two cells away (a ring) it leaps: the old cell is
+  free again. All patches of the other side that touch the new one become yours.
+  When the side to move can't, the other one gets the cells that are still free,
+  and whoever has more wins. After 40 leaps in a row the game ends too. Play with
+  a finger or with the arrows and Enter; Esc lets go of a patch or opens the
+  menu, Backspace takes a move back. The green LED means Moss's turn, the red one
+  Rust's, and blue that the computer is thinking (1.5 seconds at most).
 - `python`: runs a start program that greets you and shows large integers, 40
   digits of pi, primes, Fibonacci numbers, fractions and a sine wave. Press a
   key to see and change the program (Shift+Up/Down: a page), Shift+Enter runs
@@ -249,48 +266,141 @@ files, `time` or `random`; `import` finds only these built-in modules.
 |---|---|
 | `prime flash [EXAMPLE \| FILE]` | Builds an example and starts it, like `cargo run`. Or starts a finished `.imx` boot image or ELF file. Without a name it shows a list to choose from |
 | `prime backup [FILE]` | Copies the calculator's whole flash memory (NAND, 512 MiB) into one file: the HP firmware, settings, your programs and data |
-| `prime restore FILE` | Writes such a backup back to the calculator |
-| `prime install [EXAMPLE \| FILE] [--ask]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET. Doesn't ask first, unless `--ask` |
+| `prime restore FILE` | Writes such a backup back to the calculator: only the blocks that differ, after asking |
+| `prime install [EXAMPLE \| FILE \| BACKUP] [--ask]` | Puts a program into the flash, in place of HP's boot program, so that the calculator starts it by itself after RESET. With a backup: puts the HP system back, with the Esc check. Doesn't ask first, unless `--ask` |
+| `prime esc [--ask]` | Adds the Esc check to the HP system in the flash: Esc held while it starts then leads to recovery mode, without tweezers |
+| `prime compare OLD NEW` | Compares two backup files and says whether they hold the same. Needs no calculator |
+| `prime version` | Says which helper `prime` carries (see "The helper"), and whether it may write with it. Needs no calculator |
 
-Install it once, from this folder:
+Install it from this folder, and again after any change to the sources:
 
 ```sh
-cargo install --path tool
+sh tool/install.sh
 ```
 
-Or run it without installing: `cd tool && cargo run --release -- backup`.
+It builds `prime` from nothing, in `target/prime-install`, and installs it as
+`cargo install` does. Only a `prime` installed so writes to the calculator's
+flash: `install`, `esc` and `restore` check first that it was built from the
+sources as they are now, and if not, they say what to do. The other commands
+also run without installing: `cd tool && cargo run --release -- backup`.
 
-Every command needs the calculator in recovery mode (black screen): use the
-tweezers as in step 2 above, or hold Esc while pressing RESET once a program of
-yours is in the flash. `prime` uses `uuu` like `cargo run` does, so on macOS it
-asks for your password. At the end of `backup`, `restore` and `install`,
-`prime` restarts the calculator and says what it sees. After Esc and RESET,
-the HP system (or the installed program) then starts by itself; after the
-tweezers, the screen stays black until you press RESET. The next command needs
-recovery mode again.
+Every command but `compare` and `version` needs the calculator in recovery mode
+(black screen): use the tweezers as in step 2 above, or hold Esc while pressing
+RESET once a program of yours, or the HP system with the Esc check, is in the
+flash. `prime` uses `uuu` like `cargo run` does, so on macOS it asks for your
+password.
+
+At the end of `backup`, `restore`, `install` and `esc`, `prime` restarts the
+calculator and says what it sees. What comes next depends on how you got to
+recovery mode:
+
+- **With Esc:** the HP system (or the installed program) starts by itself. The
+  next command needs recovery mode again.
+- **With the tweezers:** the calculator goes back to recovery mode, and the
+  screen stays black. You can run the next command right away. RESET starts the
+  program in the flash.
+
+### A new calculator
+
+A calculator with HP's software as it came needs the tweezers once. After these
+steps, Esc does their job. The Esc check works on a real G2, where `prime
+install` had put it in. The `prime esc` of step 4 puts in the same check, but
+has run only on the computer so far (see "Status").
+
+1. Install `uuu` ("Running an example", step 1) and `prime` (above).
+2. Get to recovery mode with the tweezers ("Running an example", step 2).
+3. Run `prime backup`, and keep the file: it brings HP's program back if
+   something goes wrong. At the end the calculator goes back to recovery mode by
+   itself, so don't press RESET yet.
+4. Run `prime esc`. It adds the Esc check to the HP system in the flash (see
+   "The Esc check in the HP system"). If it doesn't find the calculator, repeat
+   step 2 first.
+5. Press RESET: the HP system starts.
+
+From then on, hold Esc, press RESET, and keep holding Esc until the green LED
+lights up. The calculator is then in recovery mode, ready for any command of
+`prime`. Two things take the check out again:
+
+- **An update of HP's firmware:** repeat the steps, from step 2 on.
+- **`prime restore` with the backup from step 3**, which was made before the
+  check was there. To put the HP system back later, use `prime install` with
+  that backup: it adds the check.
 
 ### Backup
-
-The boot ROM can load programs into RAM but cannot read the flash. So `backup`
-and `restore` first start a small helper Linux on the calculator. It comes from
-the [prinux](https://github.com/zephray/prinux) project by Wenting Zhang (release
-v0.1). `prime` downloads it once (35 MiB) into `~/.cache/hp-prime-g2` and checks
-it against fixed SHA-256 sums. The helper reads the flash with `nanddump`, and
-`uuu` copies it to the computer in parts of 32 MiB, each checked with SHA-256.
 
 ```sh
 prime backup
 ```
 
-This writes `hp-prime-backup-<date>-<time>.bin`, 528 MiB in size. It holds the
-4096 blocks of 128 KiB, plus the 64 spare bytes of each 2 KiB page, exactly as
-they are on the chip: with no error correction applied, bad blocks included. The
-first 4 KiB are a text header: `head -c 4096 FILE` shows the date, the sizes,
-the SHA-256 of the data and the chip's ID. Nothing is written to the calculator.
-It takes about 10 minutes. The computer needs about 1.1 GB of free disk space
-while it runs.
+This writes `hp-prime-backup-<date>-<time>.bin`, 528 MiB in size, in about 4
+minutes. It holds the 4096 blocks of 128 KiB, plus the 64 spare bytes of each
+2 KiB page, exactly as they are on the chip: with no error correction applied,
+bad blocks included. The first 4 KiB are a text header: `head -c 4096 FILE`
+shows the date, the sizes, the SHA-256 of the data and the chip's ID. Nothing
+is written to the calculator.
 
-Make a backup once and keep it somewhere safe.
+Make a backup once and keep it somewhere safe. To check it, make a second one
+and compare the two:
+
+```sh
+prime compare first.bin second.bin
+```
+
+`compare` reads only the two files and checks each against its SHA-256. It
+compares them block by block, counts the pages that differ in one or two bits
+only (normal for raw reads, see "Restore"), lists the blocks that differ
+beyond that, and ends with a verdict. If blocks differ, it ends with an error
+status. If the HP system ran between the two backups, it may have changed a few
+blocks.
+
+### The helper
+
+The boot ROM can load programs into RAM but cannot read the flash. So `backup`,
+`restore`, `install` and `esc` first start a small program on the calculator,
+the helper. It is made with this framework (`helper/`) and built into `prime`.
+Like `prime flash`, `prime` loads it into RAM through recovery mode. It then
+talks to `prime` over USB: it reads the flash raw, block by block, and erases
+and writes the blocks that `prime` tells it to.
+
+- **Its screen** shows what it is doing, and any error. If something goes
+  wrong, the screen may say more than `prime`.
+- **If a command stops halfway,** the helper usually keeps running, and the same
+  command uses it again, with no recovery mode needed. Or press RESET: the
+  calculator then starts the program in its flash. But don't if the screen says
+  that blocks are left to write (see "What `prime` writes").
+- **USB:** the helper shows up as a USB device of its own, `1209:0001`. That is
+  [pid.codes](https://pid.codes/1209/0001/)' shared test ID, used for now: fine
+  for testing at home, but not unique, so a released `prime` needs its own.
+  `prime` therefore also checks the device's name, `prime helper`, and leaves
+  any other device with that ID alone (it says so when it sees one).
+  Only loading the helper goes through `uuu` (and so through sudo on macOS);
+  then `prime` talks to the helper directly, with no sudo. The first time,
+  macOS may ask whether to allow the accessory to connect: click Allow. On
+  Linux, a normal user needs a udev rule for it, for example in
+  `/etc/udev/rules.d/70-hp-prime-g2.rules`:
+
+  ```
+  SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", TAG+="uaccess"
+  ```
+
+  Then run `sudo udevadm control --reload` and plug the calculator in again.
+- **Only the G2's flash chip:** the backup file holds the bytes of a page in an
+  order that depends on the chip (see "How `prime install` writes the flash").
+  `prime` knows that order only for the G2's Hynix H27U4G8F2DTR (ID
+  `ad dc 90 95`, 4096 blocks of 64 pages of 2048 + 64 bytes). With any other
+  chip it stops before it reads anything.
+- **After changing the helper:** `prime` carries the helper's boot image,
+  `helper/prime-helper.imx`, and only a rebuilt `prime` carries a new one.
+  After a change to `helper/`, `tool/protocol/` or the framework, run
+  `sh helper/build.sh`, then `sh tool/install.sh` again; the install stops
+  while the image does not match the helper's sources (the record
+  `helper/prime-helper.imx.sources` next to it).
+- **Which helper:** the helper reports the start of that record's hash as
+  its build ID, and `prime` uses only the helper it carries: a helper of
+  another build or protocol version that runs already, it refuses, and says
+  to start again from recovery mode.
+- **To try out a changed helper** without reinstalling, see
+  `PRIME_HELPER_IMAGE` under "Settings".
 
 ### Restore
 
@@ -300,30 +410,28 @@ Try it with `--dry-run` first:
 prime restore hp-prime-backup-2026-12-18-1430.bin --dry-run
 ```
 
-This reads the flash again and compares it with the backup, block by block. It
-lists the blocks that differ, and writes nothing. Right after a backup, it should
-find no differences. Without `--dry-run`, it then asks. If you type `yes`, it
-erases and writes only the blocks that differ, then reads them back to check.
+This reads the flash and compares it with the backup, block by block. It lists
+the blocks that differ, and writes nothing. Right after a backup, it should
+find no differences. The helper keeps running, so the restore itself then needs
+no recovery mode:
+
+```sh
+prime restore hp-prime-backup-2026-12-18-1430.bin
+```
+
+Before it writes, it asks. If you type `yes`, it erases and writes only the
+blocks that differ, and reads them back to check.
 
 - **Another calculator:** a backup from another calculator is refused, because
   the chip ID (from the processor's fuses) differs and the backup holds that
-  calculator's data.
-  `--other-calculator` allows it.
+  calculator's data. `--other-calculator` allows it. Blocks 0-7, this
+  calculator's own tables for the boot ROM, stay as they are in any case.
 - **One or two changed bits** in a page are normal for flash memory. The
   firmware's error correction fixes them, so the restore leaves such pages alone.
-- **The boot table, blocks 0-3:** at power-on, the processor finds the program
-  to start through a table (the FCB), stored four times in blocks 0-3. Linux
-  treats these blocks as bad and won't erase them. If they differ from the
-  backup, the calculator restarts once more, and U-Boot erases them before the
-  helper Linux starts. Then they are written and checked like the others. So a
-  backup also brings the HP system back after another program was made to
-  start by itself.
-- **Stuck blocks:** other blocks marked bad are never erased. The restore lists
-  them as "stay as they are". On a healthy calculator, these are only the
-  blocks that came bad from the factory, and they are bad in the backup too.
-- **`--rewrite 0-3`** writes these blocks even if they are the same as in the
-  backup. `prime restore FILE --rewrite 0-3` tests the way through U-Boot
-  without changing anything.
+- **`--only 12-13`** writes no other blocks, and **`--skip 20,30-31`** leaves
+  blocks as they are. If that would leave a boot program in pieces, the restore
+  warns before it asks.
+- **`--rewrite 14`** writes blocks even if they are the same as in the backup.
 
 ### Install
 
@@ -334,32 +442,149 @@ itself, with no computer:
 prime install hello
 ```
 
-It builds the example (or takes an `.imx` or ELF file) and starts the helper
-Linux. From the calculator it reads where the program goes and in which format,
-and checks that format (see below). Then it says which blocks it will write and
+It builds the example (or takes an `.imx` or ELF file) and starts the helper.
+From the calculator it reads where the program goes and in which format, and
+checks that format (see below). Then it says which blocks it will write and
 what is in them now, and goes on without asking: it erases and writes them,
 reads them back to check, and restarts the calculator. A small program needs
 one block of 128 KiB; `python` needs two. With `--ask`
 (`prime install hello --ask`) it asks first and writes only if you type `yes`.
 
 Make a backup with `prime backup` first, if you don't have one yet: it is the
-only way back to the HP system. `install` doesn't use it.
+only way back to the HP system.
 
 - **What changes:** only the first blocks of HP's boot program, from block 12
   on. The boot table, the list of bad blocks and HP's data, settings and
   programs stay as they are. The HP system can't start until you restore it.
-- **The way back:** `prime restore BACKUP`, in recovery mode, with a backup made
-  before the install. It writes HP's boot program back. These are normal blocks,
-  so no U-Boot step is needed.
+- **The way back** to the HP system, in recovery mode, with a backup made before
+  the install: `prime install BACKUP` puts HP's boot program back, with the Esc
+  check (see below), and leaves HP's data as it is now. `prime restore BACKUP`
+  makes everything as it was in the backup, so without the check.
 - **Recovery mode** with a program in the flash: hold Esc, press RESET and keep
   holding Esc for two seconds (see "Recovery mode from the flash"). The
-  tweezers always work, because the boot ROM checks
-  them before it reads the flash.
+  tweezers always work, because the boot ROM checks them before it reads the
+  flash.
 - **Another program:** run `install` again; it replaces the one there. The same
   program again changes nothing.
 - **Nothing read is kept:** what `install` reads from the calculator is only
-  used for the checks before writing. Each copy is deleted as soon as it has
-  been read.
+  used for the checks before writing.
+
+### The Esc check in the HP system
+
+HP's own program doesn't look at Esc when it starts, so from the HP system only
+the tweezers lead to recovery mode. `prime` can add a small check to it, with
+one of these commands:
+
+```sh
+prime esc                  # to the HP system that is in the flash
+prime install BACKUP       # if a program of yours is in the flash instead
+```
+
+The second one takes HP's boot program from the backup. HP's data and yours
+stay as they are now. Both commands need recovery mode, so from the HP system
+it takes the tweezers one last time. If you don't have a backup yet, make one
+first, with `prime backup`: the tweezers once are enough for both (see "A new
+calculator"). From then on:
+
+**Hold Esc, press RESET, and keep holding Esc until the green LED lights up.**
+
+This takes a few seconds, because HP's program is loaded first. The screen stays
+black, and the calculator is in recovery mode. RESET without Esc ends that. If
+Esc isn't held, the HP system starts as always.
+
+- **What changes:** two pages of 2 KiB, both in block 12. The check is 452 bytes
+  of machine code (`tool/esc-check/main.rs`). It goes into 4 KiB that HP left
+  empty, and the header of HP's program now names it as the place to start. It
+  puts back every register it changed, then goes on to HP's first instruction.
+- **Only HP's program:** `prime` adds the check only to a program that is laid
+  out as HP's on the G2. If it is another version than the one the check was
+  made for, `prime` says so.
+- **Why a backup first:** `prime esc` changes HP's program right in the flash,
+  and saves nothing on the computer. Should the calculator lose power while the
+  block is written, only a backup brings HP's program back.
+- **After an update of HP's firmware** the check is gone, because the update
+  writes a new boot program. Make a new backup then, as an older one holds the
+  older HP system, and run `prime esc` again, as with a new calculator. Until
+  that is done, recovery mode takes the tweezers.
+- **If the HP system doesn't start with the check:** hold Esc as above, or use
+  the tweezers, and run `prime restore BACKUP --only 12`, with a backup of the
+  same HP version. It puts HP's program back as it was, and leaves all else
+  alone. The same command takes the check out again, if you don't want it any
+  more. A backup made while the check is there has it too.
+
+### What `prime` writes
+
+`restore`, `install` and `esc` write in the same careful way:
+
+- **Only when told to.** The helper erases and writes only right after `prime`
+  unlocked it with the calculator's chip ID, one command at a time. `backup`
+  never does that.
+- **Only blocks that differ.** The helper erases a block, writes it, and checks
+  every page. Then `prime` reads the block back and compares it: every bit has
+  to be the same. If not, the block is written once more, and if that fails
+  too, `prime` stops and says what to do.
+- **Never a bad block:** neither blocks with a bad-block mark, now or in the
+  backup, nor blocks in the boot ROM's list of bad blocks. The restore names
+  those that differ.
+- **The boot table, blocks 0-3:** at power-on, the processor finds the program
+  to start through a table (the FCB), stored four times in blocks 0-3. The
+  calculator needs one of these copies to start, most likely the one in block 0
+  or 1. `install` and `esc` never write them. `restore` writes those that
+  differ: after all other blocks, one at a time, and each only while the
+  calculator has a good copy that it can start from instead. The backup has to
+  be this calculator's, and its table has to say the same as the one on the
+  calculator. If something is not as it should be, the restore writes nothing,
+  and says why. `--skip 0-3` leaves those blocks as they are.
+- **If it stops halfway,** because the cable was pulled for example: don't press
+  RESET. The helper keeps running on the calculator's battery, and its screen
+  says in red how many blocks are left to write. Plug the cable in again and
+  run the same command: it compares first, and writes what still differs. Until
+  then, the helper refuses to restart the calculator, whatever other command
+  of `prime` you run.
+- **If the calculator no longer starts:** recovery mode with the tweezers always
+  works, since the boot ROM checks them before it reads the flash. Then
+  restore the backup.
+
+### When `prime` can't go on
+
+`prime` stops rather than guess. These faults of the flash it does not repair:
+
+- The calculator's own boot table can't be read, or says something else than the
+  one in the backup.
+- One of blocks 0-3 holds something that is neither a copy of the table nor
+  erased, or the copies in blocks 0 and 1 are both damaged.
+- The helper can't read a block, or can't write one that a program needs.
+
+The calculator is not lost then. The boot ROM can't be overwritten, so recovery
+mode with the tweezers always works, and `prime flash` runs programs from RAM
+whatever the flash holds.
+
+First do what the error says, and run the same command once more from a fresh
+start: RESET, recovery mode. If it ends the same way, keep the output and take a
+photo of the calculator's screen. If only blocks 0-3 are in the way, `--skip`
+with the blocks that the error names restores all the others.
+
+The last resort is the older `prime`, which did all this with a small Linux on
+the calculator (up to commit `cace871`). It checks less: if one of blocks 0-3
+differs from the backup, it erases that block, whatever is in it, and writes it
+as it is in the backup. So use it only with a backup of this same calculator,
+and not with one that `prime` called damaged. In the folder of this repository:
+
+```sh
+git worktree add ../prime-with-linux cace871
+cd ../prime-with-linux/tool
+cargo run --release -- restore BACKUP --dry-run
+cargo run --release -- restore BACKUP
+```
+
+Give `BACKUP` with its full path. Each of the two restores needs recovery mode
+first. The first one only compares. It also downloads the Linux (35 MiB), if it
+is not in `~/.cache/hp-prime-g2` yet. The second one asks before it writes. For
+blocks 0-3 it restarts the calculator once more, and then asks for recovery
+mode again. The README.md in that folder describes it in full. If git does not
+know the commit, take the one before `tool/mem32` was removed
+(`git log --oneline -- tool/mem32`). Afterwards,
+`git worktree remove ../prime-with-linux` deletes the folder again.
 
 ### How `prime install` writes the flash
 
@@ -379,66 +604,37 @@ writes the program where HP's boot program starts, in the same page layout:
 - The image starts with 1 KiB of 0xFF, then the `.imx` boot image, whose header
   (IVT) is at 0x400. The rest of the last block is filled with pages of 0xFF.
 
-Linux uses a different layout for the same pages: 10 bytes of metadata and a
-code that corrects 2 bits per part. `nanddump --noecc` and `nandwrite --noecc`
-translate between the chip and that view bit by bit, the same way in both
-directions. So `prime` computes HP's layout, translates it into Linux's view,
-and writes it with `nandwrite`. Before it writes, every install reads HP's
-second, spare boot program from the calculator, which it never writes, and runs
-it through the same code: at least 9 in 10 of its 175 pages must come out bit
-for bit as they are on the chip. On a real backup, all 4093 pages of both boot programs did. The list
-of bad blocks is read too: a bad block where the program goes is refused.
+Before it writes, every install reads HP's second, spare boot program from the
+calculator, which it never writes, and runs it through the same code: at least 9
+in 10 of its 175 pages must come out bit for bit as they are on the chip. On a
+real backup, all 4093 pages of both boot programs did. The list of bad blocks is
+read too: a bad block where the program goes is refused.
 
-The boot table has a layout of its own (40 wrong bits per 128 bytes), and HP
-stored it with two wrong bytes on purpose. These make Linux treat blocks 0-3 as
-bad, so it never writes them.
+Backup files hold the pages in another order, the one Linux gives them
+(`nanddump --noecc --oob`), because the first backups were made with Linux. It
+uses a different layout for the same pages: 10 bytes of metadata and a code that
+corrects 2 bits per part. `prime` translates between the chip and that view bit
+by bit, the same way in both directions (`tool/src/nand.rs`).
+
+The boot table has a layout of its own (40 wrong bits per 128 bytes). It ends at
+byte 1576 of its page, and HP filled the rest with zeros, also byte 2048, where
+a bad block has its mark. So blocks 0-3 look bad, although they are not.
 
 A program started from the flash finds the chip as the boot ROM left it after
 reading the flash, not as after recovery mode over USB. The framework therefore
 starts the USB clock (PLL3) itself, because the screen's clock comes from it.
 
-### How U-Boot erases blocks 0-3
+### How the helper restarts the calculator
 
-The helper Linux is started by U-Boot, from the same prinux release. When it
-runs from USB, it uses its built-in settings and runs the command in
-`bootcmd_mfg`, which starts Linux. For a restore of blocks 0-3, `prime` makes a
-copy, `u-boot-scrub.imx` in the cache, in which `bootcmd_mfg` starts with
-`nand scrub -y 0x0 0x80000;`. That command erases blocks even when they are
-marked bad. The two settings for booting over a network are removed to make
-room, since the calculator has no network. The rest of the file, its size and
-its boot header stay the same. Afterwards `prime` reads Linux's boot messages:
-if Linux still lists one of these blocks as bad, it stops, and nothing is
-written.
-
-### Why not prinux's own backup script
-
-prinux comes with its own `backup_nand.uu`, but it starts Linux with a device
-tree that contains `nand-on-flash-bbt`. With it, Linux writes a bad-block table
-into the last blocks of the flash, over HP's data, before the backup even
-starts. `prime` instead uses `imx6ull-14x14-prime-nobbt.dtb` from the same
-release, which differs only in that one line. As a second check, `prime` stops
-before reading anything if the kernel log says a table was written.
-
-The helper Linux has no `reboot` command. To restart, `prime` asks the kernel
-directly (`echo b > /proc/sysrq-trigger`). That uses the same watchdog reset as
-the framework's restart, which came back in recovery mode on a real G2. After
-the helper Linux it doesn't: the screen stays black and nothing shows up on
-USB until RESET. Why is not known yet; Lefony OS saw the same after running
-its own USB driver. So when `prime` needs recovery mode again in the middle of
-a restore, it asks for the tweezers (or Esc and RESET) and waits.
-
-Before it restarts, `prime` clears the two registers that Esc at the start sets
-(SRC_GPR9 and bit 28 of SRC_GPR10, see "Recovery mode from the flash"). A
-watchdog reset keeps them, so the boot ROM would head for recovery mode again
-and hang there; without them it starts the program in the flash. On a real G2
-(2026-12-18) the program from `prime install` then started right away, without
-RESET. The helper Linux has no
-`devmem` to write a register, so `prime` brings its own: `mem32`, a 2 KB
-program in `tool/mem32` (`mem32 ADDRESS [VALUE]`), built by its `build.sh`
-and sent along with the scripts. The tweezers choose recovery mode until
-RESET, and no register changes that. The reset controller's registers, as the
-helper Linux finds them, go into `~/.cache/hp-prime-g2/run/info.txt` as `diag:`
-lines.
+At the end, the helper restarts the calculator with the chip's watchdog. Before
+that it clears the two registers that Esc at the start sets (SRC_GPR9 and bit 28
+of SRC_GPR10, see "Recovery mode from the flash"). A watchdog reset keeps them,
+so the boot ROM would head for recovery mode again, and after a program that
+used USB it hangs there with a black screen. Without them it starts the program
+in the flash right away. The tweezers choose recovery mode until RESET, and no
+register changes that: after them, the calculator goes back to recovery mode
+(seen on a real G2 on 2026-12-20), and only RESET starts the program in the
+flash.
 
 ### Settings
 
@@ -446,16 +642,8 @@ lines.
 |---|---|
 | `PRIME_UUU` | Path to `uuu`, if it is not on the `PATH` |
 | `PRIME_SUDO` | `1`: run `uuu` with `sudo`; `0`: without. By default it uses `sudo` on macOS, unless you are root. On Linux, `uuu` without root needs udev rules: `uuu -udev` prints them |
-| `PRIME_CACHE` | Folder for the helper Linux and the temporary parts; default `~/.cache/hp-prime-g2` |
-
-If macOS reports a disk that is not readable while the helper Linux runs, click
-**Ignore**.
-
-If a command stops halfway, the helper Linux usually keeps running on the
-calculator. Run the same command again: `prime` sees the helper and uses it, no
-recovery mode needed. Or press RESET for the HP firmware; then the next command
-needs recovery mode again. A restore that was interrupted can simply be run
-again: it writes the blocks that still differ.
+| `PRIME_CACHE` | Folder for working files; default `~/.cache/hp-prime-g2`. `prime` makes a folder `run` in it for the helper's image, and empties that folder each time |
+| `PRIME_HELPER_IMAGE` | For `backup`, to read only: an ELF file or `.imx` boot image of the helper to start instead of the one built into `prime`, to try out a changed helper without reinstalling `prime`. While it is set, `prime` also takes a helper that runs already, of any build. Not for writing: `prime` does not write while it is set |
 
 ## Troubleshooting
 
@@ -467,6 +655,9 @@ again: it writes the blocks that still differ.
 | The program freezes, and after 5 s the screen goes dark | A task ran too long without `.await`; the watchdog restarted the calculator into recovery mode. See the rules above |
 | Red screen | A panic. The message says where. RESET, or Shift and then On |
 | "Touchscreen: ..." | The touch chip did not answer; the framework tries again every second |
+| "... blocks left to write: don't press RESET" | `prime install`, `prime esc` or `prime restore` stopped half way. Check the cable and run the same command again |
+| On doesn't turn the calculator on again | Hold On for two or three seconds. If that doesn't help, plug in the USB cable and press RESET. Programs built until 2026-12-20 need that. Build and install yours again, then a short press is enough. See "Turning off" |
+| The HP system starts although Esc is held | It has no Esc check (any more): `prime esc`, with the tweezers once. Or Esc was let go too early: hold it until the green LED lights up |
 
 The green LED goes on as soon as the program starts, before the screen.
 
@@ -491,8 +682,10 @@ The green LED goes on as soon as the program starts, before the screen.
 | `macros/` | The `#[hp_prime_g2::main]` attribute |
 | `memory.x` | Memory layout, used by the linker script from `aarch32-rt` |
 | `tools/run.sh` | ELF to `.imx` boot image, then upload with `uuu` |
-| `tool/` | The `prime` program for the computer: flash, backup, restore, install |
-| `tool/mem32/` | A tiny register tool for the helper Linux, which `prime` carries |
+| `tool/` | The `prime` program for the computer: flash, backup, restore, install, esc, compare |
+| `tool/esc-check/` | The Esc check that `prime` adds to HP's boot program: its source, and the machine code made from it |
+| `tool/protocol/` | What `prime` and the helper say over USB, and the helper's command loop, tested on the computer |
+| `helper/` | The helper, which `prime` starts on the calculator and carries as `prime-helper.imx` |
 
 Embassy has no HAL for the i.MX6ULL, so the framework brings its own small
 drivers. `embassy-executor` supports the CPU through `platform-cortex-ar`.
@@ -508,29 +701,44 @@ instead of the flash. The Prime has no card slot, so the boot ROM falls back to
 recovery mode. RESET clears both registers, and the program in the flash starts
 again.
 
-Esc held at the start uses this. A hang still restarts the program in the
-flash.
+Esc held at the start uses this, and so does the Esc check that `prime` adds to
+the HP system. A hang still restarts the program in the flash.
 
 This works on a real G2 (2026-12-18). Lefony OS tried the same registers with
 another value and got a black screen with no USB, every time. Their system ran
-its own USB driver, and the helper Linux of `prime`, which also runs one, didn't
-come back in recovery mode after its restart either. Programs made with this
-framework leave USB alone. Should it ever fail, RESET starts the program again,
-and the tweezers still lead to recovery mode.
+its own USB driver. So did the small Linux that `prime` used at first, and it
+didn't come back in recovery mode after its restart either. Programs made with
+this framework leave USB alone. Should it ever fail, RESET starts the program
+again, and the tweezers still lead to recovery mode.
 
 ### Turning off
 
 The On key is not part of the keypad. It goes to the processor's power button
 input (SNVS), where `system` reads it, and to the power chip (PF1550). Off
-works like Linux's `snvs_poweroff`: the processor stops asking the power chip
-for power (SNVS_LPCR: DP_EN and TOP). Before that, the power chip is told to go
-fully off then rather than to standby, and to come on again with On, with the
-settings Lefony OS uses on a G2 (PWRCTRL1 and PWRCTRL3, see `src/pmic.rs`). On
-then starts the calculator like RESET: from the flash.
+works as in HP's firmware, and like Linux's `snvs_poweroff`: the processor stops
+asking the power chip for power (SNVS_LPCR: DP_EN and TOP), and the chip then
+switches off everything but that input. On makes the processor ask again, and
+the calculator starts like after RESET: from the flash. If the power doesn't go
+off within two seconds, the program restarts instead.
 
-This works on a real G2 (2026-12-18, with `hello`). If the power doesn't go off
-within two seconds, the program restarts instead. If it goes off and On doesn't bring it back, try
-RESET, holding On for ten seconds, or plugging in the USB cable.
+A short press on On is enough, as with the HP system. The processor would want
+it down for half a second, so every program sets that to 50 ms when it starts
+(ON_TIME in SNVS_LPCR). It then takes about a second until the screen shows
+something. The HP system is back faster, and where it was: it doesn't turn off
+at first, but sleeps for up to three days.
+
+**Programs built until 2026-12-20 want On held for two or three seconds.** They
+leave that time as it is. On battery they also tell the power chip to go one
+step further, to its state CORE_OFF, as Lefony OS does. There it no longer
+notices that the processor asks for power, and RESET does nothing either, as the
+processor has none. Two things bring the chip back, says the data sheet (NXP's
+for the PF1510, the same chip without a battery charger): On held for more than
+a second, or the USB cable. Every program now clears the two settings that lead
+to CORE_OFF when it starts (`src/pmic.rs`). HP's firmware doesn't use them
+either.
+
+Turning off and on again worked on a real G2: with `hello` on 2026-12-18, and
+with `lichen` on 2026-12-20, on battery and with a short press.
 
 ## Status
 
@@ -538,39 +746,67 @@ The drivers come from the `hello-embassy` project next to this one, where the
 screen, keys, touchscreen, LEDs and Esc were tested on a real G2 on 2026-12-17.
 The framework and its examples have so far been tested in a simulation of the
 hardware on a Mac, which runs this code unchanged: all examples, Shift and
-On, and the watchdog. For `python` the simulation uses MicroPython compiled for the Mac; the
-parts that only exist on the calculator (MicroPython compiled for the Cortex-A7,
-its assembly code for exceptions) were only checked by reading the machine
-code. Nothing has run on a real calculator yet. Starting from the flash was
-simulated too: Esc held at the start, Esc later, a hang, and a short bounce.
+On, and the watchdog. For `python` the simulation uses MicroPython compiled for
+the Mac; the parts that only exist on the calculator (MicroPython compiled for
+the Cortex-A7, its assembly code for exceptions) were only checked by reading
+the machine code. Starting from the flash was simulated too: Esc held at the
+start, Esc later, a hang, and a short bounce.
 Shift and On: Shift and then On, Shift held, On alone, On too late, On held
 since the start, while Python runs, and switched off by the program and on
-again.
+again. So was what On does once the power is off: a bounce, a short press and a
+long one, on battery and with the USB cable in, as NXP's documents say. On a
+real G2, `hello`, `flight` and `lichen` run from the flash (2026-12-18 to 20).
+For the other examples, no test on the calculator is recorded.
 
-The `prime` tool was tested with a stand-in for `uuu` that runs its scripts
-against a simulated flash chip, and its `uuu` scripts were checked with the
-real `uuu -dry`. Its `flash` command creates the same images as `tools/run.sh`.
-On a real G2, `backup` started the helper Linux and copied the whole flash, all
-16 parts with matching checksums, in about 8 minutes. That first run then
-failed at the restart, which led to the SysRq restart above. A later backup
-recorded the chip ID from the fuses. `prime restore FILE --rewrite 3` then
-worked: U-Boot erased block 3, Linux wrote it from the backup, and it read back
-bit for bit. `--rewrite 0-3` then did the same for all four blocks, and
-afterwards the HP system worked as before. The SysRq restart did restart the
-calculator, but not into recovery mode.
+The `prime` tool was tested on the computer first. The helper's own command loop
+(from `tool/protocol`) runs there against a stand-in for the flash chip, and
+`backup`, `restore` and `install` run against that, also with the cable pulled
+before each USB transfer in turn. Blocks that can't be read or written, blocks
+damaged on the way, wrong answers, a helper of another version and a flash chip
+other than the G2's are reported. How `prime` queues, stops and restarts USB
+transfers was tested against stand-ins for the endpoints. The `flash` command
+creates the same images as `tools/run.sh`.
 
-`prime install` was tested against the simulated flash, loaded with the first
-80 blocks of that real backup: install, install again, another program over it,
-`restore` back to the HP firmware, a damaged boot table, and a spare boot
-program in another format. Every page it wrote decodes without errors in a
-separate decoder written for the test. On a real G2, `prime install hello`
-wrote block 12 and read it back; as after `restore`, the screen then stayed
-black until RESET. After RESET, `hello` started from the flash, and Shift and
-then On turned the calculator off; On turned it on again. Esc held while
-pressing RESET led to recovery mode, and the next program could be uploaded
-without tweezers. Since `prime` clears SRC_GPR9 and SRC_GPR10 before its
-restart (with `mem32`), a program installed after Esc and RESET starts right
-away, without RESET.
+Then it ran on a real G2 (2026-12-18 to 20):
+
+- `backup` copied the whole flash in about 4 minutes. The file was bit for bit
+  the same as one made with the small Linux that `prime` used at first. The chip
+  ID matched too.
+- `write-test`, a command made for this, wrote an empty block, read it back
+  exactly and erased it again. A backup made afterwards was the same as before.
+- `install hello` put `hello` into the flash, where it started, and `restore`
+  brought back the program from before. With the cable pulled, once while
+  reading and once while writing, the helper ran on from the battery, and the
+  same command finished the work. After all that, the whole flash was bit for
+  bit the same as before.
+- `restore` erased and wrote the four copies of the boot table, blocks 0-3, one
+  at a time, and again the whole flash was the same afterwards. Pulling the
+  cable during that was tested only on the computer.
+- `restore --only 12-13` put HP's boot program back, from which the HP system
+  started.
+
+For these runs, the commands still needed the option `--rust`: without it, they
+used the small Linux. That is gone now, and `--rust` is accepted but does
+nothing. The helper stayed the same, and `prime` writes in the same way: on a
+model of the flash, both versions erased and wrote the same pages in the same
+order. Without Linux, the three commands then ran on the G2 once more
+(2026-12-20): `backup` read the same flash contents as before, bit for bit,
+`install hello` put `hello` into the flash, where it started, and `restore`
+brought back the program from before. Since then the helper has changed only in
+how it sets up the On key, and `write-test` passed again with it.
+
+The Esc check for the HP system works on a real G2 (2026-12-20). `prime install`
+with a backup put the HP system with the check into the flash, where it started,
+and Esc then led from there to recovery mode, without the tweezers. `prime esc`
+has run only on the computer so far.
+
+Before that, the check's machine code ran in an emulator of the processor, in
+hundreds of cases: Esc held, not held, and let go in between. HP's whole boot
+program ran there too, and did exactly the same with the check as without it, up
+to the point where it waits for a chip that the emulator doesn't have. On a
+model of the flash, filled from a real backup, `prime install BACKUP` and `prime
+esc` changed only the two pages in HP's program, also when the cable was pulled
+half way, and `prime restore` brought the original back.
 
 ## Sources and licenses
 
@@ -582,6 +818,12 @@ away, without RESET.
   register dumps from a real G2, power chip and recovery-mode hints
 - LED pins: [Jean-Baptiste Boric on TI-Planet](https://tiplanet.org/forum/viewtopic.php?t=22127&p=238188)
 - [ILI9322 datasheet](https://www.df.lth.se/~triad/krad/dlink-dir-685/ILI9322DS_V1.12.pdf)
+- The On key and turning off, from NXP: data sheets of the
+  [PF1510](https://www.farnell.com/datasheets/2645826.pdf) (the PF1550 without a
+  battery charger) and the
+  [i.MX6ULL](https://www.farnell.com/datasheets/2211843.pdf), and the
+  [i.MX RT1060's manual](https://www.pjrc.com/teensy/IMXRT1060RM_rev3.pdf), which
+  describes the same power button input
 
 Only hardware facts were taken from these; the code is new.
 
