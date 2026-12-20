@@ -399,7 +399,7 @@ impl Fcb {
     pub fn firmware_blocks(&self, which: usize, geometry: &Geometry) -> std::ops::Range<u32> {
         let per_block = geometry.pages_per_block();
         let (first, pages) = self.firmware[which];
-        first / per_block..(first + pages).div_ceil(per_block)
+        first / per_block..first.saturating_add(pages).div_ceil(per_block)
     }
 
     /// The blocks that the boot program with this first page (data, decoded)
@@ -415,7 +415,7 @@ impl Fcb {
         let (first, most) = self.firmware[0];
         let pages = boot_length(first_page)?.div_ceil(geometry.page_size as usize);
         let pages = u32::try_from(pages).unwrap_or(most).clamp(1, most.max(1));
-        Some(first / per_block..(first + pages).div_ceil(per_block))
+        Some(first / per_block..first.saturating_add(pages).div_ceil(per_block))
     }
 
     /// Whether a boot program with this first page (data, decoded) is HP's:
@@ -886,6 +886,38 @@ pub mod testing {
         image
     }
 
+    /// HP's boot program, as long as the boot table says. It has the header of
+    /// the real one, which turns on all clocks, and nothing between that and
+    /// its first instruction, at 0x2000.
+    pub fn hps_program() -> Vec<u8> {
+        let mut image = program(FIRMWARE[0].1 as usize, 1);
+        image[..0x2000].fill(0xFF);
+        let length = image.len() as u32;
+        let header = [
+            0x4120_00D1,
+            0x8000_2000,
+            0,
+            0x8000_0440,
+            0x8000_0420,
+            0x8000_0400,
+            0,
+            0,
+            0x8000_0000,
+            length,
+            0,
+        ];
+        for (at, value) in (IVT_OFFSET..).step_by(4).zip(header) {
+            image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut setup = vec![0xD2, 0, 4 + 7 * 12, 0x41];
+        for n in 0..7 {
+            setup.extend([0xCC, 0, 12, 0x14, 0x02, 0x0C, 0x40, 0x68 + 4 * n]);
+            setup.extend([0xFF; 4]);
+        }
+        image[0x440..][..setup.len()].copy_from_slice(&setup);
+        image
+    }
+
     /// The blocks of `program`, in Linux's raw view, as `install` writes
     /// them to the boot program's place.
     pub fn installed(program: &[u8]) -> Vec<u8> {
@@ -922,7 +954,7 @@ pub mod testing {
                 set(n, &boot_table_block(FIRMWARE));
                 set(4 + n, &bad_block_list(&[BAD]));
             }
-            set(12, &installed(&program(200, 1)));
+            set(12, &installed(&hps_program()));
             let [boot, spare] = FIRMWARE;
             set(20, &encoded([spare, boot], &program(10, 2)));
             for (n, pages) in [(16, 64), (17, 64), (18, 14), (26, 64), (30, 1)] {
@@ -1189,6 +1221,14 @@ mod tests {
         let first_page = &program(3918, 1)[..2048];
         assert_eq!(hp.program_blocks(first_page, &G), Some(12..74));
         assert_eq!(hp.is_hps(first_page, &G), Some(true));
+        // An absurd boot table: beyond the NAND, not back at its start.
+        let absurd = Fcb {
+            firmware: [(u32::MAX - 63, 3918), (4736, u32::MAX)],
+            ..hp
+        };
+        let last = u32::MAX / 64;
+        assert_eq!(absurd.program_blocks(first_page, &G), Some(last..last + 1));
+        assert_eq!(absurd.firmware_blocks(1, &G), 74..last + 1);
     }
 
     #[test]

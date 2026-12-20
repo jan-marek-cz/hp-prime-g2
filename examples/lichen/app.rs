@@ -294,7 +294,11 @@ impl Game {
         });
         let deadline = thinking.start + THINK_AT_MOST;
         while thinking.choice.is_none() && clock() < now + THINK_PER_FRAME {
-            thinking.choice = thinking.search.step(&mut || clock() >= deadline);
+            // Several steps each time, they are short.
+            let done = (0..16).any(|_| thinking.search.step());
+            if done || clock() >= deadline {
+                thinking.choice = Some(thinking.search.best_move());
+            }
         }
         if let Some(step) = thinking.choice
             && now >= thinking.start + THINK_AT_LEAST

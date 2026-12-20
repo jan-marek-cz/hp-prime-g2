@@ -3,8 +3,9 @@
 `prime` used to reach the calculator's NAND through a small Linux, which it
 started on the calculator. This plan replaced that Linux with a program of this
 repository, the helper (`helper/`). All three steps are done, and everything was
-tested on the calculator (2026-12-20). What is left are ideas ("Later") and a few
-open items.
+tested on the calculator (2026-12-20). Step 4, Esc for the HP system, came
+afterwards: its tests on the calculator are still to be run. Else, what is left
+are ideas ("Later") and a few open items.
 
 The file stays, because it is more than a record:
 - The safety rules (2.1) hold for every change to the code that writes.
@@ -965,6 +966,72 @@ day.
   3. `prime restore before.bin`: block 12 was the only one to write. 1 block
      written, as in the backup, bit for bit. `flight` came up.
 
+## Step 4: Esc for the HP system
+
+The owner asked for it on 2026-12-20: Esc held at the start should lead to
+recovery mode from the HP system too, so that nobody needs the tweezers any
+more. README.md, "The Esc check in the HP system", says how to use it, and
+`tool/src/esc.rs` how it works: `prime` puts 452 bytes of machine code
+(`tool/esc-check/`) into an empty place of HP's boot program. The helper did not
+change, so test B need not be run again.
+
+What reading HP's boot program (FW1 of the 1116 backup) showed. None of its code
+is in this repository.
+- **Nothing signs or checks it:** its header names no signature. Its start code
+  has a checksum over what lies from 0x80002000 on, but jumps over it. The last
+  8 bytes before that address are meant for the result; the check stays clear of
+  them, and `prime` refuses a program where they are used.
+- **The place is empty:** the 4 KiB before its first instruction (0x80001000 to
+  0x80001FFF) hold 0xFF, and nothing else in it points there. Once it runs, it
+  may overwrite the check, which is done by then.
+- **It needs nothing that the boot ROM left in the processor:** it sets every
+  register before it reads it.
+- **Esc is free:** when it starts, it looks at Symb, and at C, F and O together.
+- **An update of the firmware** writes it anew, without the check. That happens
+  only in its update mode (Symb held at the start), or when a file `update.img`
+  lies on the calculator. As far as its code shows, a normal start never looks
+  at its boot program in the flash.
+- **It must not start from RAM.** It sets the function of the flash's pins, but
+  leaves their electrical settings (table at 0x802A5AE0) to the boot ROM, which
+  makes them only when it starts from the flash. After recovery mode they are
+  missing, above all the pull-up on the flash's ready pin, unless the board has
+  one. So HP's program could misread its flash, and it writes there by itself:
+  its file system, the list of its files in blocks 8-11 when it can't read that,
+  the list of bad blocks in 4-7. An early version of `prime flash` took a
+  backup; a review found this before anything had run on the calculator, and the
+  command is gone.
+
+Checked on the computer, all passed:
+- The check alone in an emulator of the processor: 610 random cases (Esc held,
+  not held, bouncing, let go in between, any values in the registers).
+- HP's whole boot program in the emulator, with and without the check: the same
+  171 accesses to the chip's registers, until it waits for the I2C bus, which
+  the emulator does not have.
+- The check in front of `hello`, at the same addresses as with HP's program
+  (`esc-trial.imx`, see below), in the emulator: 270 random cases.
+- A rehearsal on the model NAND with the real contents (`posledni.bin`), with
+  the cable pulled at many points: `prime install` with the 1116 backup erases
+  blocks 13 and 12. Then the boot program differs from HP's in pages 768 and 770
+  only, and `prime restore --only 12` brings HP's back, bit for bit.
+
+To do on the calculator, by the owner, in this order:
+- [ ] **1. The check from RAM,** nothing is written: `prime flash
+  target/esc-trial.imx`, with Esc held during the upload. The green LED lights
+  up, then the calculator is in recovery mode again. The file is `hello` with
+  the check in front; it was made by hand for this test and is not in the
+  repository.
+- [ ] **2. The same without Esc:** `hello` starts. Then RESET with Esc held.
+- [ ] **3. Into the flash:** `prime install hp-prime-backup-2026-12-18-1116.bin`
+  writes 2 blocks, 13 and then 12. The HP system comes up.
+- [ ] **4. The check from the flash:** hold Esc, press RESET, and hold Esc until
+  the green LED lights up: recovery mode.
+- [ ] **5. A new backup,** in recovery mode from 4: `prime backup`.
+
+If the HP system does not come up in 3: recovery mode (Esc as in 4, else the
+tweezers), then `prime install flight` puts back what was there before, and
+`prime restore` with the 1116 backup `--only 12-13` puts in HP's program as it
+was, which came up in test F.
+
 ## Later, in any order
 
 - **The rare repairs of blocks 0-3** (step 3). Both need the owner's go, since
@@ -1038,6 +1105,7 @@ day.
 | Shared protocol | `tool/protocol/src/lib.rs` (the messages), `device.rs` (the helper's command loop), `fake.rs` (the fake NAND for the tests) |
 | Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `uuu.rs` (starts the helper), `backup.rs`, `compare.rs`, `rust_write.rs` (writing, for `install` and `restore`), `restore.rs`, `install.rs`, `write_test.rs` (tests A and B) |
 | The Linux way | Only in the history, up to `cace871` |
+| The Esc check for the HP system | `tool/esc-check/main.rs` (the check, and `build.sh`, which makes `esc-check.img` from it), `tool/src/esc.rs` (puts it into HP's program), `install.rs` (`prime install BACKUP`, `prime esc`) |
 | Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT; a small model NAND for the tests), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
 | Building the helper | `sh helper/build.sh`, then `sh tool/install.sh` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; the helper reports the hash's start as its build ID; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before it writes that `tool/install.sh` built it from the sources as they are; `prime version` tells the same) |
 | Tests | `cd tool && cargo test --workspace` (prime, protocol, helper-tests) |

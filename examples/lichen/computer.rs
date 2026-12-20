@@ -2,11 +2,10 @@
 //! to those and so on, and picks the move that leaves it the most cells when
 //! the other side plays its best too (alpha-beta search).
 //!
-//! That can take a while, so `Search` works in small steps, and the screen
-//! and the keys get their turn in between.
+//! That can take a while, so `Search` works in steps of one position each, and
+//! the screen, the keys and the framework's own tasks get their turn in between.
 
 use alloc::{vec, vec::Vec};
-use core::mem;
 
 use crate::game::{Cells, FAR, Move, NEAR, Position, each};
 
@@ -38,138 +37,155 @@ const INFINITE: i32 = 10_000;
 /// A move, and how much it adds to the lead right away.
 type Candidate = (Move, i32);
 
+/// A position on the way from the current one to the one it looks at.
+struct Node {
+    position: Position,
+    moves: Vec<Candidate>,
+    /// The next move to try.
+    next: usize,
+    /// What the best move so far is worth to the side to move.
+    best: i32,
+    /// Only values between these two matter: one of the sides has a better
+    /// choice than anything else.
+    low: i32,
+    high: i32,
+}
+
 pub struct Search {
     stone: Cells,
-    position: Position,
-    level: Level,
-    /// The possible moves. The best one so far is always the first.
-    moves: Vec<Move>,
+    max_depth: usize,
     /// How many moves it looks ahead now. Starts with 1, then one more each
     /// time all moves were tried: the best move of the last round is tried
     /// first, which makes the next round much faster.
     depth: usize,
-    /// The next move to try in this round.
-    next: usize,
-    /// The value of the best move of this round.
-    best: i32,
-    /// Lists of moves for each depth, kept so that they need no new memory.
-    lists: Vec<Vec<Candidate>>,
-    /// How many positions it has looked at.
-    pub positions: u32,
+    /// The first node is the current position. Its best move so far is always
+    /// the first in its list. The nodes after `at` are not in use; they keep
+    /// their lists, so that these need no new memory.
+    path: Vec<Node>,
+    at: usize,
 }
 
 impl Search {
     /// The game must not be over.
     pub fn new(stone: Cells, position: Position, level: Level, random: &mut Random) -> Self {
-        let mut candidates = Vec::new();
-        find_moves(stone, &position, &mut candidates);
+        let mut moves = Vec::new();
+        find_moves(stone, &position, &mut moves);
         // Equally good moves in random order, so that no two games are alike.
-        for i in (1..candidates.len()).rev() {
-            candidates.swap(i, random.below(i + 1));
+        for i in (1..moves.len()).rev() {
+            moves.swap(i, random.below(i + 1));
         }
-        candidates.sort_by_key(|&(_, gain)| -gain);
-        let mut moves: Vec<Move> = candidates.iter().map(|&(step, _)| step).collect();
-        let mut max_depth = level.depth();
+        moves.sort_by_key(|&(_, gain)| -gain);
         if level == Level::Easy && random.below(3) == 0 {
             // One of the better half, without looking any further.
             let choice = random.below(moves.len().div_ceil(2));
             moves = vec![moves[choice]];
-            max_depth = 1;
         }
+        let max_depth = level.depth();
+        let mut path: Vec<Node> = (0..max_depth)
+            .map(|_| Node {
+                position,
+                moves: Vec::new(),
+                next: 0,
+                best: -INFINITE,
+                low: -INFINITE,
+                high: INFINITE,
+            })
+            .collect();
+        path[0].moves = moves;
         Self {
             stone,
-            position,
-            level,
-            moves,
+            max_depth,
             depth: 1,
-            next: 0,
-            best: -INFINITE,
-            lists: vec![Vec::new(); max_depth + 1],
-            positions: 0,
+            path,
+            at: 0,
         }
     }
 
-    /// Try one more move. Returns the best one when it is found, or when
-    /// `out_of_time` returns true.
-    pub fn step(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> Option<Move> {
-        if self.moves.len() == 1 {
-            return Some(self.moves[0]);
+    /// The best move so far.
+    pub fn best_move(&self) -> Move {
+        self.path[0].moves[0].0
+    }
+
+    /// Look at one more position. Returns true when there is nothing more to
+    /// find out.
+    pub fn step(&mut self) -> bool {
+        let node = &mut self.path[self.at];
+        // With low >= high, the other side won't let it come to this.
+        if let Some(&(step, _)) = node.moves.get(node.next)
+            && node.low < node.high
+        {
+            node.next += 1;
+            let mut position = node.position;
+            position.play(step);
+            let (low, high) = (-node.high, -node.low);
+            let moves_left = self.depth - self.at - 1;
+            match value_at_once(self.stone, &position, moves_left) {
+                Some(value) => self.tried(-value),
+                None => {
+                    self.at += 1;
+                    let node = &mut self.path[self.at];
+                    find_moves(self.stone, &position, &mut node.moves);
+                    // Good moves first: the sooner one is found, the more can
+                    // be skipped.
+                    node.moves.sort_unstable_by_key(|&(_, gain)| -gain);
+                    node.position = position;
+                    node.next = 0;
+                    node.best = -INFINITE;
+                    (node.low, node.high) = (low, high);
+                }
+            }
+            return false;
         }
-        let mut position = self.position;
-        position.play(self.moves[self.next]);
-        let limits = (-INFINITE, -self.best);
-        let Some(value) = self.value(&position, self.depth - 1, limits, out_of_time) else {
-            return Some(self.moves[0]);
+
+        // All moves of this node were tried.
+        let value = if node.moves.is_empty() {
+            final_value(self.stone, &node.position)
+        } else {
+            node.best
         };
-        if -value > self.best {
-            self.best = -value;
-            self.moves[..=self.next].rotate_right(1);
+        if self.at > 0 {
+            self.at -= 1;
+            self.tried(-value);
+            return false;
         }
-        self.next += 1;
-        if self.next == self.moves.len() {
-            // Looking further doesn't change a game that is won or lost.
-            if self.depth == self.level.depth() || self.best.abs() >= WIN {
-                return Some(self.moves[0]);
-            }
-            self.depth += 1;
-            self.next = 0;
-            self.best = -INFINITE;
+        // Looking further doesn't change a game that is won or lost.
+        if node.moves.len() == 1 || self.depth == self.max_depth || value.abs() >= WIN {
+            return true;
         }
-        None
+        self.depth += 1;
+        node.next = 0;
+        node.best = -INFINITE;
+        node.low = -INFINITE;
+        false
     }
 
-    /// What the position is worth to the side to move: its lead after the
-    /// best moves of both sides. Only exact between the two limits. `None`
-    /// when the time is up.
-    fn value(
-        &mut self,
-        position: &Position,
-        depth: usize,
-        (mut low, high): (i32, i32),
-        out_of_time: &mut dyn FnMut() -> bool,
-    ) -> Option<i32> {
-        self.positions += 1;
-        if self.positions.is_multiple_of(256) && out_of_time() {
-            return None;
-        }
-        if position.too_many_leaps() {
-            return Some(final_value(self.stone, position));
-        }
-        match depth {
-            0 => return Some(position.lead()),
-            // The last move: what it gains is all that counts.
-            1 => {
-                return Some(match best_gain(self.stone, position) {
-                    Some(gain) => position.lead() + gain,
-                    None => final_value(self.stone, position),
-                });
+    /// The last move of the current node turned out to be worth this much.
+    fn tried(&mut self, value: i32) {
+        let node = &mut self.path[self.at];
+        if value > node.best {
+            node.best = value;
+            if self.at == 0 {
+                node.moves[..node.next].rotate_right(1);
             }
-            _ => {}
         }
+        node.low = node.low.max(value);
+    }
+}
 
-        let mut moves = mem::take(&mut self.lists[depth]);
-        find_moves(self.stone, position, &mut moves);
-        // Good moves first: the sooner one is found, the more can be skipped.
-        moves.sort_unstable_by_key(|&(_, gain)| -gain);
-        let mut best = Some(-INFINITE);
-        for &(step, _) in &moves {
-            let mut next = *position;
-            next.play(step);
-            let Some(value) = self.value(&next, depth - 1, (-high, -low), out_of_time) else {
-                best = None;
-                break;
-            };
-            best = best.max(Some(-value));
-            low = low.max(-value);
-            if low >= high {
-                break; // the other side won't let it come to this
-            }
-        }
-        if moves.is_empty() {
-            best = Some(final_value(self.stone, position));
-        }
-        self.lists[depth] = moves;
-        best
+/// What a position is worth to the side to move, if that doesn't take looking
+/// at its moves one by one.
+fn value_at_once(stone: Cells, position: &Position, moves_left: usize) -> Option<i32> {
+    if position.too_many_leaps() {
+        return Some(final_value(stone, position));
+    }
+    match moves_left {
+        0 => Some(position.lead()),
+        // The last move: what it gains is all that counts.
+        1 => Some(match best_gain(stone, position) {
+            Some(gain) => position.lead() + gain,
+            None => final_value(stone, position),
+        }),
+        _ => None,
     }
 }
 

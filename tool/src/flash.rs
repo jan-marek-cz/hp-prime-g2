@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Result;
+use crate::format::is_backup;
 use crate::util::ask;
 use crate::uuu;
 
@@ -198,6 +199,15 @@ fn build(example: &Example) -> Result<PathBuf> {
 /// An `.imx` file as it is; an ELF file is converted into `<file>.imx` first,
 /// like `tools/run.sh` does with llvm-objcopy.
 fn image_from_file(path: &Path) -> Result<PathBuf> {
+    // Why not: see `esc.rs`.
+    if is_backup(path) {
+        return Err(format!(
+            "{} is a backup, and the HP system can't start from RAM.\n\
+             `prime install` with this backup puts it into the flash.",
+            path.display()
+        )
+        .into());
+    }
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.starts_with(b"\x7fELF") {
         let image = elf_to_image(&bytes)?;
@@ -303,7 +313,8 @@ fn upload(image: &Path) -> Result<()> {
     println!(
         "\nStarting {} on the calculator. It has to be in recovery mode: use the\n\
          tweezers, or hold Esc while pressing RESET if a program from\n\
-         `prime install` is in the flash (README.md).\n{}",
+         `prime install` or the HP system with the Esc check is in the flash\n\
+         (README.md).\n{}",
         image.display(),
         uuu::sudo_note()
     );
@@ -349,6 +360,17 @@ mod tests {
             "A calculator with computer algebra: exact fractions..."
         );
         assert!(long.len() <= 58);
+    }
+
+    /// A backup is no program, and the message says where it can go.
+    #[test]
+    fn backup() {
+        let path = std::env::temp_dir().join(format!("prime-flash-{}.bin", std::process::id()));
+        fs::write(&path, crate::nand::testing::backup(&[]).header.to_bytes()).unwrap();
+        let e = image(path.to_str()).unwrap_err().to_string();
+        fs::remove_file(&path).unwrap();
+        assert!(e.contains("is a backup, and the HP system can't start from RAM."));
+        assert!(e.contains("`prime install` with this backup"));
     }
 
     #[test]

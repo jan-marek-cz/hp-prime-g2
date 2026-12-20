@@ -3,6 +3,7 @@
 
 mod backup;
 mod compare;
+mod esc;
 mod flash;
 mod format;
 mod install;
@@ -40,11 +41,17 @@ prime: back up and restore the HP Prime G2, and start programs on it
       --yes does not ask. --only 12-13 writes no other blocks, --skip leaves
       some as they are, --rewrite 0-3 writes those even if they are the same.
 
-  prime install [EXAMPLE | FILE] [--ask]
+  prime install [EXAMPLE | FILE | BACKUP] [--ask]
       Put a program into the flash, in place of HP's boot program: after
-      RESET the calculator starts it by itself. Make a backup first:
-      `prime restore BACKUP` brings the HP system back. Writes without
-      asking; --ask asks first.
+      RESET the calculator starts it by itself. Make a backup first: with
+      it, `prime install BACKUP` puts the HP system back, with the Esc
+      check, and `prime restore BACKUP` without. Writes without asking;
+      --ask asks first.
+
+  prime esc [--ask]
+      Add the Esc check to the HP system on the calculator: Esc held while
+      it starts then leads to recovery mode, without tweezers, as with the
+      programs made with this framework. Make a backup first.
 
   prime compare OLD NEW
       Compare two backup files block by block, allowing for the odd flipped
@@ -57,11 +64,12 @@ prime: back up and restore the HP Prime G2, and start programs on it
       Touches no calculator.
 
 The calculator has to be in recovery mode: use the tweezers (README.md), or,
-with a program from `prime install` in the flash, hold Esc while pressing RESET.
-Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install start
-prime's own helper program in the calculator's RAM and talk to it over USB.
-That needs no sudo; on Linux it needs a udev rule for the USB ID 1209:0001
-(for now pid.codes' shared ID for tests), see README.md, \"The helper\".
+with a program from `prime install` or the Esc check in the flash, hold Esc
+while pressing RESET. Needs NXP's uuu; on macOS it runs with sudo. backup,
+restore, install and esc start prime's own helper program in the calculator's
+RAM and talk to it over USB. That needs no sudo; on Linux it needs a udev rule
+for the USB ID 1209:0001 (for now pid.codes' shared ID for tests), see
+README.md, \"The helper\".
 ";
 
 /// Without `--rust`: it chose the helper that is the only one now. Still
@@ -72,12 +80,23 @@ fn arguments(args: impl Iterator<Item = String>) -> Vec<String> {
 
 fn main() -> ExitCode {
     let args = arguments(env::args().skip(1));
-    let command = args.first().map(String::as_str);
-    let result = match command {
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprint!("{}", error_text(&args, e.as_ref()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the command in `args`.
+fn run(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
         Some("flash") => flash::run(&args[1..]),
         Some("backup") => backup::run(&args[1..]),
         Some("restore") => restore::run(&args[1..]),
         Some("install") => install::run(&args[1..]),
+        Some("esc") => install::run_esc(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
         Some("version") if args.len() == 1 => {
             print!("{}", version());
@@ -91,13 +110,6 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some(other) => Err(format!("unknown command `{other}`, see `prime help`").into()),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprint!("{}", error_text(&args, e.as_ref()));
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -165,6 +177,30 @@ mod tests {
         narrow(USAGE);
     }
 
+    /// Each command, called wrongly, says how to use it before it does
+    /// anything.
+    #[test]
+    fn commands() {
+        for (wrong, says) in [
+            ("flash a b", "usage: prime flash "),
+            ("backup --fast", "usage: prime backup "),
+            ("restore --fast", "usage: prime restore "),
+            ("install --fast", "usage: prime install "),
+            ("esc --fast", "usage: prime esc "),
+            ("compare a", "usage: prime compare "),
+            ("version a", "usage: prime version"),
+            ("write-test", "usage: prime write-test "),
+            ("escape", "unknown command `escape`, see `prime help`"),
+        ] {
+            let e = run(&args(wrong)).unwrap_err().to_string();
+            assert!(e.starts_with(says), "{wrong}: {e}");
+            // What `prime help` names.
+            let command = wrong.split(' ').next().unwrap();
+            let named = USAGE.contains(&format!("\n  prime {command}"));
+            assert_eq!(named, !["write-test", "escape"].contains(&command));
+        }
+    }
+
     #[test]
     fn rust_option() {
         let given = args("restore --rust a.bin --dry-run --rust");
@@ -185,6 +221,7 @@ mod tests {
             ("write-test 2400", Some(write_test::AFTER_ERROR)),
             ("restore x.bin", None),
             ("install hello", None),
+            ("esc", None),
             ("flash hello", None),
             ("compare a b", None),
             ("", None),
