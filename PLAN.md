@@ -744,8 +744,9 @@ while FW1 holds a framework program.
        bit, then every byte 0xFF. Then the `--dry-run`, with the helper that
        still ran: all 4096 blocks as in `before.bin`, "Nothing to write."
        (2.4 MB/s).
-     - The image of step 5 (protocol 5, build `7fa764d4d3dc855e`): still to be
-       done, see there.
+     - The image of step 5 (protocol 5, build `7fa764d4d3dc855e`): an install
+       came first, and it went well. The `--dry-run` is still to be done, see
+       there.
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
      only with a `prime` that `tool/install.sh` built from the sources as
@@ -1016,7 +1017,10 @@ Checked on the computer, all passed:
   blocks 13 and 12. Then the boot program differs from HP's in pages 768 and 770
   only, and `prime restore --only 12` brings HP's back, bit for bit.
 
-To do on the calculator, by the owner, in this order:
+To do on the calculator, by the owner, in this order. The owner ran the commands
+of 1 to 3 on 2026-12-20 at about 15:40, all without an error. Then came
+`prime install lichen` over HP's program, so recovery mode was reached from
+there. What the calculator showed, and whether Esc did it, is still to be told.
 - [ ] **1. The check from RAM,** nothing is written: `prime flash
   target/esc-trial.imx`, with Esc held during the upload. The green LED lights
   up, then the calculator is in recovery mode again. The file is `hello` with
@@ -1039,14 +1043,14 @@ was, which came up in test F.
 The owner found it on 2026-12-20, with `lichen`: after Shift and On, the On key
 did nothing, and RESET only while the USB cable was in.
 
-**The cause,** from reading; test 1 below shows on the calculator whether it is
-the right one. `system::power_off` told the power chip (PF1550) to go to its
-state CORE_OFF, a setting taken over from Lefony OS. From there it doesn't come
-back when the processor asks for power, which is what a press on On does. It
-takes On held for over a second, or the cable (NXP's data sheet of the PF1510,
-the same chip without a battery charger: section 10, transitions I and K). With
-the cable in, the chip never goes there. Most likely it was in when `hello`
-passed this test on 2026-12-18.
+**The cause,** found by reading and confirmed by test 1 below.
+`system::power_off` told the power chip (PF1550) to go to its state CORE_OFF, a
+setting taken over from Lefony OS. From there it doesn't come back when the
+processor asks for power, which is what a press on On does. It takes On held for
+over a second, or the cable (NXP's data sheet of the PF1510, the same chip
+without a battery charger: section 10, transitions I and K). With the cable in,
+the chip never goes there. Most likely it was in when `hello` passed this test
+on 2026-12-18.
 
 **What HP's firmware does** (read in FW1 of the 1116 backup): it only clears the
 button's interrupt and sets DP_EN, then TOP in SNVS_LPCR. It never sets
@@ -1071,17 +1075,22 @@ Checked on the computer:
   and the simulation noticed.
 
 To do on the calculator, by the owner, in this order:
-- [ ] **1. The old program on battery:** Shift and On turn it off, then On held
-  for two to three seconds turns it on. If it doesn't, the cause may be another
-  one, and test 2 tells whether the change helps all the same.
-- [ ] **2. The change from RAM,** nothing is written: `prime flash hello`, pull
-  the cable, Shift and On, then On for half a second. The program in the flash
-  starts.
-- [ ] **3. Test B with the new image** (2.7): `prime write-test 2400`, then
-  `prime restore before.bin --dry-run`. Only blocks of the program in the flash
-  may differ, and where HP's system wrote since.
+- [x] **1. The old program on battery:** Shift and On turn it off, then On held
+  for two to three seconds turns it on. **Passed 2026-12-20:** it did, so the
+  cause is the right one.
+- **2. The change from RAM** (`prime flash hello`, nothing is written): skipped,
+  the owner went straight to 4.
+- [ ] **3. Test B with the new image** (2.7). The install of 4 came before it,
+  and did what `prime write-test` does, on block 12 instead of an empty one:
+  erase, write, read back, the same bit for bit. So only the second half is
+  left, that nothing else changed: `prime restore before.bin --dry-run`, which
+  only reads. What may differ: blocks 12 and 13 (`before.bin` has `flight` and
+  the end of an old install there, the calculator `lichen` and HP's block 13),
+  and some around 1058-1080, where HP's system writes.
 - [ ] **4. Into the flash:** `prime install lichen`, then off and on again on
-  battery.
+  battery. **Installed 2026-12-20, 17:11:** NAND status 0x60, 175 of 175 pages
+  of HP's spare boot program right, 1 block written and read back the same. What
+  On does now is still to be told.
 
 ## Later, in any order
 
