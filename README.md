@@ -467,8 +467,7 @@ prime restore --rust BACKUP
   to say the same as the one on the calculator. If something is not as it should
   be, the restore writes nothing, and says why and what to do. Mostly that is
   `prime restore` without `--rust`, but not with a backup whose own copies are
-  damaged. `--skip 0-3` leaves those blocks as they are. This part was not tried
-  on a real G2 yet (see "Status").
+  damaged. `--skip 0-3` leaves those blocks as they are.
 - **`--only 12-13`** (only for `restore`) writes no other blocks, and
   **`--skip 20,30-31`** leaves blocks as they are, also those in `--rewrite`. If
   that would leave a boot program in pieces, the restore warns before it asks.
@@ -724,11 +723,12 @@ in turn. Then on the same G2 (2026-12-19 and 20): `install --rust hello` put
 `hello` into the flash, where it started, and `restore --rust` brought back the
 program from before. With the cable pulled, once while reading and once while
 writing, the helper ran on from the battery, and the same command finished the
-work. After all that, the whole flash was bit for bit the same as before.
-Writing the boot table, blocks 0-3, with `restore --rust` was so far tested
-only on the computer, also with the cable pulled before each USB transfer. The
-helper writes only right after `prime` unlocked it with the calculator's chip
-ID, one command at a time; `prime backup --rust` never does.
+work. After all that, the whole flash was bit for bit the same as before. Then
+`restore --rust` erased and wrote the four copies of the boot table, blocks 0-3,
+one at a time, and again the whole flash was the same afterwards (2026-12-20).
+Pulling the cable during that was tested only on the computer. The helper writes
+only right after `prime` unlocked it with the calculator's chip ID, one command
+at a time; `prime backup --rust` never does.
 
 ## Sources and licenses
 
