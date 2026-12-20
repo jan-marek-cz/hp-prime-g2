@@ -737,8 +737,8 @@ a second, or the USB cable. Every program now clears the two settings that lead
 to CORE_OFF when it starts (`src/pmic.rs`). HP's firmware doesn't use them
 either.
 
-Turning off and on again worked on a real G2 on 2026-12-18, with `hello`. The
-short press has been tested only in the simulation so far.
+Turning off and on again worked on a real G2: with `hello` on 2026-12-18, and
+with `lichen` on 2026-12-20, on battery and with a short press.
 
 ## Status
 
