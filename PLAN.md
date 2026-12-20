@@ -866,6 +866,7 @@ while FW1 holds a framework program.
      written.", with no warning. So all four copies in `before.bin` passed the
      checks of rule 5, and those on the calculator too. The helper keeps
      running.
+     **Passed 2026-12-20,** exactly so, with the NAND's status 0x60.
    - **Then block 3,** a copy that the boot ROM most likely never looks at:
      `prime restore --rust before.bin --only 3 --rewrite 3`.
      - Before it asks, it must name block 3 as the only one to write.
