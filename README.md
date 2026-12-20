@@ -726,9 +726,11 @@ writing, the helper ran on from the battery, and the same command finished the
 work. After all that, the whole flash was bit for bit the same as before. Then
 `restore --rust` erased and wrote the four copies of the boot table, blocks 0-3,
 one at a time, and again the whole flash was the same afterwards (2026-12-20).
-Pulling the cable during that was tested only on the computer. The helper writes
-only right after `prime` unlocked it with the calculator's chip ID, one command
-at a time; `prime backup --rust` never does.
+Pulling the cable during that was tested only on the computer. At last it put
+HP's boot program back (`--only 12-13`), from which the HP system started, and
+then the program from before. The helper writes only right after `prime`
+unlocked it with the calculator's chip ID, one command at a time; `prime backup
+--rust` never does.
 
 ## Sources and licenses
 

@@ -3,8 +3,8 @@
 This file says where `prime` stands and how to go on. It was written on
 2026-12-18, after step 1 worked on the calculator. It was updated on
 2026-12-19 after an independent check of the plan against the code, the
-datasheet and the backups, and on 2026-12-20 after milestone 2c and after
-test G of 2d.
+datasheet and the backups, and on 2026-12-20 after milestones 2c and 2d: step 2
+is done.
 
 Do the steps in order. Each one ends with a test on the real G2 before the
 next one starts. Anything that writes the NAND in a new way needs the project
@@ -89,11 +89,12 @@ same as before, bit for bit (2.7).
   speaks protocol 5 (rule 13). The machine code of its NAND driver is the same
   as in the image that passed test B, apart from the addresses.
 
-**Milestone 2d: `prime restore --rust` also writes blocks 0-3,** the four
-copies of the boot ROM's table. Test G passed on the G2 (2026-12-20): each copy
-was erased and written again, and the whole NAND then was the same as before,
-bit for bit (2.7). Next, with the owner's go: test F, HP's boot program back,
-which step 3 needs.
+**Milestone 2d is done: `prime restore --rust` also writes blocks 0-3,** the
+four copies of the boot ROM's table. On the G2 (2026-12-20, 2.7) test G passed:
+each copy was erased and written again, and the whole NAND then was the same as
+before, bit for bit. Test F passed too: the HP system started from its boot
+program that the helper had put back, and then `flight` again. So all tests of
+step 2 have passed. Next, with the owner's go: step 3.
 - `prime` writes the copies last and one at a time, each only while the
   calculator has a good one that it can start from instead. It takes only this
   calculator's own copies, which say the same as the table that is there now
@@ -566,8 +567,8 @@ Each milestone ends with its tests on the calculator (2.7).
 - **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
   and G.
 
-  Status: written, tested on the computer and reviewed; test G passed on the
-  calculator (all 2026-12-20, see 2.7). Test F needs the owner's go.
+  Status: done. Written, tested on the computer and reviewed; tests G and F
+  passed on the calculator (all 2026-12-20, see 2.7).
 
 ### 2.3 NAND driver (`helper/src/nand/`)
 
@@ -861,6 +862,13 @@ while FW1 holds a framework program.
      HP's own writes. `flight` must start.
    - A full restore of 1116 would also erase what HP has written since (blocks
      1060-1065).
+
+   **Passed 2026-12-20:** blocks 12-13 were the only ones to write, with no
+   warning, and read back the same, bit for bit. The HP system came up. Then,
+   through the tweezers, the restore of `before.bin` found blocks 12-13 and
+   1066-1070 different (HP had written there in between) and wrote these 7, the
+   same bit for bit. The calculator restarted into recovery mode, as it does
+   after the tweezers, and after RESET `flight` came up.
 7. **G: the copies of the boot table** (2d). Charge the battery first (rule 14).
    - **First, nothing written:**
      `prime restore --rust before.bin --only 0-3 --rewrite 0-3 --dry-run`.
@@ -902,7 +910,7 @@ while FW1 holds a framework program.
 
 - [ ] **Remove the Linux way only after all of these:**
   - tests A-G have passed bit for bit, including the interrupted write (E) and
-    HP's boot program (F). Only F is left (2026-12-20);
+    HP's boot program (F): they have, 2026-12-20;
   - a known-good helper image (version and SHA-256) is pinned, which `prime`
     can still start as the writer to recover with.
 
