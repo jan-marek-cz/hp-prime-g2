@@ -43,10 +43,10 @@ pub use crate::pmic::Error as PowerError;
 //
 // This works on a real G2. Lefony OS tried the same registers with `bmode
 // usb`'s value, a boot device that doesn't exist, and got a black screen with
-// no USB every time. Their system ran its own USB driver, though, and so
-// does the helper Linux of `prime`, whose watchdog restart missed recovery mode
-// too. Programs built with this crate leave USB alone, and their restart has
-// reached recovery mode on a real Prime.
+// no USB every time. Their system ran its own USB driver, though. So did the
+// small Linux that `prime` used at first, and its watchdog restart missed
+// recovery mode too. Programs built with this crate leave USB alone, and their
+// restart has reached recovery mode on a real Prime.
 
 const GPR9: usize = SRC + 0x40;
 const GPR10: usize = SRC + 0x44;
@@ -160,11 +160,11 @@ pub(crate) fn check_esc_at_start() {
 //
 // The On key is not part of the keypad. It reaches the processor's power button
 // input (SNVS), which shows it in SNVS_HPSR, and the power chip. Turning off
-// works like Linux's `snvs_poweroff`: the processor stops asking the power chip
-// for power (SNVS_LPCR: DP_EN and TOP). The power chip is set up first so that it
-// then goes fully off, and so that On turns it on again, as Lefony OS does on a
-// G2 (see `pmic`). After that the calculator starts like after RESET. This works
-// on a real G2.
+// works like in HP's firmware and like Linux's `snvs_poweroff`: the processor
+// stops asking the power chip for power (SNVS_LPCR: DP_EN and TOP), and the chip
+// switches everything off but that input. On then makes the processor ask again,
+// and the calculator starts like after RESET. `pmic::let_on_key_turn_on` makes
+// sure that the chip listens.
 
 const SNVS_HPSR: usize = SNVS + 0x14;
 /// In HPSR: whether the On key is down.
@@ -251,7 +251,6 @@ pub fn power_off() -> ! {
         feed_watchdog();
         block_for(Duration::from_millis(10));
     }
-    let _ = pmic::prepare_power_off();
     modify(SNVS_LPCR, 0, TURN_OFF);
     // The power is gone within milliseconds. Should it stay on, start again
     // rather than sit there with a dark screen.

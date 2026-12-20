@@ -3,9 +3,10 @@
 `prime` used to reach the calculator's NAND through a small Linux, which it
 started on the calculator. This plan replaced that Linux with a program of this
 repository, the helper (`helper/`). All three steps are done, and everything was
-tested on the calculator (2026-12-20). Step 4, Esc for the HP system, came
-afterwards: its tests on the calculator are still to be run. Else, what is left
-are ideas ("Later") and a few open items.
+tested on the calculator (2026-12-20). Steps 4 (Esc for the HP system) and 5 (On
+on battery) came afterwards: their tests on the calculator are still to be run.
+Step 5 changed the helper's image, so test B has to pass again first. Else, what
+is left are ideas ("Later") and a few open items.
 
 The file stays, because it is more than a record:
 - The safety rules (2.1) hold for every change to the code that writes.
@@ -743,6 +744,8 @@ while FW1 holds a framework program.
        bit, then every byte 0xFF. Then the `--dry-run`, with the helper that
        still ran: all 4096 blocks as in `before.bin`, "Nothing to write."
        (2.4 MB/s).
+     - The image of step 5 (protocol 5, build `7fa764d4d3dc855e`): still to be
+       done, see there.
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
      only with a `prime` that `tool/install.sh` built from the sources as
@@ -926,8 +929,7 @@ day.
   - a known-good helper image is on record (`helper/prime-helper.imx.sources`):
     protocol 5, build `89e0b8abfe5aec4b`, SHA-256
     `4cd6a078e09574889ddbae87771a87031cd91489f8ae4ca7d332f40331ec0182`. It is the
-    image that passed tests B to G, and it is still the one in `prime`. So test
-    B need not be run again.
+    image that passed tests B to G, and it was the one in `prime` until step 5.
 - [x] **The procedure of writing did not change:** the rules of 2.1, the order of
   the blocks, and what is checked before and after. Only texts did, and how the
   options get there. To check that, the version of `cace871` and the new one ran
@@ -1032,6 +1034,55 @@ tweezers), then `prime install flight` puts back what was there before, and
 `prime restore` with the 1116 backup `--only 12-13` puts in HP's program as it
 was, which came up in test F.
 
+## Step 5: On turns it on again, on battery too
+
+The owner found it on 2026-12-20, with `lichen`: after Shift and On, the On key
+did nothing, and RESET only while the USB cable was in.
+
+**The cause,** from reading; test 1 below shows on the calculator whether it is
+the right one. `system::power_off` told the power chip (PF1550) to go to its
+state CORE_OFF, a setting taken over from Lefony OS. From there it doesn't come
+back when the processor asks for power, which is what a press on On does. It
+takes On held for over a second, or the cable (NXP's data sheet of the PF1510,
+the same chip without a battery charger: section 10, transitions I and K). With
+the cable in, the chip never goes there. Most likely it was in when `hello`
+passed this test on 2026-12-18.
+
+**What HP's firmware does** (read in FW1 of the 1116 backup): it only clears the
+button's interrupt and sets DP_EN, then TOP in SNVS_LPCR. It never sets
+GOTO_CORE_OFF, and at its start it switches off ONKEY_RST_EN, the other way to
+CORE_OFF (On held for long).
+
+**The change.** Every program now does the same: both settings off at the start
+(`pmic::let_on_key_turn_on`), nothing but SNVS_LPCR when turning off. While off,
+the power chip then draws about 14 µA instead of 1.5 (the data sheet's typical
+values), which a battery hardly notices. The helper is built with the framework,
+so it has a new image: protocol 5, build `7fa764d4d3dc855e`, SHA-256
+`7fb5b90fe22f3003a3cd2207c3b4df555980f36f66c7442ee8327238c585ed6c`. Against the
+image that passed tests B to G, its machine code differs only in these functions
+and in the build ID: the NAND driver, USB and the command loop are the same,
+apart from addresses.
+
+Checked on the computer:
+- [x] The simulation now goes on after the power is off, as the data sheet says:
+  the chip's states, the cable, and how long On is held. With the old code it
+  shows what the owner saw, in `lichen`, `hello` and `gui` alike. With the new
+  one, On works in every case. Each part of the change was broken on purpose,
+  and the simulation noticed.
+
+To do on the calculator, by the owner, in this order:
+- [ ] **1. The old program on battery:** Shift and On turn it off, then On held
+  for two to three seconds turns it on. If it doesn't, the cause may be another
+  one, and test 2 tells whether the change helps all the same.
+- [ ] **2. The change from RAM,** nothing is written: `prime flash hello`, pull
+  the cable, Shift and On, then On for half a second. The program in the flash
+  starts.
+- [ ] **3. Test B with the new image** (2.7): `prime write-test 2400`, then
+  `prime restore before.bin --dry-run`. Only blocks of the program in the flash
+  may differ, and where HP's system wrote since.
+- [ ] **4. Into the flash:** `prime install lichen`, then off and on again on
+  battery.
+
 ## Later, in any order
 
 - **The rare repairs of blocks 0-3** (step 3). Both need the owner's go, since
@@ -1041,9 +1092,6 @@ was, which came up in test F.
     looks like that. That needs a new helper image, and test B once more.
   - `prime` could correct a copy with a few flipped bits like the boot ROM does,
     and take it for good. That needs no new image.
-- **With the next change of the helper's image:** a comment in `src/system.rs`
-  (line 47) still speaks of "the helper Linux of `prime`". The file is one of the
-  helper's sources, so that even a comment asks for a new image and test B.
 - **Speed.** Today it is 2.8 MB/s, about 48 ms per block. USB high speed
   allows more than ten times that. Measure first: show the times per block
   (NAND, CRC, USB) on the helper's screen. The likely causes, biggest first:
@@ -1086,7 +1134,7 @@ was, which came up in test F.
 ## Other open items (not about the helper)
 
 - **Examples.** `hello` is confirmed on the calculator: install, Shift+On to
-  turn off, On to turn on.
+  turn off, On to turn on (on battery: step 5).
   - `python` and then `flight` were installed on the calculator with
     `prime install`.
   - `flight` is in FW1 now and runs (seen last after step 3's check).

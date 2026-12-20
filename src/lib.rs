@@ -96,6 +96,8 @@ fn start() -> ! {
     system::check_esc_at_start();
     interrupts::init();
     system::set_lcd_power(pmic::enable_lcd_power());
+    // Should that fail, On may have to be held for a second to turn on again.
+    let _ = pmic::let_on_key_turn_on();
 
     static EXECUTOR: StaticCell<Executor> = StaticCell::new();
     EXECUTOR.init(Executor::new()).run(|spawner| {

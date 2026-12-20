@@ -66,7 +66,7 @@ calculator then goes to recovery mode instead of starting. This works:
 - with the HP system, once `prime` has added the Esc check to it (`prime esc`):
   keep holding Esc until the green LED lights up
 
-See "The prime tool".
+See "The prime tool". "A new calculator" there goes through it step by step.
 
 **Shift, then On** turns the calculator off, unless the program switched that
 off. **On** turns it on again, and the program in the flash starts (the HP
@@ -288,11 +288,42 @@ Every command but `compare` and `version` needs the calculator in recovery mode
 (black screen): use the tweezers as in step 2 above, or hold Esc while pressing
 RESET once a program of yours, or the HP system with the Esc check, is in the
 flash. `prime` uses `uuu` like `cargo run` does, so on macOS it asks for your
-password. At the end of `backup`, `restore`, `install` and `esc`, `prime`
-restarts the calculator and says what it sees. After Esc and RESET, the HP
-system (or the installed program) then starts by itself; after the tweezers, the
-screen stays black until you press RESET. The next command needs recovery mode
-again.
+password.
+
+At the end of `backup`, `restore`, `install` and `esc`, `prime` restarts the
+calculator and says what it sees. What comes next depends on how you got to
+recovery mode:
+
+- **With Esc:** the HP system (or the installed program) starts by itself. The
+  next command needs recovery mode again.
+- **With the tweezers:** the calculator goes back to recovery mode, and the
+  screen stays black. You can run the next command right away. RESET starts the
+  program in the flash.
+
+### A new calculator
+
+A calculator with HP's software as it came needs the tweezers once. After these
+steps, Esc does their job. The Esc check of step 4 has been tested only on the
+computer so far, not on a calculator (see "Status").
+
+1. Install `uuu` ("Running an example", step 1) and `prime` (above).
+2. Get to recovery mode with the tweezers ("Running an example", step 2).
+3. Run `prime backup`, and keep the file: it brings HP's program back if
+   something goes wrong. At the end the calculator goes back to recovery mode by
+   itself, so don't press RESET yet.
+4. Run `prime esc`. It adds the Esc check to the HP system in the flash (see
+   "The Esc check in the HP system"). If it doesn't find the calculator, repeat
+   step 2 first.
+5. Press RESET: the HP system starts.
+
+From then on, hold Esc, press RESET, and keep holding Esc until the green LED
+lights up. The calculator is then in recovery mode, ready for any command of
+`prime`. Two things take the check out again:
+
+- **An update of HP's firmware:** repeat the steps, from step 2 on.
+- **`prime restore` with the backup from step 3**, which was made before the
+  check was there. To put the HP system back later, use `prime install` with
+  that backup: it adds the check.
 
 ### Backup
 
@@ -451,7 +482,8 @@ prime install BACKUP       # if a program of yours is in the flash instead
 The second one takes HP's boot program from the backup. HP's data and yours
 stay as they are now. Both commands need recovery mode, so from the HP system
 it takes the tweezers one last time. If you don't have a backup yet, make one
-first, with `prime backup`. From then on:
+first, with `prime backup`: the tweezers once are enough for both (see "A new
+calculator"). From then on:
 
 **Hold Esc, press RESET, and keep holding Esc until the green LED lights up.**
 
@@ -471,8 +503,8 @@ Esc isn't held, the HP system starts as always.
   block is written, only a backup brings HP's program back.
 - **After an update of HP's firmware** the check is gone, because the update
   writes a new boot program. Make a new backup then, as an older one holds the
-  older HP system, and run `prime esc` again. Until that is done, recovery mode
-  takes the tweezers.
+  older HP system, and run `prime esc` again, as with a new calculator. Until
+  that is done, recovery mode takes the tweezers.
 - **If the HP system doesn't start with the check:** hold Esc as above, or use
   the tweezers, and run `prime restore BACKUP --only 12`, with a backup of the
   same HP version. It puts HP's program back as it was, and leaves all else
@@ -599,7 +631,9 @@ of SRC_GPR10, see "Recovery mode from the flash"). A watchdog reset keeps them,
 so the boot ROM would head for recovery mode again, and after a program that
 used USB it hangs there with a black screen. Without them it starts the program
 in the flash right away. The tweezers choose recovery mode until RESET, and no
-register changes that: after them, the screen stays black until you press RESET.
+register changes that: after them, the calculator goes back to recovery mode
+(seen on a real G2 on 2026-12-20), and only RESET starts the program in the
+flash.
 
 ### Settings
 
@@ -621,6 +655,7 @@ register changes that: after them, the screen stays black until you press RESET.
 | Red screen | A panic. The message says where. RESET, or Shift and then On |
 | "Touchscreen: ..." | The touch chip did not answer; the framework tries again every second |
 | "... blocks left to write: don't press RESET" | `prime install`, `prime esc` or `prime restore` stopped half way. Check the cable and run the same command again |
+| On doesn't turn the calculator on again | Hold On for two or three seconds. If that doesn't help, plug in the USB cable and press RESET. Programs built until 2026-12-20 turn off too deeply on battery: build and install yours again. See "Turning off" |
 | The HP system starts although Esc is held | It has no Esc check (any more): `prime esc`, with the tweezers once. Or Esc was let go too early: hold it until the green LED lights up |
 
 The green LED goes on as soon as the program starts, before the screen.
@@ -679,15 +714,25 @@ again, and the tweezers still lead to recovery mode.
 
 The On key is not part of the keypad. It goes to the processor's power button
 input (SNVS), where `system` reads it, and to the power chip (PF1550). Off
-works like Linux's `snvs_poweroff`: the processor stops asking the power chip
-for power (SNVS_LPCR: DP_EN and TOP). Before that, the power chip is told to go
-fully off then rather than to standby, and to come on again with On, with the
-settings Lefony OS uses on a G2 (PWRCTRL1 and PWRCTRL3, see `src/pmic.rs`). On
-then starts the calculator like RESET: from the flash.
+works as in HP's firmware, and like Linux's `snvs_poweroff`: the processor stops
+asking the power chip for power (SNVS_LPCR: DP_EN and TOP), and the chip then
+switches off everything but that input. On makes the processor ask again, and
+the calculator starts like after RESET: from the flash. A quick tap may be too
+short for that: hold On for about half a second. If the power doesn't go off
+within two seconds, the program restarts instead.
 
-This works on a real G2 (2026-12-18, with `hello`). If the power doesn't go off
-within two seconds, the program restarts instead. If it goes off and On doesn't bring it back, try
-RESET, holding On for ten seconds, or plugging in the USB cable.
+**Programs built until 2026-12-20 turn off too deeply on battery.** They told
+the power chip to go one step further, to its state CORE_OFF, as Lefony OS does.
+There it no longer notices that the processor asks for power: a press on On
+seems to do nothing. RESET does nothing either, as the processor has no power.
+Two things bring the chip back, says the data sheet (NXP's for the PF1510, the
+same chip without a battery charger): On held for more than a second, or the USB
+cable. While the cable is in, the chip doesn't go there at all, so this happens
+only on battery. Every program now clears the two settings that lead to CORE_OFF
+when it starts (`src/pmic.rs`). HP's firmware doesn't use them either.
+
+Turning off and on again worked on a real G2 on 2026-12-18, with `hello`. The
+change for the battery has been tested only in the simulation so far.
 
 ## Status
 
@@ -702,8 +747,10 @@ the machine code. Starting from the flash was simulated too: Esc held at the
 start, Esc later, a hang, and a short bounce.
 Shift and On: Shift and then On, Shift held, On alone, On too late, On held
 since the start, while Python runs, and switched off by the program and on
-again. On a real G2, `hello` and `flight` run from the flash (2026-12-18 to 20).
-For the other examples, no test on the calculator is recorded.
+again. So was what On does once the power is off, on battery and with the USB
+cable in, as the power chip's data sheet says. On a real G2, `hello` and
+`flight` run from the flash, and `lichen` ran too (2026-12-18 to 20). For the
+other examples, no test on the calculator is recorded.
 
 The `prime` tool was tested on the computer first. The helper's own command loop
 (from `tool/protocol`) runs there against a stand-in for the flash chip, and
