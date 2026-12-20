@@ -3,10 +3,10 @@
 `prime` used to reach the calculator's NAND through a small Linux, which it
 started on the calculator. This plan replaced that Linux with a program of this
 repository, the helper (`helper/`). All three steps are done, and everything was
-tested on the calculator (2026-12-20). Steps 4 (Esc for the HP system) and 5 (On
-on battery) came afterwards: their tests on the calculator are still to be run.
-Step 5 changed the helper's image, so test B has to pass again first. Else, what
-is left are ideas ("Later") and a few open items.
+tested on the calculator (2026-12-20). Steps 4 (Esc for the HP system) and 5
+(the On key) came afterwards: their tests on the calculator are still to be
+finished. Step 5 changed the helper's image, so test B has to pass again first.
+Else, what is left are ideas ("Later") and a few open items.
 
 The file stays, because it is more than a record:
 - The safety rules (2.1) hold for every change to the code that writes.
@@ -744,9 +744,8 @@ while FW1 holds a framework program.
        bit, then every byte 0xFF. Then the `--dry-run`, with the helper that
        still ran: all 4096 blocks as in `before.bin`, "Nothing to write."
        (2.4 MB/s).
-     - The image of step 5 (protocol 5, build `7fa764d4d3dc855e`): an install
-       came first, and it went well. The `--dry-run` is still to be done, see
-       there.
+     - The image of step 5 (protocol 5, build `0d70c4d749661442`): still to be
+       done, see there.
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
      only with a `prime` that `tool/install.sh` built from the sources as
@@ -1038,59 +1037,71 @@ tweezers), then `prime install flight` puts back what was there before, and
 `prime restore` with the 1116 backup `--only 12-13` puts in HP's program as it
 was, which came up in test F.
 
-## Step 5: On turns it on again, on battery too
+## Step 5: A short press on On turns it on again
 
 The owner found it on 2026-12-20, with `lichen`: after Shift and On, the On key
-did nothing, and RESET only while the USB cable was in.
+did nothing, and RESET only while the USB cable was in. What the owner wants:
+nobody should have to hold On for longer than with the HP system.
 
-**The cause,** found by reading and confirmed by test 1 below.
-`system::power_off` told the power chip (PF1550) to go to its state CORE_OFF, a
-setting taken over from Lefony OS. From there it doesn't come back when the
-processor asks for power, which is what a press on On does. It takes On held for
-over a second, or the cable (NXP's data sheet of the PF1510, the same chip
-without a battery charger: section 10, transitions I and K). With the cable in,
-the chip never goes there. Most likely it was in when `hello` passed this test
-on 2026-12-18.
+**Two causes,** found by reading:
+- **The power chip went too far, on battery.** `system::power_off` told it
+  (PF1550) to go to its state CORE_OFF, a setting taken over from Lefony OS.
+  From there it doesn't come back when the processor asks for power. It takes On
+  held for over a second, or the cable (NXP's data sheet of the PF1510, the same
+  chip without a battery charger: section 10, transitions I and K). With the
+  cable in, the chip never goes there.
+- **The processor waits for half a second.** On has to be down for ON_TIME
+  before it asks for power, and that is 500 ms unless set (SNVS_LPCR, bits 21
+  and 20). The i.MX6ULL's data sheet names the four choices: 0, 50, 100 and
+  500 ms. Their codes are from the manual of the i.MX RT1060, which has the same
+  block. The manual of the i.MX6SLL speaks of 750 ms in all.
 
-**What HP's firmware does** (read in FW1 of the 1116 backup): it only clears the
-button's interrupt and sets DP_EN, then TOP in SNVS_LPCR. It never sets
-GOTO_CORE_OFF, and at its start it switches off ONKEY_RST_EN, the other way to
-CORE_OFF (On held for long).
+**What HP's firmware does** (read in FW1 of the 1116 backup):
+- Shift and On doesn't turn it off at first. It sleeps: the processor and its
+  clocks stop (CCM_CLPCR), the RAM keeps what it holds. A press on On is an
+  interrupt then, and wakes it up where it was. An alarm after 72 hours turns it
+  off.
+- Turning off is only DP_EN, then TOP in SNVS_LPCR. It never sets GOTO_CORE_OFF,
+  and at its start it switches off ONKEY_RST_EN, the other way to CORE_OFF (On
+  held for long). It leaves ON_TIME alone.
 
-**The change.** Every program now does the same: both settings off at the start
-(`pmic::let_on_key_turn_on`), nothing but SNVS_LPCR when turning off. While off,
-the power chip then draws about 14 µA instead of 1.5 (the data sheet's typical
-values), which a battery hardly notices. The helper is built with the framework,
-so it has a new image: protocol 5, build `7fa764d4d3dc855e`, SHA-256
-`7fb5b90fe22f3003a3cd2207c3b4df555980f36f66c7442ee8327238c585ed6c`. Against the
+**The change** (`system::let_on_key_turn_on`, when a program starts): both
+settings off, and ON_TIME set to 50 ms. 0 ms would do too, but then the key
+bouncing when it is let go might turn the calculator on again. Turning off
+touches nothing but SNVS_LPCR. While off, the power chip then draws about 14 µA
+instead of 1.5 (the data sheet's typical values), which a battery hardly
+notices.
+
+The helper is built with the framework, so it has a new image: protocol 5, build
+`0d70c4d749661442`, SHA-256
+`d2a433c8a2ceafe096089040680fb010952be5797748f12e82b2ddbd1d3eaa1d`. Against the
 image that passed tests B to G, its machine code differs only in these functions
 and in the build ID: the NAND driver, USB and the command loop are the same,
 apart from addresses.
 
 Checked on the computer:
-- [x] The simulation now goes on after the power is off, as the data sheet says:
-  the chip's states, the cable, and how long On is held. With the old code it
-  shows what the owner saw, in `lichen`, `hello` and `gui` alike. With the new
-  one, On works in every case. Each part of the change was broken on purpose,
-  and the simulation noticed.
+- [x] The simulation now goes on after the power is off, as NXP's documents say:
+  the chip's states, the cable, and how long On is down. With the first code it
+  shows what the owner saw, in `lichen`, `hello` and `gui` alike. Now a press of
+  0.15 s works in every case, and a bounce of 40 ms doesn't turn it on. Each
+  part of the change was broken on purpose, and the simulation noticed.
 
-To do on the calculator, by the owner, in this order:
-- [x] **1. The old program on battery:** Shift and On turn it off, then On held
-  for two to three seconds turns it on. **Passed 2026-12-20:** it did, so the
-  cause is the right one.
-- **2. The change from RAM** (`prime flash hello`, nothing is written): skipped,
-  the owner went straight to 4.
-- [ ] **3. Test B with the new image** (2.7). The install of 4 came before it,
-  and did what `prime write-test` does, on block 12 instead of an empty one:
-  erase, write, read back, the same bit for bit. So only the second half is
-  left, that nothing else changed: `prime restore before.bin --dry-run`, which
-  only reads. What may differ: blocks 12 and 13 (`before.bin` has `flight` and
-  the end of an old install there, the calculator `lichen` and HP's block 13),
-  and some around 1058-1080, where HP's system writes.
-- [ ] **4. Into the flash:** `prime install lichen`, then off and on again on
-  battery. **Installed 2026-12-20, 17:11:** NAND status 0x60, 175 of 175 pages
-  of HP's spare boot program right, 1 block written and read back the same. What
-  On does now is still to be told.
+On the calculator so far, by the owner (2026-12-20):
+- [x] The old program on battery: On held for two to three seconds turned it on.
+- [x] `prime install lichen` at 17:11, with the first half of the change only
+  (no CORE_OFF; image build `7fa764d4d3dc855e`): NAND status 0x60, 175 of 175
+  pages of HP's spare boot program right, 1 block written and read back the
+  same. On still needed about two seconds. 0.5 s of that is ON_TIME, and 0.74 s
+  the start of the screen.
+
+To do on the calculator, by the owner, in this order, from recovery mode:
+- [ ] **1. Test B with the new image** (2.7): `prime write-test 2400`, then
+  `prime restore before.bin --dry-run`. What may differ: blocks 12 and 13
+  (`before.bin` has `flight` and the end of an old install there, the calculator
+  `lichen` and HP's block 13), and some around 1058-1080, where the HP system
+  writes.
+- [ ] **2. Into the flash:** `prime install lichen`. Then on battery: Shift and
+  On, and a short press on On.
 
 ## Later, in any order
 
@@ -1143,7 +1154,7 @@ To do on the calculator, by the owner, in this order:
 ## Other open items (not about the helper)
 
 - **Examples.** `hello` is confirmed on the calculator: install, Shift+On to
-  turn off, On to turn on (on battery: step 5).
+  turn off, On to turn on (a short press: step 5).
   - `python` and then `flight` were installed on the calculator with
     `prime install`.
   - `flight` is in FW1 now and runs (seen last after step 3's check).

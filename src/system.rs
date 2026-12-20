@@ -163,8 +163,8 @@ pub(crate) fn check_esc_at_start() {
 // works like in HP's firmware and like Linux's `snvs_poweroff`: the processor
 // stops asking the power chip for power (SNVS_LPCR: DP_EN and TOP), and the chip
 // switches everything off but that input. On then makes the processor ask again,
-// and the calculator starts like after RESET. `pmic::let_on_key_turn_on` makes
-// sure that the chip listens.
+// and the calculator starts like after RESET. `let_on_key_turn_on` makes sure
+// that a short press is enough for that, and that the chip listens.
 
 const SNVS_HPSR: usize = SNVS + 0x14;
 /// In HPSR: whether the On key is down.
@@ -172,6 +172,10 @@ const ON_KEY: u32 = 1 << 6;
 const SNVS_LPCR: usize = SNVS + 0x38;
 /// In LPCR: "dumb" power chip mode (DP_EN), and turn off power (TOP).
 const TURN_OFF: u32 = 1 << 5 | 1 << 6;
+/// In LPCR: how long On has to be down to turn on (ON_TIME). Both bits 0 are
+/// 500 ms, and that is what the chip starts with.
+const ON_TIME: u32 = 3 << 20;
+const ON_TIME_50_MS: u32 = 1 << 20;
 /// How long after Shift the On key still turns off.
 const AFTER_SHIFT: Duration = Duration::from_secs(2);
 
@@ -238,6 +242,14 @@ pub(crate) fn off_keys_pressed() -> bool {
         keys.on_was_down = on;
         pressed && keys.shift_at.is_some_and(|at| now - at <= AFTER_SHIFT)
     })
+}
+
+/// Make sure that a short press on On turns the calculator on again after
+/// [`power_off`]. The processor keeps this setting while it is off.
+pub(crate) fn let_on_key_turn_on() {
+    modify(SNVS_LPCR, ON_TIME, ON_TIME_50_MS);
+    // Should this fail, On may have to be held for more than a second.
+    let _ = pmic::let_on_key_turn_on();
 }
 
 /// Turn the calculator off. On turns it on again, and then the program in the
