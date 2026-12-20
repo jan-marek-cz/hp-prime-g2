@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use embedded_graphics::prelude::Point;
 
 use crate::computer::{Level, Random, Search};
-use crate::game::{COLUMNS, Cells, Move, NEAR, Position, ROWS, STONES, Side, Stone, each};
+use crate::game::{COLUMNS, Cells, Move, Position, ROWS, STONES, Side, Stone, each};
 use crate::render::{self, MENU_BUTTON, START_BUTTON, UNDO_BUTTON};
 
 /// A patch grows or leaps for this long, then the ones next to it change.
@@ -422,9 +422,4 @@ impl App {
             }
         }
     }
-}
-
-/// Whether a move from one cell to the other would be a leap.
-pub fn is_far(from: usize, to: usize) -> bool {
-    NEAR[from] & 1 << to == 0
 }
