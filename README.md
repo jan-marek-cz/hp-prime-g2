@@ -303,8 +303,9 @@ recovery mode:
 ### A new calculator
 
 A calculator with HP's software as it came needs the tweezers once. After these
-steps, Esc does their job. The Esc check of step 4 has been tested only on the
-computer so far, not on a calculator (see "Status").
+steps, Esc does their job. The Esc check works on a real G2, where `prime
+install` had put it in. The `prime esc` of step 4 puts in the same check, but
+has run only on the computer so far (see "Status").
 
 1. Install `uuu` ("Running an example", step 1) and `prime` (above).
 2. Get to recovery mode with the tweezers ("Running an example", step 2).
@@ -786,21 +787,26 @@ Then it ran on a real G2 (2026-12-18 to 20):
 
 For these runs, the commands still needed the option `--rust`: without it, they
 used the small Linux. That is gone now, and `--rust` is accepted but does
-nothing. The helper is the same, and `prime` writes in the same way: on a model
-of the flash, both versions erased and wrote the same pages in the same order.
-Without Linux, the three commands then ran on the G2 once more (2026-12-20):
-`backup` read the same flash contents as before, bit for bit, `install hello`
-put `hello` into the flash, where it started, and `restore` brought back the
-program from before.
+nothing. The helper stayed the same, and `prime` writes in the same way: on a
+model of the flash, both versions erased and wrote the same pages in the same
+order. Without Linux, the three commands then ran on the G2 once more
+(2026-12-20): `backup` read the same flash contents as before, bit for bit,
+`install hello` put `hello` into the flash, where it started, and `restore`
+brought back the program from before. Since then the helper has changed only in
+how it sets up the On key, and `write-test` passed again with it.
 
-The Esc check for the HP system has been tested only on the computer so far
-(2026-12-20). Its machine code ran in an emulator of the processor, in hundreds
-of cases: Esc held, not held, and let go in between. HP's whole boot program ran
-there too, and did exactly the same with the check as without it, up to the
-point where it waits for a chip that the emulator doesn't have. On a model of
-the flash, filled from a real backup, `prime install BACKUP` and `prime esc`
-changed only the two pages in HP's program, also when the cable was pulled half
-way, and `prime restore` brought the original back.
+The Esc check for the HP system works on a real G2 (2026-12-20). `prime install`
+with a backup put the HP system with the check into the flash, where it started,
+and Esc then led from there to recovery mode, without the tweezers. `prime esc`
+has run only on the computer so far.
+
+Before that, the check's machine code ran in an emulator of the processor, in
+hundreds of cases: Esc held, not held, and let go in between. HP's whole boot
+program ran there too, and did exactly the same with the check as without it, up
+to the point where it waits for a chip that the emulator doesn't have. On a
+model of the flash, filled from a real backup, `prime install BACKUP` and `prime
+esc` changed only the two pages in HP's program, also when the cable was pulled
+half way, and `prime restore` brought the original back.
 
 ## Sources and licenses
 
@@ -812,6 +818,12 @@ way, and `prime restore` brought the original back.
   register dumps from a real G2, power chip and recovery-mode hints
 - LED pins: [Jean-Baptiste Boric on TI-Planet](https://tiplanet.org/forum/viewtopic.php?t=22127&p=238188)
 - [ILI9322 datasheet](https://www.df.lth.se/~triad/krad/dlink-dir-685/ILI9322DS_V1.12.pdf)
+- The On key and turning off, from NXP: data sheets of the
+  [PF1510](https://www.farnell.com/datasheets/2645826.pdf) (the PF1550 without a
+  battery charger) and the
+  [i.MX6ULL](https://www.farnell.com/datasheets/2211843.pdf), and the
+  [i.MX RT1060's manual](https://www.pjrc.com/teensy/IMXRT1060RM_rev3.pdf), which
+  describes the same power button input
 
 Only hardware facts were taken from these; the code is new.
 
