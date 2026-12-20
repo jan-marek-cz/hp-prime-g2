@@ -25,6 +25,9 @@ backup it puts the HP firmware back (see "The prime tool").
 Only for the **G2** (model 2AP18AA, NXP i.MX6ULL, Cortex-A7). The older G1 has a
 completely different processor.
 
+hp-prime-g2 is an independent project, not affiliated with or endorsed by HP
+Inc. HP and HP Prime are trademarks of HP Inc.
+
 ## Running an example
 
 1. Install [rustup](https://rustup.rs) and NXP's USB loader `uuu`:
@@ -831,3 +834,5 @@ The examples use [tpt-symbolic](https://github.com/tpt-solutions/tpt-symbolic)
 and [embedded-gui](https://github.com/leftger/embedded-gui) (both MIT or
 Apache-2.0). The `python` feature includes [MicroPython](https://github.com/micropython/micropython)
 (MIT, see `src/python/micropython/LICENSE`).
+
+hp-prime-g2 itself is under the MIT license, see [LICENSE](LICENSE).
