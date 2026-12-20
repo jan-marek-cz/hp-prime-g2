@@ -1,15 +1,15 @@
 //! The page formats of the NAND, and the boot ROM's tables, for `prime
-//! install` and `prime restore --rust`.
+//! install` and `prime restore`.
 //!
 //! One 2112-byte page has three views:
 //!
 //! - **Physical**: the bytes in the order they are on the chip.
-//! - **Linux's raw view**, which backups hold and `nandwrite -n -o` takes.
-//!   Linux's driver (gpmi-nand) assumes its own ECC layout and reorders the
-//!   bytes by it: the data chunks first, then metadata and parity bits in the
-//!   OOB. It also swaps byte 0 with byte 2048, the bad block marker. For this
-//!   chip the helper Linux uses 10 bytes of metadata and BCH with 2-bit
-//!   correction.
+//! - **Linux's raw view**, which backups hold (`format.rs`): what its
+//!   `nanddump --noecc --oob` gives. Linux's driver (gpmi-nand) assumes its
+//!   own ECC layout and reorders the bytes by it: the data chunks first, then
+//!   metadata and parity bits in the OOB. It also swaps byte 0 with byte
+//!   2048, the bad block marker. For this chip it uses 10 bytes of metadata
+//!   and BCH with 2-bit correction.
 //! - **The boot ROM's view**, described by its table, the FCB: metadata and
 //!   data, in chunks that are each followed by their BCH parity bits.
 //!
@@ -172,7 +172,7 @@ pub struct LinuxLayout {
     pub parity_bits: usize,
 }
 
-/// What the helper Linux uses for the Prime's NAND: the chip's minimum.
+/// What Linux uses for the Prime's NAND: the chip's minimum.
 pub const LINUX: LinuxLayout = LinuxLayout {
     metadata: 10,
     chunk: 512,

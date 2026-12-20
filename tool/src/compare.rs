@@ -1,6 +1,5 @@
 //! `prime compare OLD NEW`: compare two backups block by block. Reads the two
-//! files and nothing else. Made to check a backup from the Rust helper
-//! against one from the helper Linux.
+//! files and nothing else.
 //!
 //! Raw reads have the odd flipped bit, which the firmware's ECC corrects, so
 //! pages that differ in at most `NOISE_BITS` bits count as the same, as in
@@ -42,7 +41,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
-/// "made 2026-12-18 11:16 UTC by prinux v0.1 helper Linux ..."
+/// "made 2026-12-18 11:16 UTC with prime-helper (Rust), protocol 5, ..."
 fn describe(header: &Header) -> String {
     let helper = header
         .notes

@@ -2,7 +2,7 @@
 name = "prime-helper-tests"
 version = "0.1.0"
 edition = "2024"
-description = "Runs the tests of the Rust helper's code that needs no hardware"
+description = "Runs the tests of the helper's code that needs no hardware"
 publish = false
 
 [dependencies]

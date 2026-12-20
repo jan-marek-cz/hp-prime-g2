@@ -11,16 +11,14 @@
 //! NAND and is not touched.
 //!
 //! What `install` reads from the calculator is only checked and compared, and
-//! never kept: the copies of the helper Linux's way are deleted as soon as
-//! they are read. The way back is `prime restore` with a backup the user made
-//! before: these are normal blocks, no U-Boot needed.
+//! never kept. The way back is `prime restore` with a backup the user made
+//! before.
 //!
 //! 1. Build the program, or take the file.
-//! 2. Start the helper: the helper Linux, or with `--rust` the Rust helper.
-//!    Read the boot table and the list of bad blocks, then HP's spare boot
-//!    program and the blocks the program goes to ([`plan`], the same for
-//!    both).
-//! 3. Erase, write, read back and compare. With `--ask`, ask first.
+//! 2. Start the helper. Read the boot table and the list of bad blocks, then
+//!    HP's spare boot program and the blocks the program goes to ([`plan`]).
+//! 3. Erase, write, read back and compare (`rust_write.rs`). With `--ask`,
+//!    ask first.
 
 use std::fs;
 use std::io::{self, Write};
@@ -28,39 +26,33 @@ use std::path::Path;
 
 use crate::Result;
 use crate::flash;
-use crate::format::{Block, Geometry, block_list, compare_block, linux_bad};
+use crate::format::{Geometry, block_list, linux_bad};
 use crate::nand::{self, Fcb, TABLE_BLOCKS, Tables};
 use crate::rust_helper::{self, Advice, RustHelper, Transport};
-use crate::rust_write::{self, Job};
-use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart_into};
+use crate::rust_write::{self, Job, nothing_written};
 use crate::util::{ask, size, wrapped};
-use crate::uuu::{self, Script};
 
-const USAGE: &str = "usage: prime install [EXAMPLE | FILE] [--ask] [--rust]";
+const USAGE: &str = "usage: prime install [EXAMPLE | FILE] [--ask]";
 
 struct Options {
     program: Option<String>,
     /// Ask before writing. Without it, `install` just writes.
     ask: bool,
-    /// With the Rust helper instead of the helper Linux.
-    rust: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut program = None;
     let mut ask = false;
-    let mut rust = false;
     for arg in args {
         match arg.as_str() {
             "--ask" => ask = true,
-            "--rust" => rust = true,
             // Not asking is the default now; still accepted from before.
             "--yes" => {}
             other if !other.starts_with('-') && program.is_none() => program = Some(other.into()),
             _ => return Err(USAGE.into()),
         }
     }
-    Ok(Options { program, ask, rust })
+    Ok(Options { program, ask })
 }
 
 /// What the blocks hold where the program goes.
@@ -123,90 +115,37 @@ fn finding(e: impl std::fmt::Display) -> Finding {
 
 pub fn run(args: &[String]) -> Result<()> {
     let options = options(args)?;
-    if options.rust {
-        // Before the program is built: that takes a while.
-        rust_helper::check_build()?;
-    }
+    // Before the program is built: that takes a while.
+    rust_helper::check_build()?;
     let imx_path = flash::image(options.program.as_deref())?;
     let name = program_name(&imx_path);
     let imx = fs::read(&imx_path).map_err(|e| format!("{}: {e}", imx_path.display()))?;
     let image = nand::firmware_image(&imx)?;
 
-    let intro = format!(
-        "Install: {name} ({}) goes where HP's boot program starts; the boot\n\
+    println!(
+        "\nInstall: {name} ({}) goes where HP's boot program starts; the boot\n\
          table on the calculator says where. HP's own data stays as it is.\n\
          The way back to the HP system is `prime restore` with a backup of this\n\
-         calculator, made before. It writes without asking (--ask asks first).",
-        size(imx.len() as u64)
-    );
-    if options.rust {
-        with_rust_helper(&intro, &name, &image, options.ask)
-    } else {
-        with_helper_linux(&intro, &name, &image, options.ask)
-    }
-}
-
-fn with_helper_linux(intro: &str, name: &str, image: &[u8], ask_first: bool) -> Result<()> {
-    println!(
-        "\n{intro}\n\n{RECOVERY_STEPS}{}{IF_STUCK}",
-        uuu::sudo_note()
-    );
-    let session = Session::start()?;
-    let plan = match plan(&mut &session, image, &mut io::stdout()) {
-        Ok(plan) => plan,
-        Err(e) => {
-            session.finish();
-            return Err(format!("{e}\nNothing was written.").into());
-        }
-    };
-    let blocks = plan.blocks(&session.geometry);
-    if changed_blocks(&session.geometry, plan.first, &plan.now, &plan.raw).is_empty() {
-        println!("\n{name} is already installed, in {blocks}. Nothing to do.");
-        session.finish();
-        return Ok(());
-    }
-    println!("{}", plan.now_there(&session.geometry));
-
-    if ask_first && ask(&question(name, &blocks))? != "yes" {
-        println!("Nothing written.");
-        session.finish();
-        return Ok(());
-    }
-    write(&session, plan.first, &plan.raw)?;
-    println!("\nDone: {name} is in the flash, {blocks}, written and checked.");
-    report_restart_into(name);
-    println!("{}", after_reset(name));
-    Ok(())
-}
-
-fn question(name: &str, blocks: &str) -> String {
-    format!("\nErase {blocks} and write {name} there? Type yes: ")
-}
-
-fn after_reset(name: &str) -> String {
-    format!(
-        "\nAfter RESET, the calculator starts {name} by itself.\n\
-         Back to the HP system: get to recovery mode, then run `prime restore`\n\
-         with your backup.\n\
-         Recovery mode: hold Esc while pressing RESET, and keep holding it for\n\
-         2 seconds, or use the tweezers."
-    )
-}
-
-fn with_rust_helper(intro: &str, name: &str, image: &[u8], ask_first: bool) -> Result<()> {
-    println!(
-        "\n{intro}\n\nWith the Rust helper. This prime may write: {}",
+         calculator, made before. It writes without asking (--ask asks first).\n\
+         This prime may write: {}",
+        size(imx.len() as u64),
         rust_helper::installed()
     );
-    let mut helper = rust_write::start(Job::Install)?;
-    let confirm = |question: &str| Ok(!ask_first || ask(question)? == "yes");
-    let end = install(&mut helper, name, image, confirm, true, &mut io::stdout())?;
+    let mut helper = rust_write::start()?;
+    let confirm = |question: &str| Ok(!options.ask || ask(question)? == "yes");
+    let end = install(&mut helper, &name, &image, confirm, true, &mut io::stdout())?;
     match end {
         End::Written => {
-            helper.finish(name, &format!("{name} is written and checked"));
-            println!("{}", after_reset(name));
+            helper.finish(&name, &format!("{name} is written and checked"));
+            println!(
+                "\nAfter RESET, the calculator starts {name} by itself.\n\
+                 Back to the HP system: get to recovery mode, then run `prime restore`\n\
+                 with your backup.\n\
+                 Recovery mode: hold Esc while pressing RESET, and keep holding it for\n\
+                 2 seconds, or use the tweezers."
+            );
         }
-        End::Installed => helper.finish(name, &format!("{name} is in the flash")),
+        End::Installed => helper.finish(&name, &format!("{name} is in the flash")),
         End::Declined => helper.finish("the program in the flash", "nothing was written"),
     }
     Ok(())
@@ -223,9 +162,9 @@ enum End {
     Declined,
 }
 
-/// Put `image` into the flash through the Rust helper. Its errors are
-/// [`Advice`]. `confirm` asks, if it has to; `show`: the progress, on the
-/// terminal; everything else goes to `out`.
+/// Put `image` into the flash through `helper`. Its errors are [`Advice`].
+/// `confirm` asks, if it has to; `show`: the progress, on the terminal;
+/// everything else goes to `out`.
 fn install<T: Transport>(
     helper: &mut RustHelper<T>,
     name: &str,
@@ -243,7 +182,7 @@ fn install<T: Transport>(
             helper.leave()
         )))
         .into(),
-        Err(e) => rust_write::nothing_written(Job::Install, e),
+        Err(e) => nothing_written(e),
     })?;
     let blocks = plan.blocks(&geometry);
     // Any bit that differs counts. The block where the program starts comes
@@ -263,8 +202,8 @@ fn install<T: Transport>(
     }
     rust_write::put_last(&mut changed, plan.first);
     writeln!(out, "{}", plan.now_there(&geometry))?;
-    let confirmed = confirm(&question(name, &blocks));
-    if !confirmed.map_err(|e| rust_write::nothing_written(Job::Install, e))? {
+    let question = format!("\nErase {blocks} and write {name} there? Type yes: ");
+    if !confirm(&question).map_err(nothing_written)? {
         writeln!(out, "Nothing written.")?;
         return Ok(End::Declined);
     }
@@ -289,80 +228,22 @@ fn install<T: Transport>(
     Ok(End::Written)
 }
 
-/// Where [`plan`] reads the calculator's blocks.
-trait Flash {
-    fn geometry(&self) -> Geometry;
-
-    /// Blocks that the helper knows to be bad, besides those whose own pages
-    /// say so ([`linux_bad`]).
-    fn bad_blocks(&self) -> Vec<u32>;
-
-    /// Copy blocks in Linux's raw view, `(name, first, count)` for each
-    /// range.
-    fn read<const N: usize>(&mut self, ranges: [(&str, u32, u32); N]) -> Result<[Vec<u8>; N]>;
-}
-
-/// The helper Linux: all ranges in one go.
-impl Flash for &Session {
-    fn geometry(&self) -> Geometry {
-        self.geometry
-    }
-
-    fn bad_blocks(&self) -> Vec<u32> {
-        self.info.bad_blocks()
-    }
-
-    fn read<const N: usize>(&mut self, ranges: [(&str, u32, u32); N]) -> Result<[Vec<u8>; N]> {
-        let parts = ranges.map(|(name, first, count)| self.range(name, first, count));
-        let mut script = Script::new("Written by `prime install`: copy blocks to check them.");
-        for part in parts.iter().flatten() {
-            self.add_dump(&mut script, part);
-        }
-        uuu::run_script(&self.dir, &script)?;
-        let mut data = [const { Vec::new() }; N];
-        for (data, parts) in data.iter_mut().zip(&parts) {
-            for part in parts {
-                data.extend(self.take_part(part)?);
-            }
-        }
-        Ok(data)
-    }
-}
-
-/// The Rust helper. It keeps no list of bad blocks of its own.
-impl<T: Transport> Flash for RustHelper<T> {
-    fn geometry(&self) -> Geometry {
-        self.geometry
-    }
-
-    fn bad_blocks(&self) -> Vec<u32> {
-        Vec::new()
-    }
-
-    fn read<const N: usize>(&mut self, ranges: [(&str, u32, u32); N]) -> Result<[Vec<u8>; N]> {
-        let mut data = [const { Vec::new() }; N];
-        for (data, (_, first, count)) in data.iter_mut().zip(ranges) {
-            self.read_blocks(first, count, |_, raw| {
-                data.extend(raw);
-                Ok(())
-            })?;
-        }
-        Ok(data)
-    }
-}
-
 /// Read the boot table, the list of bad blocks, HP's spare boot program and
 /// the blocks where the program goes, and encode the program for them. An
 /// error is a [`Finding`], or else comes from reading.
-fn plan(flash: &mut impl Flash, image: &[u8], out: &mut impl Write) -> Result<Plan> {
-    let geometry = flash.geometry();
+fn plan<T: Transport>(
+    helper: &mut RustHelper<T>,
+    image: &[u8],
+    out: &mut impl Write,
+) -> Result<Plan> {
+    let geometry = helper.geometry;
     let per_block = geometry.pages_per_block();
 
     writeln!(
         out,
         "\nReading the boot table and the list of bad blocks ..."
     )?;
-    let [tables] = flash.read([("tables", 0, TABLE_BLOCKS)])?;
+    let tables = read(helper, 0, TABLE_BLOCKS)?;
     let Tables { fcb, bad } = Tables::read(&geometry, &tables).map_err(finding)?;
 
     let (first, raw) = nand::encode_firmware(&fcb, image, &geometry).map_err(finding)?;
@@ -384,10 +265,8 @@ fn plan(flash: &mut impl Flash, image: &[u8], out: &mut impl Write) -> Result<Pl
         blocks_word(count),
         block_list(&blocks)
     )?;
-    let [spare, now] = flash.read([
-        ("spare", spare_blocks.start, spare_blocks.len() as u32),
-        ("now", first, count),
-    ])?;
+    let spare = read(helper, spare_blocks.start, spare_blocks.len() as u32)?;
+    let now = read(helper, first, count)?;
     let format = check_format(
         &fcb,
         &geometry,
@@ -396,12 +275,9 @@ fn plan(flash: &mut impl Flash, image: &[u8], out: &mut impl Write) -> Result<Pl
     )?;
     writeln!(out, "{format}")?;
 
-    let known_bad = flash.bad_blocks();
     let unusable: Vec<u32> = (first..first + count)
         .zip(now.chunks(geometry.raw_block()))
-        .filter(|(block, data)| {
-            bad.contains(block) || known_bad.contains(block) || linux_bad(&geometry, data)
-        })
+        .filter(|(block, data)| bad.contains(block) || linux_bad(&geometry, data))
         .map(|(block, _)| block)
         .collect();
     if !unusable.is_empty() {
@@ -424,6 +300,16 @@ fn plan(flash: &mut impl Flash, image: &[u8], out: &mut impl Write) -> Result<Pl
         now,
         there,
     })
+}
+
+/// `count` blocks from block `first` on, in Linux's raw view.
+fn read<T: Transport>(helper: &mut RustHelper<T>, first: u32, count: u32) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    helper.read_blocks(first, count, |_, raw| {
+        data.extend(raw);
+        Ok(())
+    })?;
+    Ok(data)
 }
 
 /// HP's spare boot program, its `pages` in `data`, must come out of the page
@@ -467,70 +353,6 @@ fn program_name(imx: &Path) -> String {
     name.strip_suffix(".imx").unwrap_or(&name).to_owned()
 }
 
-/// The blocks, numbered from `first`, in which `a` and `b` differ.
-fn changed_blocks(geometry: &Geometry, first: u32, a: &[u8], b: &[u8]) -> Vec<u32> {
-    a.chunks(geometry.raw_block())
-        .zip(b.chunks(geometry.raw_block()))
-        .enumerate()
-        .filter(|(_, (a, b))| !matches!(compare_block(geometry, a, b), Block::Same { .. }))
-        .map(|(i, _)| first + i as u32)
-        .collect()
-}
-
-/// Erase the blocks from `first` on, write `raw` there, read them back and
-/// compare, then restart the calculator.
-fn write(session: &Session, first: u32, raw: &[u8]) -> Result<()> {
-    let geometry = session.geometry;
-    let count = (raw.len() / geometry.raw_block()) as u32;
-    let name = format!("install-{first:04}.bin");
-    fs::write(session.dir.join(&name), raw)?;
-    let mut script = Script::new(
-        "Written by `prime install`: erase the blocks and write the program,\n\
-         then copy them back to check them.",
-    );
-    script.send(&name, "/tmp/w.bin").command(&format!(
-        "sh /tmp/write.sh {} {count} /tmp/w.bin",
-        geometry.offset(first)
-    ));
-    let checks = session.range("check", first, count);
-    for part in &checks {
-        session.add_dump(&mut script, part);
-    }
-    script.restart();
-
-    println!("\nWriting {count} {} ...", blocks_word(count));
-    // Whether it worked is decided by reading back, not by uuu: an error from
-    // the restart at the end must not count.
-    let written = uuu::run_script(&session.dir, &script);
-    let mut now = Vec::new();
-    for part in &checks {
-        match session.take_part(part) {
-            Ok(data) => now.extend(data),
-            Err(e) => {
-                let e = match written {
-                    Err(uuu) => format!("{uuu}\n({e})"),
-                    Ok(()) => e.to_string(),
-                };
-                return Err(format!(
-                    "{e}\nThe program may be written only in part. Run the same install again,\n\
-                     or `prime restore` with your backup."
-                )
-                .into());
-            }
-        }
-    }
-    let wrong = changed_blocks(&geometry, first, &now, raw);
-    if !wrong.is_empty() {
-        return Err(format!(
-            "these blocks did not read back as written: {}\n\
-             Run the same install again, or `prime restore` with your backup.",
-            block_list(&wrong)
-        )
-        .into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,11 +373,9 @@ mod tests {
         program(100, 8)
     }
 
-    /// `prime install hello --rust`, without a question.
+    /// `prime install hello`, without a question.
     fn install_hello(bench: &mut Bench, image: &[u8]) -> (Result<End>, String) {
-        bench.run(Job::Install, |helper, out| {
-            install(helper, "hello", image, |_| Ok(true), false, out)
-        })
+        bench.run(|helper, out| install(helper, "hello", image, |_| Ok(true), false, out))
     }
 
     /// The model NAND with `image` installed.
@@ -568,13 +388,13 @@ mod tests {
     #[test]
     fn arguments() {
         let parse = |text| options(&args(text));
-        let options = parse("hello --rust --ask").unwrap();
+        let options = parse("hello --ask").unwrap();
         assert_eq!(options.program.as_deref(), Some("hello"));
-        assert!(options.rust && options.ask);
+        assert!(options.ask);
         let options = parse("--yes").unwrap();
         assert_eq!(options.program, None);
-        assert!(!options.rust && !options.ask);
-        for wrong in ["a b", "--only 12", "--rust=1"] {
+        assert!(!options.ask);
+        for wrong in ["a b", "--only 12", "--fast"] {
             assert_eq!(parse(wrong).err().unwrap().to_string(), USAGE);
         }
     }
@@ -644,7 +464,7 @@ mod tests {
     fn asking() {
         let mut bench = Bench::new(chip(&nand()));
         let mut asked = String::new();
-        let (result, out) = bench.run(Job::Install, |helper, out| {
+        let (result, out) = bench.run(|helper, out| {
             let confirm = |question: &str| {
                 asked = question.to_owned();
                 Ok(false)
@@ -655,11 +475,11 @@ mod tests {
         assert_eq!(asked, "\nErase block 12 and write hello there? Type yes: ");
         assert!(out.ends_with("Nothing written.\n"), "{out}");
 
-        let (result, _) = bench.run(Job::Install, |helper, out| {
+        let (result, _) = bench.run(|helper, out| {
             let confirm = |_: &str| Err("no input".into());
             install(helper, "hello", &small(), confirm, false, out)
         });
-        let text = printed("install hello --rust", result.unwrap_err().as_ref());
+        let text = printed("install hello", result.unwrap_err().as_ref());
         assert!(text.contains("no input\nNothing was written"), "{text}");
         assert_eq!(bench.erased(), []);
         assert!(bench.nand() == nand());
@@ -673,16 +493,12 @@ mod tests {
         nand_chip.read_errors.insert(12 * 64 + 5, (0, 1, 7));
         let mut bench = Bench::new(nand_chip);
         let (result, _) = install_hello(&mut bench, &small());
-        let text = flat(&printed(
-            "install hello --rust",
-            result.unwrap_err().as_ref(),
-        ));
+        let text = flat(&printed("install hello", result.unwrap_err().as_ref()));
         assert!(
             text.ends_with(
                 "Nothing was written in this run. Run the same command again. If it stops there \
-                 again, the Rust helper can't read this NAND. To go on with the helper Linux: get \
-                 to recovery mode again (with the tweezers, if Esc does not work), then `prime \
-                 install` (or `prime restore` with your backup) without --rust."
+                 again, the helper can't read this NAND. README.md, \"When prime can't go on\", \
+                 says what is left to try."
             ),
             "{text}"
         );
@@ -746,7 +562,7 @@ mod tests {
             let mut bench = Bench::new(chip(&raw));
             let (result, _) = install_hello(&mut bench, &small());
             let e = result.unwrap_err();
-            let text = flat(&printed("install hello --rust", e.as_ref()));
+            let text = flat(&printed("install hello", e.as_ref()));
             assert!(text.contains(why), "{why}: {text}");
             assert!(
                 text.ends_with(
@@ -775,7 +591,7 @@ mod tests {
             let (result, _) = install_hello(&mut bench, &large());
             assert!(bench.link.unplugged(), "{at}");
             let e = result.unwrap_err();
-            let text = flat(&printed("install hello --rust", e.as_ref()));
+            let text = flat(&printed("install hello", e.as_ref()));
             let written = text.contains("may be written only in part now, so don't press RESET.");
             assert_ne!(
                 written,
@@ -850,10 +666,7 @@ mod tests {
 
         let too_long = program(201, 3);
         let (result, _) = install_hello(&mut bench, &too_long);
-        let text = flat(&printed(
-            "install hello --rust",
-            result.unwrap_err().as_ref(),
-        ));
+        let text = flat(&printed("install hello", result.unwrap_err().as_ref()));
         assert!(
             text.ends_with(
                 "Nothing was written in this run, and the same command would find the same again. \

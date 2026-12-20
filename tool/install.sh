@@ -5,7 +5,7 @@
 #
 #   sh tool/install.sh
 #
-# Only a `prime` installed so writes with the Rust helper: cargo tells
+# Only a `prime` installed so writes to the calculator's flash: cargo tells
 # changed files by their times only, so a build that reuses older output
 # (plain `cargo install`) could miss a file put back with an older time.
 # tool/build.rs tells this build by PRIME_FRESH_INSTALL, the folder it is

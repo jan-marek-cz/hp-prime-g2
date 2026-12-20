@@ -1,6 +1,6 @@
-//! Writing blocks with the Rust helper, for `prime install --rust` and
-//! `prime restore --rust`. It keeps to the safety rules of `PLAN.md` (2.1),
-//! which the comments name by number:
+//! Writing blocks with the helper, for `prime install` and `prime restore`.
+//! It keeps to the safety rules of `PLAN.md` (2.1), which the comments name
+//! by number:
 //!
 //! - Blocks 0-3, the copies of the boot ROM's table, only for a restore,
 //!   and only with a copy that says the same as the calculator's table
@@ -53,46 +53,39 @@ pub enum Job {
     Restore,
 }
 
-impl Job {
-    /// How to do the same without the Rust helper.
-    fn linux_way(self) -> &'static str {
-        match self {
-            Job::Install => "`prime install` (or `prime restore` with your backup) without --rust",
-            Job::Restore => "`prime restore` without --rust (and without --only and --skip)",
-        }
-    }
-}
-
-/// Start the Rust helper, or use the one that runs, and make sure that it
-/// may write.
-pub fn start(job: Job) -> Result<RustHelper<UsbLink>> {
-    let helper = rust_helper::start().map_err(|e| nothing_written(job, e))?;
-    may_write(&helper, job)?;
+/// Start the helper, or use the one that runs, and make sure that it may
+/// write.
+pub fn start() -> Result<RustHelper<UsbLink>> {
+    let helper = rust_helper::start().map_err(nothing_written)?;
+    may_write(&helper)?;
     Ok(helper)
 }
 
 /// Test A of `PLAN.md` found the NAND's status 0x60 when the helper started:
 /// ready, and write-protected, so WP# reaches the chip. The helper's checks
 /// of every erase and program rely on that (rule 1).
-fn may_write<T: Transport>(helper: &RustHelper<T>, job: Job) -> Result<()> {
+fn may_write<T: Transport>(helper: &RustHelper<T>) -> Result<()> {
     if helper.info.nand_status & 0xC0 == 0x40 {
         return Ok(());
     }
     Err(advice(format!(
         "the NAND's status when the helper started:\n  {}\n\
-         To write, the Rust helper needs a chip that is ready and write-protected then (0x60). \
-         Nothing was written.\n{}",
+         To write, the helper needs a chip that is ready and write-protected then (0x60). Nothing \
+         was written.\n{}",
         helper.nand_status(),
-        without_rust(job)
+        start_again()
     )))
 }
 
-/// What to do when the Rust helper is no use here.
-fn without_rust(job: Job) -> String {
+/// When `prime` can do nothing more about a fault.
+pub const LAST_RESORT: &str = "README.md, \"When prime can't go on\", says what is left to try.";
+
+/// What to do when the helper did not find the NAND as it should be when it
+/// started.
+fn start_again() -> String {
     format!(
-        "To go on with the helper Linux: get to recovery mode again (with the tweezers, if Esc \
-         does not work), then {}.",
-        job.linux_way()
+        "Start the helper once more: press RESET, get to recovery mode (with the tweezers, if Esc \
+         does not work), and run the same command. If it ends like this again: {LAST_RESORT}"
     )
 }
 
@@ -101,20 +94,18 @@ fn advice(text: String) -> Box<dyn Error> {
     Advice(wrapped(&text)).into()
 }
 
-/// An error before this run wrote anything, with what to do next: the same
-/// command again, or the helper Linux if the NAND is none for the Rust
-/// helper. [`Advice`] says that itself.
-pub fn nothing_written(job: Job, e: Box<dyn Error>) -> Box<dyn Error> {
+/// An error before this run wrote anything, with what to do next. [`Advice`]
+/// says that itself.
+pub fn nothing_written(e: Box<dyn Error>) -> Box<dyn Error> {
     if e.is::<Advice>() {
         e
     } else if e.is::<NandRefused>() {
         // It ends with "Nothing was read or written."
-        advice(format!("{e}\n{}", without_rust(job)))
+        advice(format!("{e}\n{}", start_again()))
     } else if e.is::<ReadFailed>() {
         advice(format!(
             "{e}\nNothing was written in this run.\nRun the same command again. If it stops there \
-             again, the Rust helper can't read this NAND. {}",
-            without_rust(job)
+             again, the helper can't read this NAND. {LAST_RESORT}"
         ))
     } else {
         advice(format!(
@@ -140,7 +131,7 @@ pub fn write<T: Transport>(
     let geometry = helper.geometry;
     check_blocks(&geometry, blocks, table)
         .and_then(|()| helper.announce(blocks))
-        .map_err(|e| nothing_written(job, e))?;
+        .map_err(nothing_written)?;
     let mut writer = Writer {
         meter: Meter::new(blocks.len() as u32, geometry.raw_block(), show),
         helper,
@@ -488,7 +479,7 @@ impl<T: Transport, W: Write> Writer<'_, T, W> {
     fn interrupted(&mut self, e: Box<dyn Error>) -> Box<dyn Error> {
         self.meter.finish();
         if !self.changed {
-            return nothing_written(self.job, e);
+            return nothing_written(e);
         }
         advice(format!(
             "{e}\nThe flash may be written only in part now, so don't press RESET. Check the USB \
@@ -503,10 +494,8 @@ impl<T: Transport, W: Write> Writer<'_, T, W> {
     fn stop(&self) -> String {
         format!(
             "{}\nStop here: keep this output, and take a photo of the calculator's screen, which \
-             may say more.\nTo go on with the helper Linux later: get to recovery mode (with the \
-             tweezers, if Esc does not work), then {}.",
-            self.state(),
-            self.job.linux_way()
+             may say more. {LAST_RESORT}",
+            self.state()
         )
     }
 
@@ -655,14 +644,13 @@ pub mod testing {
         /// Returns the result and what was printed.
         pub fn run<R>(
             &mut self,
-            job: Job,
             f: impl FnOnce(&mut RustHelper<&mut TestLink>, &mut Vec<u8>) -> Result<R>,
         ) -> (Result<R>, String) {
             let mut out = Vec::new();
             let result = RustHelper::connect(&mut self.link, &Origin::Running)
-                .map_err(|e| nothing_written(job, e))
+                .map_err(nothing_written)
                 .and_then(|mut helper| {
-                    may_write(&helper, job)?;
+                    may_write(&helper)?;
                     helper.pretend_blocks(BLOCKS);
                     f(&mut helper, &mut out)
                 });
@@ -732,9 +720,7 @@ mod tests {
 
     /// Writes [`new_data`] to `blocks`.
     fn write_new(bench: &mut Bench, job: Job, blocks: &[u32]) -> (Result<Vec<u32>>, String) {
-        bench.run(job, |helper, out| {
-            write(helper, job, blocks, None, |n| Ok(new_data(n)), false, out)
-        })
+        bench.run(|helper, out| write(helper, job, blocks, None, |n| Ok(new_data(n)), false, out))
     }
 
     /// A copy of the model's boot table, with something else where neither
@@ -750,16 +736,9 @@ mod tests {
     fn write_table(bench: &mut Bench, blocks: &[u32]) -> (Result<Vec<u32>>, String) {
         let table = nand::boot_table(&G, &nand()).unwrap();
         let contents = |n| Ok(if n < 4 { new_copy(n) } else { new_data(n) });
-        bench.run(Job::Restore, |helper, out| {
-            write(
-                helper,
-                Job::Restore,
-                blocks,
-                Some(&table),
-                contents,
-                false,
-                out,
-            )
+        bench.run(|helper, out| {
+            let (job, table) = (Job::Restore, Some(&table));
+            write(helper, job, blocks, table, contents, false, out)
         })
     }
 
@@ -809,11 +788,11 @@ mod tests {
         let table = nand::boot_table(&G, &nand()).unwrap();
         let refused_with = |table, blocks: &[u32], contents: &dyn Fn(u32) -> Result<Vec<u8>>| {
             let mut bench = Bench::new(chip(&nand()));
-            let (result, _) = bench.run(Job::Restore, |helper, out| {
+            let (result, _) = bench.run(|helper, out| {
                 write(helper, Job::Restore, blocks, table, contents, false, out)
             });
             let e = result.unwrap_err();
-            printed("restore x --rust", e.as_ref());
+            printed("restore x", e.as_ref());
             assert_eq!(bench.erased(), []);
             assert!(bench.nand() == nand());
             bench.restart().unwrap();
@@ -1029,7 +1008,7 @@ mod tests {
         };
         let refused = |mut bench: Bench, blocks: &[u32], why: &str| {
             let (result, _) = write_table(&mut bench, blocks);
-            let text = flat(&printed("restore x --rust", result.unwrap_err().as_ref()));
+            let text = flat(&printed("restore x", result.unwrap_err().as_ref()));
             let start = format!(
                 "Error: block {} can't be erased: {why}. Nothing was written in this run. Stop \
                  here: keep this output,",
@@ -1099,7 +1078,7 @@ mod tests {
         nand_chip.weak.insert(page(1, 0));
         let mut bench = Bench::new(nand_chip);
         let (result, _) = write_table(&mut bench, &[1, 0]);
-        let text = flat(&printed("restore x --rust", result.unwrap_err().as_ref()));
+        let text = flat(&printed("restore x", result.unwrap_err().as_ref()));
         let start = format!(
             "Error: block 1 can't be erased: {}. The flash may be written only in part now: the \
              program in it may not start. Stop here: keep this output,",
@@ -1178,7 +1157,7 @@ mod tests {
             let before = nand_chip.block(0);
             let mut bench = Bench::new(nand_chip);
             let (result, _) = write_table(&mut bench, &[blocks, rest].concat());
-            let text = flat(&printed("restore x --rust", result.unwrap_err().as_ref()));
+            let text = flat(&printed("restore x", result.unwrap_err().as_ref()));
             let end = match good {
                 Some(good) => left_without_copy(failed, good),
                 None => left_in_part(failed),
@@ -1196,13 +1175,13 @@ mod tests {
         let mut nand_chip = chip(&nand());
         nand_chip.fail_program.insert(page(3, 0));
         let mut bench = Bench::new(nand_chip);
-        let (result, _) = bench.run(Job::Restore, |helper, _| {
+        let (result, _) = bench.run(|helper, _| {
             helper.announce(&[12, 13])?;
             helper.erase_blocks(12, 1)
         });
         result.unwrap();
         let (result, _) = write_table(&mut bench, &[3]);
-        let text = flat(&printed("restore x --rust", result.unwrap_err().as_ref()));
+        let text = flat(&printed("restore x", result.unwrap_err().as_ref()));
         assert!(text.ends_with(&left_in_part(3)), "{text}");
 
         // The helper leaves a block alone that holds something else, with a
@@ -1222,7 +1201,7 @@ mod tests {
             let mut bench = Bench::new(nand_chip);
             let (result, _) = write_table(&mut bench, &[1, 0]);
             let e = result.unwrap_err();
-            let text = flat(&printed("restore x --rust", e.as_ref()));
+            let text = flat(&printed("restore x", e.as_ref()));
             assert!(
                 text.starts_with(&format!("Error: writing block 1: {why}")),
                 "{text}"
@@ -1268,11 +1247,11 @@ mod tests {
             let mut bench = Bench::new(nand_chip);
             let mut out = Spoiler(bench.chip.clone(), block, mark);
             let contents = |n| Ok(if n < 4 { new_copy(n) } else { new_data(n) });
-            let (result, _) = bench.run(Job::Restore, |helper, _| {
+            let (result, _) = bench.run(|helper, _| {
                 let (job, table) = (Job::Restore, Some(&table));
                 write(helper, job, &[block, 2], table, contents, false, &mut out)
             });
-            let text = flat(&printed("restore x --rust", result.unwrap_err().as_ref()));
+            let text = flat(&printed("restore x", result.unwrap_err().as_ref()));
             assert_eq!(
                 text,
                 format!(
@@ -1300,7 +1279,7 @@ mod tests {
         let mut bench = Bench::new(failing());
         let (result, out) = write_new(&mut bench, Job::Restore, &[12, 13, 14, 15]);
         let e = result.unwrap_err();
-        let text = flat(&printed("restore x --rust", e.as_ref()));
+        let text = flat(&printed("restore x", e.as_ref()));
         assert_eq!(
             text,
             "Error: block 14 failed twice: the chip reported a failed program: the block went bad \
@@ -1324,14 +1303,13 @@ mod tests {
         let mut bench = Bench::new(failing());
         let (result, _) = write_new(&mut bench, Job::Install, &[14]);
         let e = result.unwrap_err();
-        let text = flat(&printed("install x --rust", e.as_ref()));
+        let text = flat(&printed("install x", e.as_ref()));
         assert!(
             text.ends_with(
                 "The program has to go there. The flash may be written only in part now: the \
                  program in it may not start. Stop here: keep this output, and take a photo of \
-                 the calculator's screen, which may say more. To go on with the helper Linux \
-                 later: get to recovery mode (with the tweezers, if Esc does not work), then \
-                 `prime install` (or `prime restore` with your backup) without --rust."
+                 the calculator's screen, which may say more. README.md, \"When prime can't go \
+                 on\", says what is left to try."
             ),
             "{text}"
         );
@@ -1367,7 +1345,7 @@ mod tests {
             let mut bench = Bench::new(nand_chip);
             let (result, _) = write_new(&mut bench, Job::Restore, &[14]);
             let e = result.unwrap_err();
-            let text = flat(&printed("restore x --rust", e.as_ref()));
+            let text = flat(&printed("restore x", e.as_ref()));
             assert_eq!(text.matches(why).count(), 2, "{text}");
             assert_eq!(bench.erased(), [14, 14]);
         }
@@ -1394,18 +1372,14 @@ mod tests {
         let mut bench = Bench::new(failing(&[13, 14, 16, 17]));
         let (result, _) = write_new(&mut bench, Job::Restore, &blocks);
         let e = result.unwrap_err();
-        let text = flat(&printed("restore x --rust", e.as_ref()));
-        assert!(
-            text.starts_with(
-                "Error: block 17 failed: 1 wrong bit in 1 page when read back, the first in page \
-                 2. 3 blocks before it needed a second try: so many are not just worn out. The \
-                 flash may be written only in part now: the program in it may not start. Stop \
-                 here: keep this output, and take a photo of the calculator's screen, which may \
-                 say more. To go on with the helper Linux later: get to recovery mode (with the \
-                 tweezers, if Esc does not work), then `prime restore` without --rust (and \
-                 without --only and --skip)."
-            ),
-            "{text}"
+        let text = flat(&printed("restore x", e.as_ref()));
+        assert_eq!(
+            text,
+            "Error: block 17 failed: 1 wrong bit in 1 page when read back, the first in page 2. 3 \
+             blocks before it needed a second try: so many are not just worn out. The flash may \
+             be written only in part now: the program in it may not start. Stop here: keep this \
+             output, and take a photo of the calculator's screen, which may say more. README.md, \
+             \"When prime can't go on\", says what is left to try."
         );
         // No second try for the fourth.
         assert_eq!(bench.erased().iter().filter(|&&b| b == 17).count(), 1);
@@ -1420,7 +1394,7 @@ mod tests {
         let mut bench = Bench::new(nand_chip);
         let (result, _) = write_new(&mut bench, Job::Restore, &[12, 13]);
         let e = result.unwrap_err();
-        let text = flat(&printed("restore x --rust", e.as_ref()));
+        let text = flat(&printed("restore x", e.as_ref()));
         assert!(
             text.starts_with(
                 "Error: writing block 12: the write protection did not follow WP#: writing is off \
@@ -1434,7 +1408,7 @@ mod tests {
         // The same command again: the helper writes nothing any more.
         let (result, _) = write_new(&mut bench, Job::Restore, &[12, 13]);
         let e = result.unwrap_err();
-        let text = flat(&printed("restore x --rust", e.as_ref()));
+        let text = flat(&printed("restore x", e.as_ref()));
         assert!(
             text.starts_with("Error: the helper refused to unlock for writing: its NAND was not"),
             "{text}"
@@ -1456,7 +1430,7 @@ mod tests {
         let mut bench = Bench::new(nand_chip);
         let (result, _) = write_new(&mut bench, Job::Restore, &[14, 15]);
         let e = result.unwrap_err();
-        let text = flat(&printed("restore x --rust", e.as_ref()));
+        let text = flat(&printed("restore x", e.as_ref()));
         assert!(
             text.starts_with(
                 "Error: writing block 14: the block carries a bad-block mark (erased 0 times \
@@ -1477,7 +1451,7 @@ mod tests {
         }
         let (result, _) = write_new(&mut bench, Job::Restore, &[13, 14]);
         let e = result.unwrap_err();
-        let text = flat(&printed("restore x --rust", e.as_ref()));
+        let text = flat(&printed("restore x", e.as_ref()));
         assert_eq!(
             text,
             "Error: block 14 was erased 3 times since the helper started, and the helper erases a \
@@ -1514,7 +1488,7 @@ mod tests {
             bench.link.unplug = Some(at);
             let (result, _) = write_new(&mut bench, Job::Restore, &[12, 13]);
             let e = result.unwrap_err();
-            let text = flat(&printed("restore x --rust", e.as_ref()));
+            let text = flat(&printed("restore x", e.as_ref()));
             assert!(text.contains("the cable is out"), "{text}");
             let end = if changed {
                 "The flash may be written only in part now, so don't press RESET. Check the USB \
@@ -1536,20 +1510,22 @@ mod tests {
         }
     }
 
-    /// Before anything is written: a NAND that is no good for the Rust
-    /// helper, and one whose write protection was not on at the start.
+    /// Before anything is written: a NAND that the helper refuses, and one
+    /// whose write protection was not on at the start.
     #[test]
     fn not_this_nand() {
+        const AGAIN: &str = "Start the helper once more: press RESET, get to recovery mode (with \
+                             the tweezers, if Esc does not work), and run the same command. If it \
+                             ends like this again: README.md, \"When prime can't go on\", says \
+                             what is left to try.";
         let refused = NandRefused("the NAND is another one.\nNothing was read or written.".into());
-        let e = nothing_written(Job::Install, refused.into());
+        let e = nothing_written(refused.into());
         assert_eq!(
-            flat(&printed("install x --rust", e.as_ref())),
-            "Error: the NAND is another one. Nothing was read or written. To go on with the \
-             helper Linux: get to recovery mode again (with the tweezers, if Esc does not work), \
-             then `prime install` (or `prime restore` with your backup) without --rust."
+            flat(&printed("install x", e.as_ref())),
+            format!("Error: the NAND is another one. Nothing was read or written. {AGAIN}")
         );
         // Advice stays as it is.
-        let e = nothing_written(Job::Install, Advice("as it is".into()).into());
+        let e = nothing_written(Advice("as it is".into()).into());
         assert_eq!(e.to_string(), "as it is");
 
         for status in [0xE0, 0x20, 0xA0] {
@@ -1557,13 +1533,11 @@ mod tests {
             info.nand_status = status;
             let (link, _thread, _) = calculator_with(info, chip(&nand()));
             let helper = RustHelper::connect(link, &Origin::Running).unwrap();
-            let e = may_write(&helper, Job::Restore).unwrap_err();
-            let text = flat(&printed("restore x --rust", e.as_ref()));
+            let e = may_write(&helper).unwrap_err();
+            let text = flat(&printed("restore x", e.as_ref()));
             assert!(text.contains(&format!("{status:#04x}, ")), "{text}");
-            assert!(
-                text.contains("(0x60). Nothing was written. To go on with"),
-                "{text}"
-            );
+            let end = format!("then (0x60). Nothing was written. {AGAIN}");
+            assert!(text.ends_with(&end), "{text}");
         }
     }
 

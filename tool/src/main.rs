@@ -1,17 +1,15 @@
 //! `prime`: back up and restore the HP Prime G2's flash, and start programs
-//! on it. A front end for NXP's `uuu`, see README.md, "The prime tool".
+//! on it. See README.md, "The prime tool".
 
 mod backup;
 mod compare;
 mod flash;
 mod format;
-mod helper;
 mod install;
 mod nand;
 mod restore;
 mod rust_helper;
 mod rust_write;
-mod session;
 mod tree;
 mod usb;
 mod util;
@@ -30,25 +28,23 @@ prime: back up and restore the HP Prime G2, and start programs on it
       Build an example and start it from RAM, like `cargo run`. FILE is an
       .imx boot image or an ELF file. Without either: choose from a list.
 
-  prime backup [FILE] [--rust]
+  prime backup [FILE]
       Copy the whole NAND flash (HP firmware and your data) into FILE,
       hp-prime-backup-<date>.bin by default. Nothing is written to the
-      calculator. --rust: with prime's own helper program instead of the
-      helper Linux: no download, and faster.
+      calculator.
 
-  prime restore FILE [--dry-run] [--yes] [--other-calculator] [--rewrite BLOCKS]
-                [--rust [--only BLOCKS] [--skip BLOCKS]]
+  prime restore FILE [--dry-run] [--yes] [--other-calculator]
+                [--only BLOCKS] [--skip BLOCKS] [--rewrite BLOCKS]
       Write the backup back: only the blocks that differ, after asking. That
       includes the boot ROM's table in blocks 0-3. --dry-run only compares.
-      --yes does not ask. --rewrite 0-3 writes those blocks even if they are
-      the same. --rust: with prime's own helper. With it, --only 12-13 writes
-      no other blocks, and --skip leaves some as they are.
+      --yes does not ask. --only 12-13 writes no other blocks, --skip leaves
+      some as they are, --rewrite 0-3 writes those even if they are the same.
 
-  prime install [EXAMPLE | FILE] [--ask] [--rust]
+  prime install [EXAMPLE | FILE] [--ask]
       Put a program into the flash, in place of HP's boot program: after
       RESET the calculator starts it by itself. Make a backup first:
       `prime restore BACKUP` brings the HP system back. Writes without
-      asking; --ask asks first. --rust: with prime's own helper.
+      asking; --ask asks first.
 
   prime compare OLD NEW
       Compare two backup files block by block, allowing for the odd flipped
@@ -56,21 +52,24 @@ prime: back up and restore the HP Prime G2, and start programs on it
       two files.
 
   prime version
-      Say which Rust helper this prime carries, and whether it may write
-      with it: only if tool/install.sh installed it, from the sources as
-      they are now. Touches no calculator.
+      Say which helper this prime carries, and whether it may write with it:
+      only if tool/install.sh installed it, from the sources as they are now.
+      Touches no calculator.
 
 The calculator has to be in recovery mode: use the tweezers (README.md), or,
 with a program from `prime install` in the flash, hold Esc while pressing RESET.
-Needs NXP's uuu; on macOS it runs with sudo. Without --rust, backup, restore
-and install download a helper Linux (35 MiB) once, see README.md. The Rust
-helper of --rust is built into prime. It needs no sudo, only uuu does; on
-Linux it needs a udev rule for its USB ID 1209:0001 (for now pid.codes'
-shared ID for tests), see README.md.
+Needs NXP's uuu; on macOS it runs with sudo. backup, restore and install start
+prime's own helper program in the calculator's RAM and talk to it over USB.
+That needs no sudo; on Linux it needs a udev rule for the USB ID 1209:0001
+(for now pid.codes' shared ID for tests), see README.md, \"The helper\".
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<String> = env::args()
+        .skip(1)
+        // It chose the helper that is the only one now; still accepted.
+        .filter(|arg| arg != "--rust")
+        .collect();
     let command = args.first().map(String::as_str);
     let result = match command {
         Some("flash") => flash::run(&args[1..]),
@@ -111,7 +110,7 @@ fn version() -> String {
 /// [`rust_helper::check_build`] said.
 fn version_text(build: &[u8; 8], check: &Result<()>) -> String {
     let helper = format!(
-        "prime {}, with the Rust helper of protocol {}",
+        "prime {}, with the helper of protocol {}",
         env!("CARGO_PKG_VERSION"),
         prime_protocol::VERSION
     );
@@ -134,32 +133,19 @@ fn version_text(build: &[u8; 8], check: &Result<()>) -> String {
 /// then what to do next, unless the error says that itself.
 fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String {
     let command = args.first().map(String::as_str);
-    let has = |flag: &str| args.iter().any(|a| a == flag);
-    // An error with advice of its own says what to do instead.
-    let advice = e.is::<rust_helper::Advice>();
+    let check_only = args.iter().any(|arg| arg == "--check-only");
     let refused = e.is::<rust_helper::NandRefused>();
-    let next = if command == Some("write-test") && !has("--check-only") {
+    let next = match command {
+        // It says itself what to do.
+        _ if e.is::<rust_helper::Advice>() => None,
         // Test B: an earlier run may have left the test pattern. It makes
         // a refusal of the NAND advice (stop) itself.
-        (!advice && !refused).then_some(write_test::AFTER_ERROR)
-    } else if command == Some("write-test") || command == Some("backup") && has("--rust") {
-        if refused {
-            Some(rust_helper::AFTER_NAND_REFUSED)
-        } else {
-            (!advice).then_some(rust_helper::AFTER_ERROR)
-        }
-    } else if matches!(command, Some("restore" | "install")) && has("--rust") {
-        // From the helper's start on, their errors are advice. Before that,
-        // nothing was done on the calculator.
-        None
-    } else if matches!(command, Some("backup" | "restore" | "install")) {
-        Some(
-            "If the helper Linux still runs on the calculator, the same command\n\
-             uses it again. Or press RESET on its back: the calculator then starts\n\
-             the program in its flash.",
-        )
-    } else {
-        None
+        Some("write-test") if !check_only => (!refused).then_some(write_test::AFTER_ERROR),
+        Some("write-test" | "backup") if refused => Some(rust_helper::AFTER_NAND_REFUSED),
+        Some("write-test" | "backup") => Some(rust_helper::AFTER_ERROR),
+        // Restore and install: from the helper's start on, their errors are
+        // advice. Before that, nothing was done on the calculator.
+        _ => None,
     };
     match next {
         Some(next) => format!("\nError: {e}\n{next}\n"),
@@ -170,15 +156,41 @@ fn error_text(args: &[String], e: &(dyn std::error::Error + 'static)) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::testing::{args, narrow};
+
+    #[test]
+    fn usage() {
+        narrow(USAGE);
+    }
+
+    /// What to do next, after an error that does not say it itself.
+    #[test]
+    fn next_steps() {
+        let error: Box<dyn std::error::Error> = "lost".into();
+        let advice = rust_helper::Advice("do this".to_owned());
+        let after_error = Some(rust_helper::AFTER_ERROR);
+        for (command, next) in [
+            ("backup", after_error),
+            ("backup x.bin", after_error),
+            ("write-test 0-3 --check-only", after_error),
+            ("write-test 2400", Some(write_test::AFTER_ERROR)),
+            ("restore x.bin", None),
+            ("install hello", None),
+            ("flash hello", None),
+            ("compare a b", None),
+            ("", None),
+        ] {
+            let next = next.map_or(String::new(), |next| format!("{next}\n"));
+            let args = args(command);
+            let text = error_text(&args, error.as_ref());
+            assert_eq!(text, format!("\nError: lost\n{next}"), "{command}");
+            assert_eq!(error_text(&args, &advice), "\nError: do this\n");
+        }
+    }
 
     /// The tests' `prime` is no install (`build.rs`): it may not write.
     #[test]
     fn version_texts() {
-        let narrow = |text: &str| {
-            for line in text.lines() {
-                assert!(line.chars().count() <= 80, "{line}");
-            }
-        };
         // The repository's path stands on a line of its own.
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -187,7 +199,7 @@ mod tests {
         assert_eq!(env!("PRIME_FRESH"), "no");
         let text = version();
         let helper = format!(
-            "with the Rust helper of protocol {}, build {}.\n",
+            "with the helper of protocol {}, build {}.\n",
             prime_protocol::VERSION,
             rust_helper::build_hex(&rust_helper::HELPER_BUILD)
         );

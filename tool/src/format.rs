@@ -1,13 +1,15 @@
 //! The backup file and how to compare it with the calculator.
 //!
-//! A backup file is a 4 KiB text header followed by the NAND contents exactly
-//! as `nanddump --noecc --oob` gives them on the helper Linux: for every page
-//! its 2048 data bytes, then its 64 OOB bytes. Without ECC, so the parity
-//! bytes of HP's firmware are copied too and come back unchanged.
+//! A backup file is a 4 KiB text header followed by the NAND contents in
+//! Linux's raw view, as its `nanddump --noecc --oob` gives them (the first
+//! backups were made with it): for every page its 2048 data bytes, then its
+//! 64 OOB bytes. Without ECC, so the parity bytes of HP's firmware are copied
+//! too and come back unchanged.
 //!
-//! Linux reorders the bytes of a raw page (data first, ECC to the OOB). The
-//! same Linux writes them back, so a restore is bit for bit. It also means the
-//! bad block marker, physically at byte 2048, is the first OOB byte here.
+//! Linux reorders the bytes of a raw page (data first, ECC to the OOB).
+//! `nand::LINUX` turns them into that order and back, so a restore is bit for
+//! bit. It also means the bad block marker, physically at byte 2048, is the
+//! first OOB byte here.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -27,7 +29,7 @@ pub const HEADER_SIZE: usize = 4096;
 /// Raw reads have the odd flipped bit, which the ECC of the firmware corrects.
 pub const NOISE_BITS: u32 = 2;
 
-/// Size and layout of the NAND, as Linux reports it.
+/// Size and layout of the NAND.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     pub page_size: u32,
@@ -56,11 +58,6 @@ impl Geometry {
         self.raw_block() as u64 * self.blocks as u64
     }
 
-    /// Offset of a block on the NAND, counting data bytes only, as Linux does.
-    pub fn offset(&self, block: u32) -> u64 {
-        block as u64 * self.block_size as u64
-    }
-
     /// Itself, if it is a layout a NAND can have.
     pub fn check(self) -> Result<Self> {
         let sane = self.page_size >= 512
@@ -77,33 +74,23 @@ impl Geometry {
     }
 }
 
-/// The facts the helper Linux collects (`check.sh`): `key: value` lines,
-/// some keys more than once.
-#[derive(Debug, Default)]
-pub struct Info {
-    values: BTreeMap<String, Vec<String>>,
-}
+/// The `key: value` lines of a header. Of those with the same key, the first
+/// one counts.
+struct Fields(BTreeMap<String, String>);
 
-impl Info {
-    pub fn parse(text: &str) -> Info {
-        let mut info = Info::default();
-        for line in text.lines() {
-            if let Some((key, value)) = line.split_once(':') {
-                info.values
-                    .entry(key.trim().to_owned())
-                    .or_default()
-                    .push(value.trim().to_owned());
-            }
+impl Fields {
+    fn parse(text: &str) -> Fields {
+        let mut fields = BTreeMap::new();
+        for (key, value) in text.lines().filter_map(|line| line.split_once(':')) {
+            fields
+                .entry(key.trim().to_owned())
+                .or_insert_with(|| value.trim().to_owned());
         }
-        info
+        Fields(fields)
     }
 
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key)?.first().map(String::as_str)
-    }
-
-    pub fn all(&self, key: &str) -> &[String] {
-        self.values.get(key).map(Vec::as_slice).unwrap_or_default()
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
     }
 
     fn number(&self, key: &str) -> Result<u64> {
@@ -113,52 +100,10 @@ impl Info {
             .map_err(|_| format!("`{key}: {value}` is not a number"))?)
     }
 
-    /// The NAND layout. Also makes sure `/dev/mtd0` is the whole chip.
-    pub fn geometry(&self) -> Result<Geometry> {
-        match self.get("mtd-count") {
-            Some("1") => {}
-            None | Some("" | "0") => return Err("the helper Linux found no NAND".into()),
-            Some(_) => {
-                return Err("Linux split the NAND into partitions, so /dev/mtd0 \
-                            is not the whole chip"
-                    .into());
-            }
-        }
-        let size = self.number("mtd-size")?;
-        let block_size = self.number("block-size")?;
-        let blocks = size / block_size.max(1);
-        let geometry = Geometry {
-            page_size: self.number("page-size")? as u32,
-            oob_size: self.number("oob-size")? as u32,
-            block_size: block_size as u32,
-            blocks: blocks as u32,
-        }
-        .check()?;
-        if geometry.offset(geometry.blocks) != size {
-            return Err(format!("the NAND size {size} is not a whole number of blocks").into());
-        }
-        Ok(geometry)
-    }
-
-    /// The chip's unique ID, if Linux shows it.
-    pub fn soc_uid(&self) -> Option<&str> {
+    /// The chip's unique ID, if what made the backup knew it.
+    fn soc_uid(&self) -> Option<&str> {
         self.get("soc-uid")
             .filter(|uid| *uid != "unknown" && !uid.chars().all(|c| c == '0'))
-    }
-
-    /// The blocks Linux treats as bad, from its "Bad eraseblock N at ..." lines.
-    pub fn bad_blocks(&self) -> Vec<u32> {
-        let mut blocks: Vec<u32> = self
-            .all("kernel")
-            .iter()
-            .filter_map(|line| {
-                let rest = &line[line.find("Bad eraseblock ")? + "Bad eraseblock ".len()..];
-                rest.split_whitespace().next()?.parse().ok()
-            })
-            .collect();
-        blocks.sort_unstable();
-        blocks.dedup();
-        blocks
     }
 }
 
@@ -170,7 +115,7 @@ pub struct Header {
     pub soc_uid: Option<String>,
     /// SHA-256 of everything after the header.
     pub sha256: String,
-    /// Free text: what made the backup, what Linux said about the NAND.
+    /// Free text: what made the backup, and what it found of the NAND.
     pub notes: Vec<(String, String)>,
 }
 
@@ -218,19 +163,19 @@ impl Header {
         if lines.next() != Some(MAGIC) {
             return Err("not a backup file made by `prime backup`".into());
         }
-        let info = Info::parse(text);
-        if info.get("version") != Some(VERSION) {
+        let fields = Fields::parse(text);
+        if fields.get("version") != Some(VERSION) {
             return Err("this backup file has a newer format, update `prime`".into());
         }
         let geometry = Geometry {
-            page_size: info.number("page-size")? as u32,
-            oob_size: info.number("oob-size")? as u32,
-            block_size: info.number("block-size")? as u32,
-            blocks: info.number("blocks")? as u32,
+            page_size: fields.number("page-size")? as u32,
+            oob_size: fields.number("oob-size")? as u32,
+            block_size: fields.number("block-size")? as u32,
+            blocks: fields.number("blocks")? as u32,
         }
         .check()?;
-        if info.number("data-offset")? != HEADER_SIZE as u64
-            || info.number("data-size")? != geometry.raw_size()
+        if fields.number("data-offset")? != HEADER_SIZE as u64
+            || fields.number("data-size")? != geometry.raw_size()
         {
             return Err("the backup header does not match its NAND layout".into());
         }
@@ -255,9 +200,9 @@ impl Header {
             .collect();
         Ok(Header {
             geometry,
-            created: info.get("created").unwrap_or_default().to_owned(),
-            soc_uid: info.soc_uid().map(str::to_owned),
-            sha256: info
+            created: fields.get("created").unwrap_or_default().to_owned(),
+            soc_uid: fields.soc_uid().map(str::to_owned),
+            sha256: fields
                 .get("data-sha256")
                 .ok_or("`data-sha256` is missing")?
                 .to_owned(),
@@ -327,21 +272,19 @@ impl<F: Read + Seek> Backup<F> {
 }
 
 /// The blocks where the boot ROM looks for its table, the FCB: four copies,
-/// as HP and NXP's `kobs-ng` write them. The raw FCB pages have 0x00 where
-/// Linux expects the bad block marker, so Linux treats these blocks as bad and
-/// will not erase them; U-Boot's `nand scrub` does. (The next table, the DBBT
-/// in blocks 4-7, has normal markers.)
+/// as HP and NXP's `kobs-ng` write them. The raw FCB pages have 0x00 where the
+/// bad block marker would be, so these blocks look bad, although they are
+/// not. (The next table, the DBBT in blocks 4-7, has normal markers.)
 pub const FCB_BLOCKS: std::ops::Range<u32> = 0..4;
 
 /// How a block on the calculator compares with the backup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block {
     /// Equal, apart from at most `noisy_pages` pages with a flipped bit or two.
-    Same { noisy_pages: u32 },
-    /// Changed, and Linux can write it back.
+    Same {
+        noisy_pages: u32,
+    },
     Changed,
-    /// Changed, but Linux treats the block as bad and will not erase it.
-    Stuck,
 }
 
 pub fn compare_block(geometry: &Geometry, current: &[u8], backup: &[u8]) -> Block {
@@ -352,11 +295,7 @@ pub fn compare_block(geometry: &Geometry, current: &[u8], backup: &[u8]) -> Bloc
     {
         let bits = differing_bits(now, then);
         if bits > NOISE_BITS {
-            return if linux_bad(geometry, current) {
-                Block::Stuck
-            } else {
-                Block::Changed
-            };
+            return Block::Changed;
         }
         noisy_pages += (bits > 0) as u32;
     }
@@ -367,46 +306,10 @@ pub fn differing_bits(a: &[u8], b: &[u8]) -> u32 {
     a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
-/// Whether Linux will skip this block as bad: the marker (the first OOB byte)
-/// of its first or second page is not 0xFF.
+/// Whether this block, in Linux's raw view, is marked bad, as Linux sees it:
+/// the marker (the first OOB byte) of its first or second page is not 0xFF.
 pub fn linux_bad(geometry: &Geometry, block: &[u8]) -> bool {
     (0..2).any(|page| block[page * geometry.raw_page() + geometry.page_size as usize] != 0xFF)
-}
-
-/// A piece of work for the restore: consecutive blocks, at most `MAX_RUN`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Run {
-    pub first: u32,
-    pub count: u32,
-    /// The backup has nothing but 0xFF there: erasing is enough.
-    pub erase_only: bool,
-}
-
-/// 32 MiB of data per run, so that a run fits into the helper Linux's RAM.
-pub const MAX_RUN: u32 = 256;
-
-/// Group the blocks to restore. `blocks` must be sorted; `erased(block)` says
-/// whether the backup has only 0xFF in that block.
-pub fn plan_runs(blocks: &[u32], erased: impl Fn(u32) -> bool) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    for &block in blocks {
-        let erase_only = erased(block);
-        match runs.last_mut() {
-            Some(run)
-                if run.first + run.count == block
-                    && run.erase_only == erase_only
-                    && run.count < MAX_RUN =>
-            {
-                run.count += 1
-            }
-            _ => runs.push(Run {
-                first: block,
-                count: 1,
-                erase_only,
-            }),
-        }
-    }
-    runs
 }
 
 /// Blocks as runs of consecutive ones, in the order given: first and count,
@@ -487,32 +390,6 @@ mod tests {
         assert_eq!(G.pages_per_block(), 64);
         assert_eq!(G.raw_block(), 135_168);
         assert_eq!(G.raw_size(), 553_648_128);
-        assert_eq!(G.offset(1), 0x20000);
-    }
-
-    #[test]
-    fn info_from_helper() {
-        let info = Info::parse(
-            "mtd-count: 1\nmtd-name: gpmi-nand\nmtd-size: 536870912\npage-size: 2048\n\
-             oob-size: 64\nblock-size: 131072\nsoc-uid: 0123456789ABCDEF\n\
-             kernel: nand: device found\nkernel: nand: 512 MiB, SLC\n",
-        );
-        assert_eq!(info.geometry().unwrap(), G);
-        assert_eq!(info.soc_uid(), Some("0123456789ABCDEF"));
-        assert_eq!(info.all("kernel").len(), 2);
-        assert_eq!(info.bad_blocks(), []);
-    }
-
-    #[test]
-    fn bad_blocks_from_the_kernel_log() {
-        let info = Info::parse(
-            "kernel: [    4.598594] Scanning device for bad blocks\n\
-             kernel: [    4.604437] Bad eraseblock 0 at 0x000000000000\n\
-             kernel: [    4.610739] Bad eraseblock 1 at 0x000000020000\n\
-             kernel: [    5.186190] Bad eraseblock 3592 at 0x00001c100000\n\
-             kernel: [    5.273415] gpmi-nand 1806000.gpmi-nand: driver registered.\n",
-        );
-        assert_eq!(info.bad_blocks(), [0, 1, 3592]);
     }
 
     #[test]
@@ -523,6 +400,8 @@ mod tests {
         assert!(parse_block_list("3-1").is_err());
         assert!(parse_block_list("x").is_err());
         assert_eq!(block_list(&parse_block_list("0-3,5").unwrap()), "0-3, 5");
+        assert_eq!(block_list(&[1, 2, 3, 5, 7, 8]), "1-3, 5, 7-8");
+        assert_eq!(block_list(&[]), "");
     }
 
     #[test]
@@ -537,14 +416,6 @@ mod tests {
             [(13, 3), (16, 1), (20, 1), (12, 1)]
         );
         assert_eq!(consecutive(&[], 3), []);
-    }
-
-    #[test]
-    fn partitions_are_refused() {
-        let info = Info::parse(
-            "mtd-count: 5\nmtd-size: 4194304\npage-size: 2048\noob-size: 64\nblock-size: 131072\n",
-        );
-        assert!(info.geometry().is_err());
     }
 
     #[test]
@@ -563,6 +434,54 @@ mod tests {
         assert_eq!(bytes.len(), HEADER_SIZE);
         assert_eq!(Header::parse(&bytes).unwrap(), header);
         assert!(Header::parse(&[0; HEADER_SIZE]).is_err());
+    }
+
+    /// The fields of a header, changed by hand. A note with a field's name
+    /// does not change the field.
+    #[test]
+    fn header_fields() {
+        let header = |soc_uid: Option<&str>| Header {
+            geometry: G,
+            created: "2026-12-18 09:00 UTC".into(),
+            soc_uid: soc_uid.map(str::to_owned),
+            sha256: "00ff".into(),
+            notes: vec![("blocks".into(), "1".into())],
+        };
+        let parse = |soc_uid, old: &str, new: &str| {
+            let text = String::from_utf8(header(soc_uid).to_bytes()).unwrap();
+            assert_eq!(text.matches(old).count(), 1, "{old}");
+            Header::parse(text.replace(old, new).as_bytes())
+        };
+        let parsed = parse(Some("12AB"), "12AB", "12AB").unwrap();
+        assert_eq!(parsed.soc_uid.as_deref(), Some("12AB"));
+        assert_eq!(parsed.geometry, G);
+        // No chip ID.
+        assert_eq!(parse(None, "unknown", "unknown").unwrap().soc_uid, None);
+        assert_eq!(parse(None, "unknown", "0000").unwrap().soc_uid, None);
+        for (old, new, why) in [
+            ("version: 1", "version: 2", "has a newer format"),
+            (
+                "page-size: 2048",
+                "page-size: x",
+                "`page-size: x` is not a number",
+            ),
+            ("oob-size: 64", "oob-size: 0", "unexpected NAND layout"),
+            (
+                "blocks: 4096",
+                "blocks: 4095",
+                "does not match its NAND layout",
+            ),
+            (
+                "data-offset: 4096",
+                "data-offset: 0",
+                "does not match its NAND layout",
+            ),
+            ("data-sha256", "sha256", "`data-sha256` is missing"),
+            ("data-size", "size", "`data-size` is missing"),
+        ] {
+            let e = parse(None, old, new).unwrap_err().to_string();
+            assert!(e.contains(why), "{new}: {e}");
+        }
     }
 
     #[test]
@@ -602,49 +521,12 @@ mod tests {
         changed[3] ^= 0b111;
         assert_eq!(compare_block(&G, &changed, &backup), Block::Changed);
 
-        // Changed, and its second page carries a bad block marker.
-        let mut bad = block(0xFF);
-        bad[G.raw_page() + 2048] = 0;
-        assert_eq!(compare_block(&G, &bad, &backup), Block::Stuck);
+        // A bad block marker in the first or second page, not in the third.
         assert!(!linux_bad(&G, &block(0xFF)));
-        assert!(linux_bad(&G, &bad));
-    }
-
-    #[test]
-    fn runs() {
-        let erased = |block: u32| block >= 100;
-        assert_eq!(
-            plan_runs(&[1, 2, 3, 5, 99, 100, 101], erased),
-            vec![
-                Run {
-                    first: 1,
-                    count: 3,
-                    erase_only: false
-                },
-                Run {
-                    first: 5,
-                    count: 1,
-                    erase_only: false
-                },
-                Run {
-                    first: 99,
-                    count: 1,
-                    erase_only: false
-                },
-                Run {
-                    first: 100,
-                    count: 2,
-                    erase_only: true
-                },
-            ]
-        );
-        let many: Vec<u32> = (0..600).collect();
-        let runs = plan_runs(&many, |_| false);
-        assert_eq!(
-            runs.iter().map(|r| r.count).collect::<Vec<_>>(),
-            [256, 256, 88]
-        );
-        assert_eq!(block_list(&[1, 2, 3, 5, 7, 8]), "1-3, 5, 7-8");
-        assert_eq!(block_list(&[]), "");
+        for (page, bad) in [(0, true), (1, true), (2, false)] {
+            let mut marked = block(0xFF);
+            marked[page * G.raw_page() + 2048] = 0xFE;
+            assert_eq!(linux_bad(&G, &marked), bad, "{page}");
+        }
     }
 }
