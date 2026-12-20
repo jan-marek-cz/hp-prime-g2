@@ -16,7 +16,7 @@ use embedded_graphics::{
     text::{Alignment, Text},
 };
 
-use crate::app::{Animation, App, Game, Line, Menu, Opponent, is_far};
+use crate::app::{Animation, App, Game, Line, Menu, Opponent};
 use crate::computer::Level;
 use crate::game::{COLUMNS, Cells, Move, STONES, Side, Stone, each};
 
@@ -76,7 +76,7 @@ const BOARD: Grid = Grid {
     radius: 14,
 };
 const PREVIEW: Grid = Grid {
-    origin: Point::new(221, 76),
+    origin: Point::new(219, 76),
     column: 11,
     row: 13,
     radius: 7,
@@ -92,20 +92,13 @@ impl Grid {
 
 /// The cell of the board at this point of the screen.
 pub fn cell_at(point: Point, cells: Cells) -> Option<usize> {
-    let distance = |cell: &usize| (BOARD.center(*cell) - point).length_squared();
+    let distance = |cell: &usize| {
+        let way = BOARD.center(*cell) - point;
+        way.x * way.x + way.y * way.y
+    };
     each(cells)
         .min_by_key(distance)
         .filter(|cell| distance(cell) <= 16 * 16)
-}
-
-trait Squared {
-    fn length_squared(self) -> i32;
-}
-
-impl Squared for Point {
-    fn length_squared(self) -> i32 {
-        self.x * self.x + self.y * self.y
-    }
 }
 
 pub fn draw<D: DrawTarget<Color = Rgb888>>(target: &mut D, app: &App, now: u64) {
@@ -141,7 +134,7 @@ fn draw_board<D: DrawTarget<Color = Rgb888>>(target: &mut D, game: &Game, now: u
         } else if let Some(from) = game.selected
             && targets & bit != 0
         {
-            let color = if is_far(from, cell) {
+            let color = if Move::new(from, cell).is_leap() {
                 LEAP_TARGET
             } else {
                 GROW_TARGET
@@ -160,7 +153,7 @@ fn draw_board<D: DrawTarget<Color = Rgb888>>(target: &mut D, game: &Game, now: u
             // Where it can grow: a dot. Where it can leap: a ring.
             let color = side_colors(game.position.turn).1;
             disc(target, center, 4, color);
-            if is_far(from, cell) {
+            if Move::new(from, cell).is_leap() {
                 disc(target, center, 2, face);
             }
         }
