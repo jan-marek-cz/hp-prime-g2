@@ -33,13 +33,15 @@ pub const HELPER: [&str; 12] = [
     "tools/run.sh",
 ];
 
-/// What else goes into `prime`: its own code, and how it is built and
-/// installed. (`tool/protocol` is among the helper's sources.)
-pub const PRIME: [&str; 6] = [
+/// What else goes into `prime`: its own code, the Esc check that it carries,
+/// and how it is built and installed. (`tool/protocol` is among the helper's
+/// sources.)
+pub const PRIME: [&str; 7] = [
     "tool/.cargo/config.toml",
     "tool/Cargo.lock",
     "tool/Cargo.toml",
     "tool/build.rs",
+    "tool/esc-check",
     "tool/install.sh",
     "tool/src",
 ];

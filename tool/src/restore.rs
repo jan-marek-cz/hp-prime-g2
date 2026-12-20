@@ -35,6 +35,7 @@ use std::path::PathBuf;
 use prime_protocol::fcb_signature;
 
 use crate::Result;
+use crate::esc;
 use crate::format::{
     Backup, Block, FCB_BLOCKS, Geometry, Header, block_list, compare_block, consecutive, linux_bad,
     parse_block_list,
@@ -211,6 +212,12 @@ fn compare_calculators(
     }
 }
 
+/// When HP's boot program comes back as it was.
+const NO_ESC_CHECK: &str = "\
+Note: the HP system of this backup has no Esc check, so after this restore only the tweezers lead \
+to recovery mode. `prime install` with this backup puts its boot program into the flash with the \
+check.";
+
 const UNKNOWN_CALCULATOR: &str = "Note: can't tell whether the backup is from this calculator.";
 
 /// How [`restore`] ended.
@@ -320,6 +327,9 @@ fn restore<T: Transport, F: Read + Seek>(
     let tables = (&now, &then);
     let plan = Plan::new(&geometry, options, calculator, &found, tables, &programs);
     write!(out, "{}", plan.report(options, &found))?;
+    if programs.hp && plan.write.contains(&place.start) && !esc::has_check(&first_page) {
+        writeln!(out, "{}", wrapped(NO_ESC_CHECK))?;
+    }
 
     if !plan.refused.is_empty() {
         return Err(not_here(helper, plan.refusal(&options.skip)));
@@ -936,6 +946,9 @@ mod tests {
             out,
             "\nReading the NAND to compare (4 MiB) ...\n\n\
              To write: 12, 16, 18, 26, 31 (5 blocks, different from the backup).\n\
+             Note: the HP system of this backup has no Esc check, so after this\n\
+             restore only the tweezers lead to recovery mode. `prime install` with this\n\
+             backup puts its boot program into the flash with the check.\n\
              --dry-run: nothing written.\n"
         );
         assert_eq!(bench.erased(), []);
@@ -966,6 +979,35 @@ mod tests {
         assert!(out.ends_with("\nNothing to write.\n"), "{out}");
         assert_eq!(bench.erased().len(), 5);
         bench.restart().unwrap();
+    }
+
+    /// What `prime restore` says of the Esc check: only when HP's boot program
+    /// comes back without one.
+    #[test]
+    fn esc_check() {
+        let mut with_check = nand();
+        let hp = esc::FromBackup::read(&mut backup(&nand())).unwrap();
+        set_block(&mut with_check, 12, &hp.program.raw);
+        for (now, then, more, says) in [
+            (changed(), nand(), "", true),
+            (with_check.clone(), nand(), "", true),
+            (changed(), with_check.clone(), "", false),
+            (nand(), with_check, "", false),
+            // Not that block, not HP's program, nothing to write.
+            (changed(), nand(), "--skip 12", false),
+            (changed(), nand(), "--only 16,31", false),
+            (nand(), changed(), "", false),
+            (nand(), nand(), "", false),
+        ] {
+            let mut bench = Bench::new(chip(&now));
+            let (result, out) = restore_to(&mut bench, &then, more);
+            result.unwrap();
+            let note = flat(&out).contains("no Esc check, so after this restore only the tweezers");
+            assert_eq!(note, says, "{more}: {out}");
+            if more.is_empty() {
+                assert!(bench.nand() == then);
+            }
+        }
     }
 
     /// The other way round: a backup with a small program, whose one block
@@ -1117,7 +1159,7 @@ mod tests {
             assert!(
                 flat(&out).contains(
                     "Blocks 0-3 hold copies of the boot ROM's table: they come last, one at a \
-                     time, so that at any moment another copy can be read. Writing"
+                     time, so that at any moment another copy can be read."
                 ),
                 "{out}"
             );
@@ -1555,7 +1597,10 @@ mod tests {
              Not written: 25, marked bad on the calculator and in the backup. \
              Not written: 26, marked bad in the backup, but not on the calculator: their marks \
              were lost. \
-             To write: 12, 16, 31 (3 blocks, different from the backup)."
+             To write: 12, 16, 31 (3 blocks, different from the backup). \
+             Note: the HP system of this backup has no Esc check, so after this restore only the \
+             tweezers lead to recovery mode. `prime install` with this backup puts its boot \
+             program into the flash with the check."
         );
         assert_eq!(bench.erased(), [16, 31, 12]);
         bench.nand();

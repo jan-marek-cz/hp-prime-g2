@@ -218,6 +218,13 @@ pub struct Backup<F = File> {
     pub header: Header,
 }
 
+/// Whether the file at `path` is a backup, as far as its first line says.
+pub fn is_backup(path: &Path) -> bool {
+    let mut start = [0; MAGIC.len()];
+    let read = File::open(path).and_then(|mut file| file.read_exact(&mut start));
+    read.is_ok() && start == MAGIC.as_bytes()
+}
+
 impl Backup {
     pub fn open(path: &Path) -> Result<Backup> {
         let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -1203,8 +1203,8 @@ fn nothing_yet() -> String {
 const RECOVERY_STEPS: &str = "\
 The calculator has to be in recovery mode (black screen):
   - press RESET with the tweezers on the pads, see README.md, or
-  - with a program from `prime install` in the flash: hold Esc, press RESET,
-    and keep holding Esc for 2 seconds.";
+  - with a program from `prime install`, or the HP system with the Esc check,
+    in the flash: hold Esc, press RESET, and keep holding Esc for 5 seconds.";
 
 /// Nothing on USB for [`LOOK_TIMEOUT`]: from here on, uuu waits.
 const NOT_THERE: &str = "\
@@ -2379,6 +2379,35 @@ mod tests {
     #[test]
     fn build_hashed_alike() {
         assert_eq!(tree::build(repo()), env!("PRIME_BUILD"));
+    }
+
+    /// No file of `tool/` is missing in that hash, but for the tests of the
+    /// helper, which run on the computer, and what builds leave there.
+    #[test]
+    fn everything_hashed() {
+        let mut folders = vec![repo().join("tool")];
+        let mut missing = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(repo()).unwrap().to_str().unwrap();
+                let covered = |paths: &[&str]| {
+                    let at = |path: &&str| Path::new(name).starts_with(path);
+                    paths.iter().any(at)
+                };
+                if covered(&tree::PRIME) || covered(&tree::HELPER) {
+                    continue;
+                }
+                if path.is_dir() {
+                    if !["tool/target", "tool/helper-tests"].contains(&name) {
+                        folders.push(path);
+                    }
+                } else if !name.ends_with("/.DS_Store") {
+                    missing.push(name.to_owned());
+                }
+            }
+        }
+        assert_eq!(missing, Vec::<String>::new());
     }
 
     /// The record's hash, only while the record is about the image as it
