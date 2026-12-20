@@ -3,7 +3,8 @@
 This file says where `prime` stands and how to go on. It was written on
 2026-12-18, after step 1 worked on the calculator. It was updated on
 2026-12-19 after an independent check of the plan against the code, the
-datasheet and the backups, and on 2026-12-20 after milestone 2c.
+datasheet and the backups, and on 2026-12-20 after milestone 2c and when 2d
+was written and reviewed.
 
 Do the steps in order. Each one ends with a test on the real G2 before the
 next one starts. Anything that writes the NAND in a new way needs the project
@@ -67,7 +68,7 @@ work on the G2** (2026-12-19 and 20). With the new helper, test B passed once
 more, then tests C (`install --rust hello`), D (`restore --rust` brought
 `flight` back) and E (the cable pulled while reading and while writing: the
 same command finished the work). After all of them, the whole NAND was the
-same as before, bit for bit (2.7). Next, with the owner's go: 2d, blocks 0-3.
+same as before, bit for bit (2.7).
 - Both write through `tool/src/rust_write.rs`, which holds to the rules of
   2.1. Their tests run against the helper's own command loop and a model of
   the NAND, with the boot ROM's tables, HP's boot program, a small program
@@ -87,6 +88,32 @@ same as before, bit for bit (2.7). Next, with the owner's go: 2d, blocks 0-3.
 - The helper's image is a new one: its waits got a time limit (rule 11), and it
   speaks protocol 5 (rule 13). The machine code of its NAND driver is the same
   as in the image that passed test B, apart from the addresses.
+
+**Milestone 2d is written, tested on the computer and reviewed** (2026-12-20):
+`prime restore --rust` also writes blocks 0-3, the four copies of the boot
+ROM's table. Next, with the owner's go: its tests on the calculator, G, and F
+if wanted (2.7).
+- `prime` writes the copies last and one at a time, each only while the
+  calculator has a good one that it can start from instead. It takes only this
+  calculator's own copies, which say the same as the table that is there now
+  (rule 5).
+- The helper's side was done in 2a, so its image stays the same: the one that
+  passed tests B to E. Test B need not be run again.
+- The tests on the computer pull the cable before each USB transfer in turn
+  while all four copies are written: the model NAND then always holds copies
+  that the boot ROM can use, and the same command finishes the work. Every
+  state that the four copies can be in was tried with every choice of those to
+  write (`boot_table_orders`). Test G was rehearsed on a model NAND filled from
+  `before.bin`.
+- An independent review (2026-12-20) found no way to lose the last copy that
+  can be read. What it did find is fixed:
+  - the boot ROM most likely looks only at blocks 0 and 1 (rule 5). A good
+    copy in block 2 or 3 was enough for `prime` to erase one of these two: now
+    blocks 0 and 1 need each other;
+  - with a backup whose own copies are damaged, `prime` advised the Linux way,
+    which would have written them;
+  - after a copy that failed twice, the advice could not be followed
+    (`--skip 3` was refused next to `--rewrite 3`), or said too little.
 
 Earlier reviews:
 - Four independent reviews (2026-12-19) found nothing that could damage the
@@ -236,13 +263,56 @@ against a second one. Write only with a charged battery or with USB power.
      1. the block is one of 0-3;
      2. the command is a write of exactly one block, never an erase-only
         command;
-     3. the block now is fully erased or has that FCB signature;
+     3. the block now is fully erased, or has that FCB signature and no mark
+        in page 1;
      4. the new data's page 0 has the signature, and its pages 1-63 are 0xFF.
-   - **`prime` adds its own checks:**
-     - The new data must parse with `Fcb::parse`, with the same firmware and
-       DBBT pointers as the current FCB.
-     - It writes one copy at a time, and reads back and parses each copy before
-       it erases the next.
+   - **`prime` adds its own checks** (2d). Only `restore` writes these blocks,
+     `install` never does. Before anything is written (`Plan::boot_table` in
+     `tool/src/restore/rust.rs`):
+     - the backup must be this calculator's, by the chip ID;
+     - the backup's copy must parse with `Fcb::parse` and say the same as the
+       calculator's table, which is the first of its four copies that reads:
+       the pages of the boot programs and of the DBBT, and the page layout.
+       Its BCH parity must fit in every bit, so that the boot ROM can read it
+       too (`fcb_parity_fits` in `tool/src/nand.rs`; all four real copies do).
+       Pages 1-63 of its block must be 0xFF. Not compared: the fields that
+       `Fcb::parse` does not read, such as the NAND's timing. The checksum
+       covers them, and the backup is this calculator's own;
+     - the block on the calculator must be one that the helper takes (3.);
+     - the calculator must have a good copy that it can start from while this
+       one is erased (below).
+
+     If one of the copies to write fails, nothing at all is written, unless
+     `--skip` leaves it out. A block 0-3 that a DBBT names is left alone, like
+     any other (rule 4).
+   - **Which copy stands in for which** (`stand_ins` in
+     `tool/src/rust_write.rs`). The boot ROM starts at block 0, and fuses say at
+     how many copies it looks: on the G2 most likely at two, blocks 0 and 1.
+     Lefony OS's register dumps of a G2 have SRC_SBMR1 = 0x00000893, so
+     BOOT_CFG2 = 0x08, and its "Boot Search Count" (bits 4-3) is 01: 2 copies.
+     HP wrote four because NXP's tool does. So:
+     - block 0 is erased only while block 1 holds a good copy, and block 1 only
+       while block 0 does;
+     - for blocks 2 and 3, any other good copy will do;
+     - a block that is erased anyway needs none.
+
+     Good means: it passes the same checks as the backup's copy, but for its
+     pages 1-63. A single wrong bit is enough to fail, although the boot ROM
+     could correct 40 in each of the 8 parts.
+   - **The copies come last and one at a time,** after all other blocks: first
+     those that are erased now, then the damaged ones, then the good ones, each
+     time from block 3 down to block 0. So the good ones are erased only when
+     the others are whole again, and 1 and 0 as late as possible. If no order
+     can do it, `prime` refuses before it writes anything.
+   - **Right before each erase,** also before a second try, `prime` reads the
+     blocks that may stand in from the calculator until it finds a good copy
+     (`find_stand_in`). Without one, and if the block is not erased, it stops.
+     Each copy is read back and compared in every bit before the next one is
+     erased.
+   - **What it advises** when it refuses: the Linux way, but only if all four
+     copies in the backup are good and it is not another calculator's, since
+     the Linux way writes what the backup holds and checks nothing. Otherwise
+     another backup. `--skip` always helps with the other blocks.
 6. **Grown bad blocks and wear.**
    - **A failed erase or program** (bit 0 = 1 with bit 6 = 1) means the block
      went bad.
@@ -487,15 +557,15 @@ Each milestone ends with its tests on the calculator (2.7).
 
   Status: done. Written, tested on the computer, and reviewed (2026-12-19);
   tests C, D and E passed on the calculator (2026-12-19 and 20, see 2.7).
-  - `prime restore --rust` leaves blocks 0-3 alone: if they differ from the
-    backup, it writes nothing, unless `--skip 0-3` is given. That is 2d.
   - Left for a later protocol version: a `BlockResult` has a magic but no
     CRC, so a bit flipped on the way could turn its status into another one.
     USB's own CRC makes that unlikely, and the exact read backs catch a
     wrong Ok.
 - **2d:** blocks 0-3 (rule 5), and optionally HP's boot program back. Tests F
-  and G. The helper's side is done and tested on the computer; `prime` has
-  to send the flag, with its own checks of rule 5.
+  and G.
+
+  Status: written, tested on the computer and reviewed (2026-12-20). The tests
+  on the calculator need the owner's go.
 
 ### 2.3 NAND driver (`helper/src/nand/`)
 
@@ -596,9 +666,11 @@ Each milestone ends with its tests on the calculator (2.7).
   backup like the Linux way (`compare_calculators`).
 - **New options of `restore`,** only with `--rust`: `--skip BLOCKS` (rule 6),
   and `--only BLOCKS`, to write back only some blocks (for example HP's
-  start, blocks 12-13). With `--only`, blocks 0-7 are still read and
-  compared, for the boot ROM's tables, but not written. So are all blocks of
-  the boot program's place, if one of them is chosen.
+  start, blocks 12-13). `--skip` wins over the other two, so that a command
+  with `--rewrite 3` can be run again with `--skip 3` after block 3 failed.
+  With `--only`, blocks 0-7 are still read and compared, for the boot ROM's
+  tables, but written only if they are in the list. The same goes for all
+  blocks of the boot program's place, if one of them is chosen.
 - **Which program starts after the restore** (`Starts` in `restore/rust.rs`):
   the backup's, if it holds one, and the tables and all blocks that this one
   needs by its header (`Fcb::program_blocks`) are as in the backup then; or
@@ -613,11 +685,11 @@ Each milestone ends with its tests on the calculator (2.7).
   cable is plugged in again. If nothing is there at once, it says what to
   do: check the cable if the helper still runs, else the steps to recovery
   mode.
-- **Writing** (`rust_write.rs`): up to 16 blocks a command, each read back by
-  the computer and compared in every bit. Before sending, each page is
-  turned from Linux's raw view into chip order
+- **Writing** (`rust_write.rs`): up to 16 blocks a command, but only one for
+  blocks 0-3. The computer reads each block back and compares it in every bit.
+  Before sending, each page is turned from Linux's raw view into chip order
   (`nand::LINUX.physical_from_raw`).
-- **No U-Boot.** FCB blocks are written with the flag (milestone 2d).
+- **No U-Boot.** Blocks 0-3 are written with the FCB flag (rule 5).
 - **`Restart` only after every block is checked** (rule 13). The helper clears
   the boot override itself (`system::restart_into_flash`).
 
@@ -776,18 +848,46 @@ while FW1 holds a framework program.
    **The whole NAND, 2026-12-20:** `prime backup --rust final.bin` (3 min 55 s,
    2.4 MB/s), then `prime compare before.bin final.bin`: the same, bit for bit.
    So tests B to E left nothing behind.
-6. **F: HP's boot program back** (2d, optional). Restore only blocks 12-13 from
-   the 1116 backup (`--only 12-13`).
-   - Check the blocks exactly before the restart.
+6. **F: HP's boot program back** (2d). G does not need it, so it can come after
+   G, but step 3 needs it. It writes nothing in a new way: two normal blocks.
+   - `prime restore --rust hp-prime-backup-2026-12-18-1116.bin --only 12-13`.
+     Before it asks, it must name blocks 12-13 as the only ones to write, and
+     must not warn that the program may not start.
    - The HP system must start.
-   - Then restore `before.bin` to come back, which also undoes HP's own
-     writes.
+   - Then come back: recovery mode with the tweezers (the HP system has no
+     Esc+RESET), and `prime restore --rust before.bin`, which also undoes
+     HP's own writes. `flight` must start.
    - A full restore of 1116 would also erase what HP has written since (blocks
      1060-1065).
-7. **G: FCB blocks, last** (2d). `prime restore --rust before.bin --rewrite 0`
-   (one copy), check it, then do blocks 1, 2 and 3 the same way. If the
-   calculator then doesn't start from NAND, use the tweezers and the Linux way
-   of `prime restore` to put it back.
+7. **G: the copies of the boot table** (2d). Charge the battery first (rule 14).
+   - **First, nothing written:**
+     `prime restore --rust before.bin --only 0-3 --rewrite 0-3 --dry-run`.
+     It must end with "To write: 0-3 (4 blocks, ...)" and "--dry-run: nothing
+     written.", with no warning. So all four copies in `before.bin` passed the
+     checks of rule 5, and those on the calculator too. The helper keeps
+     running.
+   - **Then block 3,** a copy that the boot ROM most likely never looks at:
+     `prime restore --rust before.bin --only 3 --rewrite 3`.
+     - Before it asks, it must name block 3 as the only one to write.
+     - It must report 1 block written, read back the same, bit for bit. That
+       is the test.
+     - The calculator must restart, and `flight` must start. That says nothing
+       about the copy in block 3, which the boot ROM does not need.
+   - **Then the same with block 2, then 1, and at last 0,** the copy that the
+     boot ROM looks at first: each time only if the one before went as it
+     should.
+   - **At the end,** a new backup (`prime backup --rust`) must be the same as
+     `before.bin`, bit for bit (`prime compare`).
+   - **If `prime` says that a block failed twice,** do not go on to the next
+     one. Keep the output, and take a photo of the calculator's screen. The
+     calculator can start from another copy, so press RESET, although its
+     screen says not to: `flight` must start. The block can be put back the
+     Linux way later: `prime restore before.bin --rewrite 3` (or the block's
+     number). That way is proven for blocks 0-3 on this G2 (2026-12-18).
+   - **If `flight` does not start** after one of them, do not go on either.
+     Press RESET once, since after the tweezers the calculator starts only
+     then. If that does not help, get to recovery mode with the tweezers, and
+     put the block back the Linux way.
 
 ## Step 3: the Rust helper by default, the Linux way removed
 
@@ -799,6 +899,22 @@ while FW1 holds a framework program.
 
   Until then, keep `--linux` working and tested, with the U-Boot scrub and
   mem32.
+- [ ] **Decide what to do where only the Linux way helps today** (rule 5). All
+  of it is rare, and the tweezers still lead to recovery mode:
+  - **The calculator's own table is no guide.** If none of its four copies can
+    be read, `prime restore --rust` writes nothing at all. If the table says
+    something else than the backup's, because another tool changed it, it does
+    not write blocks 0-3.
+  - **A copy half written when the power failed,** or left spoiled by a write
+    that failed, can be neither a table nor erased. The helper does not write
+    over it then. The calculator still starts from another copy. The helper
+    could take such a block if its pages 1-63 are erased and page 1 has no
+    mark: no block that the factory marked bad looks like that. That needs a
+    new helper image, and test B once more.
+  - **Blocks 0 and 1 are both damaged,** but not erased: each needs the other
+    one, so neither is written, also if blocks 2 and 3 are good. A few flipped
+    bits are enough for that, with which the calculator still starts. `prime`
+    could correct them like the boot ROM does, and take such a copy for good.
 - [ ] `backup`, `install` and `restore` use the Rust helper by default. Keep
   `--linux` for a while as a fallback.
 - [ ] Move what the Rust way also uses out of `tool/src/helper.rs` and

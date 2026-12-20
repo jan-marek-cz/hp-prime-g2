@@ -1,9 +1,12 @@
 //! `prime restore --rust`: the same as `restore.rs`, through the Rust
 //! helper. What is different:
 //!
-//! - **Blocks 0-3**, the boot ROM's table (FCB), are not written yet
-//!   (milestone 2d of `PLAN.md`). If they differ, nothing is written, unless
-//!   `--skip` leaves them out: the helper Linux's way restores them.
+//! - **Blocks 0-3**, the four copies of the boot ROM's table (FCB), are
+//!   written last and one at a time, so that the calculator can start from
+//!   one of them at any moment (rule 5 of `PLAN.md`). The backup has to be
+//!   this calculator's, and its copy has to say the same as the calculator's
+//!   table. If one of them can't be written, nothing is, unless `--skip`
+//!   leaves it out ([`TableCopy`]).
 //! - **Blocks that are never written** (rule 4): those marked bad on the
 //!   calculator or in the backup, and those in the boot ROM's list of bad
 //!   blocks (DBBT), the calculator's or the backup's.
@@ -18,16 +21,19 @@
 //!   `--rewrite` writes them.
 //! - After `--dry-run` the helper keeps running, for the restore itself.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, Write};
 use std::ops::Range;
+
+use prime_protocol::fcb_signature;
 
 use super::{Calculator, Options, UNKNOWN_CALCULATOR, compare_calculators, open_backup};
 use crate::Result;
 use crate::format::{
     Backup, Block, FCB_BLOCKS, Geometry, block_list, compare_block, consecutive, linux_bad,
 };
-use crate::nand::{self, TABLE_BLOCKS, Tables};
+use crate::nand::{self, Fcb, TABLE_BLOCKS, Tables};
 use crate::rust_helper::{self, Advice, RustHelper, Transport};
 use crate::rust_write::{self, Job};
 use crate::util::{Meter, ask, mib, plural, wrapped};
@@ -116,6 +122,23 @@ fn restore<T: Transport, F: Read + Seek>(
     }
 
     let nothing_written = |e| rust_write::nothing_written(Job::Restore, e);
+    let data = backup.blocks(0, TABLE_BLOCKS).map_err(nothing_written)?;
+    let then = Tables::read(&geometry, &data).map_err(|e| {
+        let e = format!("the backup's tables for the boot ROM: {e}.\n{ANOTHER_BACKUP}");
+        refused(helper, e)
+    })?;
+    let whole = (data.chunks(geometry.raw_block()).take(FCB_BLOCKS.len()))
+        .all(|copy| nand::check_new_boot_table(&geometry, copy, &then.fcb).is_ok());
+    // What the Rust helper does not do about the boot ROM's tables.
+    let not_here = |helper: &mut RustHelper<T>, e: String| {
+        if calculator == Calculator::Other {
+            refused(helper, e)
+        } else if whole {
+            linux_way(helper, &e)
+        } else {
+            refused(helper, format!("{e}\n{ANOTHER_BACKUP}"))
+        }
+    };
     let mut data = Vec::new();
     helper
         .read_blocks(0, TABLE_BLOCKS, |_, raw| {
@@ -123,11 +146,10 @@ fn restore<T: Transport, F: Read + Seek>(
             Ok(())
         })
         .map_err(nothing_written)?;
-    let now = Tables::read(&geometry, &data)
-        .map_err(|e| linux_way(&format!("the calculator's tables for the boot ROM: {e}.")))?;
-    let data = backup.blocks(0, TABLE_BLOCKS).map_err(nothing_written)?;
-    let then = Tables::read(&geometry, &data)
-        .map_err(|e| linux_way(&format!("the backup's tables for the boot ROM: {e}.")))?;
+    let now = Tables::read(&geometry, &data).map_err(|e| {
+        let e = format!("the calculator's tables for the boot ROM: {e}.");
+        not_here(helper, e)
+    })?;
 
     // The tables' blocks in any case: their marks and differences count. Those
     // of the boot program, if some of them are restored: whether it starts
@@ -153,8 +175,7 @@ fn restore<T: Transport, F: Read + Seek>(
         mib(blocks.len() as u64 * geometry.raw_block() as u64)
     )?;
     let mut meter = Meter::new(blocks.len() as u32, geometry.raw_block(), show);
-    let boot_block = now.fcb.firmware_blocks(0, &geometry).start;
-    let found = compare(helper, backup, &blocks, boot_block, &mut meter);
+    let found = compare(helper, backup, &blocks, &now.fcb, &mut meter);
     meter.finish();
     let found = found.map_err(nothing_written)?;
 
@@ -172,14 +193,8 @@ fn restore<T: Transport, F: Read + Seek>(
     let plan = Plan::new(&geometry, options, calculator, &found, tables, &programs);
     write!(out, "{}", plan.report(options, &found))?;
 
-    if let Some(blocks) = &plan.boot_table {
-        return Err(linux_way(&format!(
-            "blocks {} differ from the backup. They hold the boot ROM's table, and the Rust \
-             helper does not write them yet, so nothing else is written either. --skip {} leaves \
-             them as they are and goes on.",
-            block_list(blocks),
-            block_list(blocks).replace(' ', "")
-        )));
+    if !plan.refused.is_empty() {
+        return Err(not_here(helper, plan.refusal(&options.skip)));
     }
     if plan.write.is_empty() {
         writeln!(out, "\nNothing to write.")?;
@@ -210,6 +225,7 @@ fn restore<T: Transport, F: Read + Seek>(
         helper,
         Job::Restore,
         &plan.write,
+        Some(&now.fcb),
         |block| backup.blocks(block, 1),
         show,
         out,
@@ -243,12 +259,22 @@ fn refused<T: Transport>(
     .into()
 }
 
+/// The helper Linux's way writes what the backup holds, and checks nothing.
+const ANOTHER_BACKUP: &str = "\
+This backup is damaged there: use another one. Don't restore it without --rust either, which would \
+write the damaged blocks.";
+
 /// Like [`refused`], for what only the helper Linux's way can do.
-fn linux_way(text: &str) -> Box<dyn std::error::Error> {
+fn linux_way<T: Transport>(helper: &mut RustHelper<T>, text: &str) -> Box<dyn std::error::Error> {
+    // That restore also writes what an earlier command left half written.
+    let screen = match helper.unfinished() {
+        Some(0) => "",
+        _ => " (also if the calculator's screen says not to)",
+    };
     Advice(wrapped(&format!(
-        "{text}\nNothing was written in this run.\nTo restore with the helper Linux: press RESET, \
-         get to recovery mode again (with the tweezers, if Esc does not work), and run `prime \
-         restore` without --rust (and without --only and --skip)."
+        "{text}\nNothing was written in this run.\nTo restore with the helper Linux: press \
+         RESET{screen}, get to recovery mode again (with the tweezers, if Esc does not work), and \
+         run `prime restore` without --rust (and without --only and --skip)."
     )))
     .into()
 }
@@ -279,9 +305,54 @@ struct Found {
     /// boot table look marked too, but are not listed.
     marked_now: Vec<u32>,
     marked_then: Vec<u32>,
+    /// Blocks 0-3, which are always compared.
+    copies: Vec<TableCopy>,
     /// The first page of the boot program on the calculator, as it is on
     /// the chip, if its block was compared.
     boot_page: Option<Vec<u8>>,
+}
+
+/// One of blocks 0-3, the copies of the boot ROM's table, before a restore
+/// (rule 5).
+#[derive(Debug, PartialEq, Eq)]
+struct TableCopy {
+    /// The calculator's copy can be read, and says what its table says.
+    good: bool,
+    /// The calculator's block is erased: nothing in it can be lost.
+    erased: bool,
+    /// Why the backup's copy can't be written here, if so.
+    refusal: Option<String>,
+}
+
+impl TableCopy {
+    /// From what the block holds on the calculator (`now`) and in the backup
+    /// (`then`), in Linux's raw view. `table`: the calculator's boot table.
+    fn new(geometry: &Geometry, table: &Fcb, now: &[u8], then: &[u8]) -> TableCopy {
+        let refusal = match nand::check_new_boot_table(geometry, then, table) {
+            Err(e) => Some(format!("the backup's copy can't be used: {e}")),
+            Ok(()) if !takes_boot_table(geometry, now) => Some(NOT_A_COPY.to_owned()),
+            Ok(()) => None,
+        };
+        TableCopy {
+            good: nand::check_boot_table(geometry, now, table).is_ok(),
+            erased: is_erased(now),
+            refusal,
+        }
+    }
+}
+
+/// Whether the helper writes a copy of the boot table over a block 0-3 that
+/// holds `now`: only over another copy, or if it is erased. It checks that
+/// itself (`write_block` in `tool/protocol`), this is to know it before
+/// anything is written. Another block might be one that the factory marked
+/// bad: then pages 0 and 1 are marked, and an FCB has no mark in page 1.
+fn takes_boot_table(geometry: &Geometry, now: &[u8]) -> bool {
+    let [first, second] = [0, 1].map(|page| nand::physical_page(geometry, now, page));
+    is_erased(now) || fcb_signature(&first) && second[geometry.page_size as usize] == 0xFF
+}
+
+fn is_erased(block: &[u8]) -> bool {
+    block.iter().all(|&b| b == 0xFF)
 }
 
 /// The boot programs: the one in the flash, and the backup's.
@@ -295,17 +366,18 @@ struct Programs {
     hp: bool,
 }
 
-/// Compare `blocks` on the calculator with the backup. Each is dropped as
-/// soon as it is compared, but for the first page of `boot_block`, where the
-/// boot program starts.
+/// Compare `blocks`, 0-3 among them, on the calculator with the backup. Each
+/// is dropped as soon as it is compared, but for the first page of the boot
+/// program. `table`: the calculator's boot table, which says where that is.
 fn compare<T: Transport, F: Read + Seek>(
     helper: &mut RustHelper<T>,
     backup: &mut Backup<F>,
     blocks: &[u32],
-    boot_block: u32,
+    table: &Fcb,
     meter: &mut Meter,
 ) -> Result<Found> {
     let geometry = helper.geometry;
+    let boot_block = table.firmware_blocks(0, &geometry).start;
     let mut found = Found::default();
     for (first, count) in consecutive(blocks, PER_COMMAND) {
         helper.read_blocks(first, count, |block, now| {
@@ -318,7 +390,10 @@ fn compare<T: Transport, F: Read + Seek>(
                 }
                 Block::Changed | Block::Stuck => found.differ.push(block),
             }
-            if !FCB_BLOCKS.contains(&block) {
+            if FCB_BLOCKS.contains(&block) {
+                let copy = TableCopy::new(&geometry, table, &now, &then);
+                found.copies.push(copy);
+            } else {
                 if linux_bad(&geometry, &now) {
                     found.marked_now.push(block);
                 }
@@ -343,10 +418,28 @@ struct Plan {
     write: Vec<u32>,
     /// Blocks that differ (or are given with `--rewrite`) but are not
     /// written: why, and which.
-    left: Vec<(&'static str, Vec<u32>)>,
-    /// Blocks of the boot table that differ: then nothing is written.
-    boot_table: Option<Vec<u32>>,
+    left: Reasons,
+    /// Copies of the boot table, blocks 0-3, that should be written but can't
+    /// be: then nothing is written.
+    refused: Reasons,
     starts: Starts,
+}
+
+/// Blocks, sorted by the reason why they are not written.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reasons(Vec<(String, Vec<u32>)>);
+
+impl Reasons {
+    fn add(&mut self, why: &str, block: u32) {
+        match self.0.iter_mut().find(|(reason, _)| reason == why) {
+            Some((_, blocks)) => blocks.push(block),
+            None => self.0.push((why.to_owned(), vec![block])),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Which program starts after the restore.
@@ -374,6 +467,13 @@ const LIST_OF_THE_OTHER: &str = "the other calculator's list of bad blocks";
 const LIST_GROWN: &str = "\
 the boot ROM's list of bad blocks, which names more blocks now than in the backup";
 const SKIPPED: &str = "given with --skip";
+
+// Why a copy of the boot table can't be written (rule 5).
+const NOT_A_COPY: &str = "\
+the calculator has neither a copy of the table there nor an erased block, and the Rust helper \
+does not write over anything else";
+const NOT_THIS_CALCULATORS: &str = "\
+the backup is another calculator's, or does not say whose it is";
 
 impl Plan {
     /// What to write, from what was `found`, under rules 4 and 6. `now` and
@@ -408,16 +508,17 @@ impl Plan {
             .collect();
 
         let mut plan = Plan::default();
-        let mut boot_table = Vec::new();
+        let mut copies = Vec::new();
         for block in wanted {
             let (is, was) = (
                 found.marked_now.contains(&block),
                 found.marked_then.contains(&block),
             );
+            let listed = now.bad.contains(&block) || then.bad.contains(&block);
             let why = if options.skip.contains(&block) {
                 SKIPPED
-            } else if FCB_BLOCKS.contains(&block) {
-                boot_table.push(block);
+            } else if FCB_BLOCKS.contains(&block) && !listed {
+                copies.push(block);
                 continue;
             } else if is && was {
                 MARKED
@@ -427,7 +528,7 @@ impl Plan {
                 MARKED_THEN
             } else if was {
                 MARK_LOST
-            } else if now.bad.contains(&block) || then.bad.contains(&block) {
+            } else if listed {
                 LISTED
             } else if (FCB_BLOCKS.end..TABLE_BLOCKS).contains(&block) && other {
                 LIST_OF_THE_OTHER
@@ -437,18 +538,11 @@ impl Plan {
                 plan.write.push(block);
                 continue;
             };
-            match plan.left.iter_mut().find(|(reason, _)| *reason == why) {
-                Some((_, blocks)) => blocks.push(block),
-                None => plan.left.push((why, vec![block])),
-            }
+            plan.left.add(why, block);
         }
-        if !boot_table.is_empty() {
-            plan.boot_table = Some(boot_table);
-            plan.write.clear();
-        }
+        let copies = plan.boot_table(&copies, &found.copies, calculator);
 
         let place = then.fcb.firmware_blocks(0, geometry);
-        plan.starts = plan.starts(options, found, programs, &place);
         // HP's program needs all its blocks: the one where it starts comes
         // last, so that a small program that is there now starts until then,
         // and with it Esc at the start leads to recovery mode. A small
@@ -457,7 +551,71 @@ impl Plan {
         if programs.hp {
             rust_write::put_last(&mut plan.write, place.start);
         }
+        // Any program needs the boot table. Its copies come when all the
+        // other blocks have shown that writing works.
+        plan.write.extend(copies);
+        plan.starts = plan.starts(options, found, programs, &place);
         plan
+    }
+
+    /// The order to write `copies` in, the blocks 0-3 that should be written
+    /// (rule 5). If one of them can't be, none are, nor anything else. `now`:
+    /// what is there.
+    fn boot_table(
+        &mut self,
+        copies: &[u32],
+        now: &[TableCopy],
+        calculator: Calculator,
+    ) -> Vec<u32> {
+        // First those that are no good now, so that the others are erased
+        // only when these are whole again; of them, the erased ones, which
+        // have nothing to lose. Blocks 1 and 0 last: the boot ROM looks
+        // there.
+        let mut order = copies.to_vec();
+        order.sort_by_key(|&block| {
+            let copy = &now[block as usize];
+            (copy.good, !copy.erased, Reverse(block))
+        });
+        let mut good: Vec<bool> = now.iter().map(|copy| copy.good).collect();
+        let mut refused = BTreeMap::new();
+        for &block in &order {
+            let copy = &now[block as usize];
+            let mut stand_ins = rust_write::stand_ins(block).into_iter();
+            let why = if calculator != Calculator::Same {
+                NOT_THIS_CALCULATORS.to_owned()
+            } else if let Some(why) = &copy.refusal {
+                why.clone()
+            } else if !copy.erased && !stand_ins.any(|other| good[other as usize]) {
+                rust_write::no_stand_in(block)
+            } else {
+                good[block as usize] = true;
+                continue;
+            };
+            refused.insert(block, why);
+        }
+        for (block, why) in refused {
+            self.refused.add(&why, block);
+        }
+        if !self.refused.is_empty() {
+            self.write.clear();
+            order.clear();
+        }
+        order
+    }
+
+    /// Why nothing is written, when some of blocks 0-3 can't be. `skip`: the
+    /// blocks that the command already leaves out.
+    fn refusal(&self, skip: &[u32]) -> String {
+        let mut text = "blocks 0-3 hold the boot ROM's table, and not all of them that should be \
+                        written can be:"
+            .to_owned();
+        let mut all = skip.to_vec();
+        for (why, blocks) in &self.refused.0 {
+            text += &format!("\n  {}: {why}.", block_list(blocks));
+            all.extend(blocks);
+        }
+        let all = block_list(&sorted(all)).replace(' ', "");
+        text + &format!("\nSo nothing else is written either. With --skip {all} the rest is.")
     }
 
     /// Which program starts once [`Plan::write`] is written. `place`: the
@@ -517,10 +675,12 @@ impl Plan {
                 block_list(&outside)
             ));
         }
-        for (why, blocks) in &self.left {
+        for (why, blocks) in &self.left.0 {
             line(format!("\nNot written: {}, {why}.", block_list(blocks)));
         }
         match self.starts {
+            // Nothing is written: what starts now still does.
+            _ if !self.refused.is_empty() => {}
             Starts::Unsure => line(
                 "\nWarning: the calculator needs some of these blocks to start. After this \
                  restore its program may not start. Recovery mode with the tweezers always works."
@@ -545,6 +705,13 @@ impl Plan {
                 }
             ));
         }
+        if self.write.iter().any(|block| FCB_BLOCKS.contains(block)) {
+            line(
+                "Blocks 0-3 hold copies of the boot ROM's table: they come last, one at a time, \
+                 so that at any moment another copy can be read."
+                    .to_owned(),
+            );
+        }
         text
     }
 }
@@ -556,15 +723,13 @@ fn sorted(mut blocks: Vec<u32>) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::RangeInclusive;
-
     use super::super::options;
     use super::*;
     use crate::nand::testing::{
         BAD, CHIP_ID, FIRMWARE, G, backup, bad_block_list, boot_table_block, chip, data_block,
         get_block, installed, nand, program, set_block,
     };
-    use crate::rust_helper::Unfinished;
+    use crate::rust_helper::{Origin, Unfinished};
     use crate::rust_write::testing::{Bench, printed};
     use crate::util::testing::{args, flat, narrow};
 
@@ -591,9 +756,11 @@ mod tests {
     /// The error of a restore that writes nothing, on one line.
     fn refusal(now: &[u8], then: &[u8], more: &str) -> String {
         let mut bench = Bench::new(chip(now));
-        let (result, _) = restore_to(&mut bench, then, more);
+        let (result, out) = restore_to(&mut bench, then, more);
         let e = result.unwrap_err();
         assert_eq!(bench.erased(), []);
+        assert!(!out.contains("To write"), "{out}");
+        assert!(!out.contains("Warning"), "{out}");
         bench.restart().unwrap();
         flat(&printed(COMMAND, e.as_ref()))
     }
@@ -618,19 +785,19 @@ mod tests {
         assert_eq!(options.only, Some(vec![12, 13, 14, 20]));
         assert_eq!((options.skip, options.rewrite), (vec![20], vec![13]));
         assert!(parse("a.bin --rust --skip 0-3").is_ok());
+        assert!(parse("a.bin --rust --only 0-12 --rewrite 0-3").is_ok());
         assert!(parse("a.bin --rewrite 0-3").is_ok());
+        // The advice for a block that fails twice: --skip comes first.
+        assert!(parse("a.bin --rust --only 3 --rewrite 3 --skip 3").is_ok());
         for (wrong, why) in [
             ("--rust", "usage"),
             ("a.bin --rust --only", "usage"),
             ("a.bin --only 12", "add --rust"),
             ("a.bin --skip 12", "add --rust"),
-            ("a.bin --rust --rewrite 3", "--rewrite: blocks 0-3 hold"),
-            ("a.bin --rust --only 2-12", "--only: blocks 0-3 hold"),
             (
                 "a.bin --rust --only 12 --rewrite 12,14",
                 "block 14 is not in",
             ),
-            ("a.bin --rust --skip 12 --rewrite 12", "block 12 is both in"),
             ("a.bin --rust --only x", "not a block number"),
         ] {
             let e = parse(wrong).err().unwrap().to_string();
@@ -770,25 +937,129 @@ mod tests {
         assert!(text.contains("is not the one in the backup"), "{text}");
     }
 
-    /// Blocks 0-3 differ: nothing is written, unless they are skipped.
-    #[test]
-    fn boot_table() {
-        let mut now = changed();
-        for n in [0, 2, 3] {
-            set_block(&mut now, n, &boot_table_block([(768, 190), FIRMWARE[1]]));
+    /// A NAND with these blocks erased.
+    fn erased(mut raw: Vec<u8>, blocks: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        for n in blocks {
+            set_block(&mut raw, n, &data_block(0, 0));
         }
+        raw
+    }
+
+    /// `raw` with a wrong byte in page 0 of `block`.
+    fn damage(mut raw: Vec<u8>, block: usize, at: usize) -> Vec<u8> {
+        raw[block * G.raw_block() + at] ^= 0xFF;
+        raw
+    }
+
+    /// `raw` with a boot table in `blocks` that says something else.
+    fn other_table(mut raw: Vec<u8>, blocks: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        for n in blocks {
+            set_block(&mut raw, n, &boot_table_block([(768, 190), FIRMWARE[1]]));
+        }
+        raw
+    }
+
+    /// Copies of the boot table are restored: last, one at a time, those
+    /// that can be read now after the others.
+    #[test]
+    fn boot_table_copies() {
+        let damaged = |block: usize, at: usize| damage(nand(), block, at);
+        let cases: [(Vec<u8>, &str, &[u32]); 17] = [
+            (nand(), "--rewrite 0-3", &[3, 2, 1, 0]),
+            (nand(), "--only 0 --rewrite 0", &[0]),
+            (nand(), "--rewrite 1,16", &[16, 1]),
+            (erased(nand(), [0]), "", &[0]),
+            (damaged(2, 100), "", &[2]),
+            // What `prime` needs of the copy is right, but not its parity.
+            (damaged(1, 1000), "--rewrite 0-3", &[1, 3, 2, 0]),
+            // An interrupted restore left block 1 erased.
+            (erased(changed(), [1]), "", &[16, 18, 26, 31, 12, 1]),
+            (erased(nand(), [0, 2]), "--rewrite 0-3", &[2, 0, 3, 1]),
+            (erased(nand(), 0..3), "", &[2, 1, 0]),
+            (erased(nand(), 0..3), "--rewrite 3", &[2, 1, 0, 3]),
+            (other_table(nand(), [2]), "", &[2]),
+            (other_table(nand(), [1]), "--rewrite 0-3", &[1, 3, 2, 0]),
+            // Those that are erased come before the damaged ones, which may
+            // need them.
+            (damage(erased(nand(), [0]), 1, 1000), "", &[0, 1]),
+            (damage(erased(nand(), [1]), 0, 100), "", &[1, 0]),
+            (damage(erased(nand(), [0]), 2, 100), "", &[0, 2]),
+            (
+                damage(erased(nand(), [2]), 3, 100),
+                "--rewrite 0-3",
+                &[2, 3, 1, 0],
+            ),
+            (damage(erased(nand(), 0..3), 3, 1000), "", &[2, 1, 0, 3]),
+        ];
+        for (now, more, blocks) in cases {
+            let mut bench = Bench::new(chip(&now));
+            let (result, _) = restore_to(&mut bench, &nand(), &format!("{more} --dry-run"));
+            assert_eq!(result.unwrap(), End::DryRun);
+            assert_eq!(bench.erased(), []);
+
+            let (result, out) = restore_to(&mut bench, &nand(), more);
+            let hp = !more.contains("--only");
+            assert_eq!(result.unwrap(), End::Written { hp }, "{more}: {out}");
+            assert_eq!(bench.erased(), blocks, "{more}");
+            assert!(bench.nand() == nand(), "{more}");
+            assert!(
+                flat(&out).contains(
+                    "Blocks 0-3 hold copies of the boot ROM's table: they come last, one at a \
+                     time, so that at any moment another copy can be read. Writing"
+                ),
+                "{out}"
+            );
+            assert!(!out.contains("Warning"), "{out}");
+            bench.restart().unwrap();
+        }
+
+        // Each is whole again before the next one is erased.
+        let mut bench = Bench::new(chip(&nand()));
+        restore_to(&mut bench, &nand(), "--rewrite 0-3").0.unwrap();
+        use prime_protocol::fake::Op::{Erase, Program};
+        assert_eq!(
+            bench.chip.lock().unwrap().changes(),
+            [
+                Erase(3),
+                Program(3 * 64),
+                Erase(2),
+                Program(2 * 64),
+                Erase(1),
+                Program(64),
+                Erase(0),
+                Program(0)
+            ]
+        );
+        // What counts is the calculator's table, not the backup's first copy.
+        let mut bench = Bench::new(chip(&erased(nand(), [2])));
+        let then = other_table(nand(), [0]);
+        let (result, _) = restore_to(&mut bench, &then, "--skip 0");
+        assert_eq!(result.unwrap(), End::Written { hp: false });
+        assert!(bench.nand() == nand());
+        // Without them, nothing is said about them.
+        let mut bench = Bench::new(chip(&changed()));
+        let (_, out) = restore_to(&mut bench, &nand(), "");
+        assert!(!out.contains("boot ROM"), "{out}");
+    }
+
+    /// Copies of the boot table that can't be written: then nothing is,
+    /// unless they are skipped.
+    #[test]
+    fn boot_table_refusals() {
+        // The calculator's table, in block 0, is not the backup's.
+        let now = other_table(changed(), [0, 2, 3]);
         let text = refusal(&now, &nand(), "");
         assert_eq!(
             text,
-            "Error: blocks 0, 2-3 differ from the backup. They hold the boot ROM's table, and the \
-             Rust helper does not write them yet, so nothing else is written either. --skip \
-             0,2-3 leaves them as they are and goes on. Nothing was written in this run. To \
-             restore with the helper Linux: press RESET, get to recovery mode again (with the \
-             tweezers, if Esc does not work), and run `prime restore` without --rust (and without \
-             --only and --skip)."
+            "Error: blocks 0-3 hold the boot ROM's table, and not all of them that should be \
+             written can be: 0, 2-3: the backup's copy can't be used: it says something else than \
+             the calculator's boot table. So nothing else is written either. With --skip 0,2-3 \
+             the rest is. Nothing was written in this run. To restore with the helper Linux: \
+             press RESET, get to recovery mode again (with the tweezers, if Esc does not work), \
+             and run `prime restore` without --rust (and without --only and --skip)."
         );
         assert!(refusal(&now, &nand(), "--dry-run") == text);
-        assert!(refusal(&now, &nand(), "--skip 0-2").contains("Error: blocks 3 differ"));
+        assert!(refusal(&now, &nand(), "--skip 0-2").contains("can be: 3: the backup's copy"));
 
         let mut bench = Bench::new(chip(&now));
         let (result, out) = restore_to(&mut bench, &nand(), "--skip 0,2-3");
@@ -801,11 +1072,7 @@ mod tests {
             ),
             "{out}"
         );
-        let mut target = nand();
-        for n in [0, 2, 3] {
-            set_block(&mut target, n, get_block(&now, n));
-        }
-        assert!(bench.nand() == target);
+        assert!(bench.nand() == other_table(nand(), [0, 2, 3]));
 
         // With --only they don't matter, but they are named.
         let mut bench = Bench::new(chip(&now));
@@ -817,32 +1084,342 @@ mod tests {
         );
         assert_eq!(bench.erased(), [16]);
         bench.restart().unwrap();
+
+        // Each block has its own reason: the backup's copy is none, or has
+        // company; the calculator's block holds something else, without a
+        // mark or with those of a block that the factory marked bad.
+        let mut then = erased(nand(), [2]);
+        then[3 * G.raw_block() + 7 * 2112] = 0;
+        let mut now = changed();
+        set_block(&mut now, 0, &data_block(1, 5));
+        let text = refusal(&now, &then, "");
+        assert!(
+            text.contains(
+                "can be: 0: the calculator has neither a copy of the table there nor an erased \
+                 block, and the Rust helper does not write over anything else. 2: the backup's \
+                 copy can't be used: no boot table (FCB) of the known kind. 3: the backup's copy \
+                 can't be used: there is more than the boot table in its block. So nothing else \
+                 is written either. With --skip 0,2-3 the rest is. This backup is damaged there: \
+                 use another one. Don't restore it without --rust either, which would write the \
+                 damaged blocks. Nothing was written in this run. To leave it at that, press RESET"
+            ),
+            "{text}"
+        );
+        // Nothing else is wrong with this backup.
+        let then = damage(nand(), 3, 7 * 2112);
+        assert!(refusal(&nand(), &then, "").contains(
+            "can be: 3: the backup's copy can't be used: there is more than the boot table in its \
+             block. So nothing else is written either. With --skip 3 the rest is. This backup is \
+             damaged there: use another one."
+        ));
+        let then = damage(nand(), 0, 1000);
+        assert!(refusal(&nand(), &then, "--rewrite 0").contains(
+            "0: the backup's copy can't be used: the boot table (FCB) is damaged: wrong \
+             error-correction bits. So"
+        ));
+        let mut now = nand();
+        now[G.raw_block()..][..2 * 2112].fill(0);
+        assert!(refusal(&now, &nand(), "").contains("1: the calculator has neither"));
+        // Something after the first pages, which are erased.
+        let mut now = erased(nand(), [1]);
+        now[2 * G.raw_block() - 1] = 0;
+        assert!(refusal(&now, &nand(), "").contains("1: the calculator has neither"));
+        // A copy, but for the mark in page 1: the helper leaves that alone.
+        let mut now = nand();
+        now[G.raw_block() + 2112 + 2048] = 0;
+        assert!(refusal(&now, &nand(), "").contains("1: the calculator has neither"));
+
+        // Copies that the calculator may need to start stay, if no other one
+        // can be written before: those in the backup are no better, or not
+        // to be written, or no order would do.
+        let only = |block: u32| {
+            format!(
+                "{block}: the copy of the boot table in block {} is not good, and the calculator \
+                 needs one of these two to start.",
+                1 - block
+            )
+        };
+        let one = erased(nand(), 1..4);
+        let first_two = damage(damage(nand(), 0, 100), 1, 1000);
+        let all = damage(damage(first_two.clone(), 2, 100), 3, 1000);
+        for (now, then, more, skip, why) in [
+            (&one, &one, "--rewrite 0", "0", only(0)),
+            (&one, &nand(), "--rewrite 0 --skip 1-3", "0-3", only(0)),
+            (&one, &nand(), "--rewrite 0 --only 0", "0", only(0)),
+            // Blocks 2 and 3 are good, but the boot ROM may not look there.
+            (
+                &damage(nand(), 1, 1000),
+                &nand(),
+                "--rewrite 0 --skip 1",
+                "0-1",
+                only(0),
+            ),
+            (
+                &damage(nand(), 0, 100),
+                &nand(),
+                "--only 1 --rewrite 1",
+                "1",
+                only(1),
+            ),
+            (&first_two, &nand(), "", "0-1", [only(0), only(1)].join(" ")),
+            (
+                &all,
+                &nand(),
+                "",
+                "0-3",
+                [
+                    only(0),
+                    only(1),
+                    "2-3: none of the calculator's other copies of the boot table is good, and it \
+                     needs one to start."
+                        .into(),
+                ]
+                .join(" "),
+            ),
+        ] {
+            let text = refusal(now, then, more);
+            let mut start = format!(
+                "Error: blocks 0-3 hold the boot ROM's table, and not all of them that should be \
+                 written can be: {why} So nothing else is written either. With --skip {skip} the \
+                 rest is. "
+            );
+            // The helper Linux's way only helps with a backup that is whole.
+            start += if then == &nand() {
+                "Nothing was written in this run. To restore with the helper Linux: press RESET, \
+                 get to recovery mode again"
+            } else {
+                "This backup is damaged there: use another one. Don't restore it without --rust \
+                 either, which would write the damaged blocks. Nothing was written in this run. To \
+                 leave it at that, press RESET"
+            };
+            assert!(text.starts_with(&start), "{more}: {text}");
+        }
+    }
+
+    /// Every state that the four copies can be in, and every choice of those
+    /// to write: the order keeps to rule 5, and is refused only if none does.
+    #[test]
+    fn boot_table_orders() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum State {
+            Good,
+            Erased,
+            Damaged,
+        }
+        use State::{Damaged, Erased, Good};
+        fn orders(blocks: &[u32]) -> Vec<Vec<u32>> {
+            if blocks.is_empty() {
+                return vec![Vec::new()];
+            }
+            let mut all = Vec::new();
+            for &first in blocks {
+                let others: Vec<u32> = blocks.iter().copied().filter(|&n| n != first).collect();
+                all.extend(
+                    orders(&others)
+                        .iter()
+                        .map(|rest| [&[first], &rest[..]].concat()),
+                );
+            }
+            all
+        }
+        let allowed = |mut now: [State; 4], order: &[u32]| {
+            order.iter().all(|&block| {
+                let good = |other: usize| now[other] == Good;
+                let another = match block {
+                    0 => good(1),
+                    1 => good(0),
+                    2 => good(0) || good(1) || good(3),
+                    _ => good(0) || good(1) || good(2),
+                };
+                let may_go = another || now[block as usize] == Erased;
+                now[block as usize] = Good;
+                may_go
+            })
+        };
+        let mut refused = 0;
+        for n in 0..81 {
+            let now = [1, 3, 9, 27].map(|place| [Good, Erased, Damaged][n / place % 3]);
+            let found = now.map(|state| TableCopy {
+                good: state == Good,
+                erased: state == Erased,
+                refusal: None,
+            });
+            for choice in 0..16 {
+                let copies: Vec<u32> = (0..4).filter(|block| choice >> block & 1 == 1).collect();
+                let mut plan = Plan {
+                    write: vec![16],
+                    ..Plan::default()
+                };
+                let order = plan.boot_table(&copies, &found, Calculator::Same);
+                if orders(&copies).iter().any(|order| allowed(now, order)) {
+                    assert!(plan.refused.is_empty(), "{now:?} {copies:?}");
+                    assert!(allowed(now, &order), "{now:?} {copies:?}: {order:?}");
+                    assert_eq!(sorted(order), copies);
+                    assert_eq!(plan.write, [16]);
+                } else {
+                    assert!(!plan.refused.is_empty(), "{now:?} {copies:?}");
+                    assert_eq!((order, plan.write), (vec![], vec![]));
+                    refused += 1;
+                }
+            }
+        }
+        assert!(refused > 100, "{refused}");
+    }
+
+    /// A refusal while the helper waits for blocks that an earlier command
+    /// left half written: what it says about RESET.
+    #[test]
+    fn refused_half_way() {
+        let now = other_table(changed(), [0, 2, 3]);
+        let refused = |then: &[u8], unplug: Option<usize>| {
+            let mut bench = Bench::new(chip(&now));
+            let (result, _) = bench.run(Job::Restore, |helper, _| {
+                helper.announce(&[16, 17])?;
+                helper.erase_blocks(16, 1)
+            });
+            result.unwrap();
+            bench.link.unplug = unplug;
+            let (result, _) = restore_to(&mut bench, then, "");
+            assert_eq!(bench.erased(), [16]);
+            let text = flat(&printed(COMMAND, result.unwrap_err().as_ref()));
+            (text, bench.link.transfers())
+        };
+        const LINUX: &str = "To restore with the helper Linux: press RESET (also if the \
+                             calculator's screen says not to), get to recovery mode again (with \
+                             the tweezers, if Esc does not work), and run `prime restore` without \
+                             --rust (and without --only and --skip).";
+        let (text, transfers) = refused(&nand(), None);
+        assert!(text.ends_with(LINUX), "{text}");
+        // The helper does not answer when it is asked.
+        let (text, _) = refused(&nand(), Some(transfers - 1));
+        assert!(text.ends_with(LINUX), "{text}");
+        let (text, _) = refused(&damage(nand(), 3, 1000), None);
+        assert!(
+            text.ends_with(
+                "Nothing was written in this run. Don't press RESET yet: an earlier command \
+                 stopped half way through its writing, so the program in the flash may not start. \
+                 Run that command again first."
+            ),
+            "{text}"
+        );
+    }
+
+    /// Block 1 can't be written. The advice leaves it as it is, and does not
+    /// lead to an erase of block 0, the only good copy that the boot ROM
+    /// looks at then.
+    #[test]
+    fn worn_out_copy() {
+        // Both differ from the backup where the boot ROM does not look.
+        let mut now = nand();
+        for block in 0..2 {
+            now[block * G.raw_block() + 1700..][..2].fill(7);
+        }
+        let mut nand_chip = chip(&now);
+        nand_chip.weak.insert(64);
+        let mut bench = Bench::new(nand_chip);
+        let (result, _) = restore_to(&mut bench, &nand(), "");
+        let text = flat(&printed(COMMAND, result.unwrap_err().as_ref()));
+        assert!(
+            text.contains("The calculator can start without it, from the copy in block 0."),
+            "{text}"
+        );
+        assert!(
+            text.contains("run the same command with --skip 1"),
+            "{text}"
+        );
+        assert_eq!(bench.erased(), [1, 1]);
+        let (result, _) = restore_to(&mut bench, &nand(), "--skip 1");
+        let text = flat(&printed(COMMAND, result.unwrap_err().as_ref()));
+        assert!(
+            text.contains(
+                "can be: 0: the copy of the boot table in block 1 is not good, and the calculator \
+                 needs one of these two to start. So nothing else is written either. With --skip \
+                 0-1 the rest is."
+            ),
+            "{text}"
+        );
+        // The same command as before, with that list.
+        for more in ["--skip 0-1", "--only 0-3 --rewrite 1 --skip 0-1"] {
+            let (result, out) = restore_to(&mut bench, &nand(), more);
+            assert_eq!(result.unwrap(), End::NothingToDo);
+            assert!(
+                out.contains("\nNot written: 0-1, given with --skip.\n"),
+                "{out}"
+            );
+        }
+        assert_eq!(bench.erased(), [1, 1]);
+        assert!(get_block(&bench.nand(), 0) == get_block(&now, 0));
+        assert!(bench.restart().unwrap_err().is::<Unfinished>());
+    }
+
+    /// Only this calculator's own copies of the boot table are written.
+    #[test]
+    fn boot_table_of_another() {
+        for (id, more) in [(Some("1111"), "--other-calculator"), (None, "")] {
+            let mut other = backup(&nand());
+            other.header.soc_uid = id.map(str::to_owned);
+            for (option, hp) in [("", None), ("--skip 1", Some(false))] {
+                let line = format!("x.bin --rust {more} {option}");
+                let options = options(&args(&line)).unwrap();
+                let mut bench = Bench::new(chip(&erased(changed(), [1])));
+                let (result, _) = bench.run(Job::Restore, |helper, out| {
+                    restore(helper, &mut other, &options, |_| Ok(true), false, out)
+                });
+                let Some(hp) = hp else {
+                    let text = flat(&printed(COMMAND, result.unwrap_err().as_ref()));
+                    assert!(
+                        text.contains(
+                            "can be: 1: the backup is another calculator's, or does not say \
+                             whose it is. So nothing else is written either. With --skip 1 the \
+                             rest is."
+                        ),
+                        "{text}"
+                    );
+                    // The helper Linux would write that calculator's table.
+                    assert_eq!(text.contains("helper Linux"), id.is_none(), "{text}");
+                    assert_eq!(text.contains("To leave it at that, press"), id.is_some());
+                    assert_eq!(bench.erased(), []);
+                    continue;
+                };
+                assert_eq!(result.unwrap(), End::Written { hp });
+                assert_eq!(bench.erased(), [16, 18, 26, 31, 12]);
+                bench.restart().unwrap();
+            }
+        }
     }
 
     /// Tables that don't read, here or in the backup.
     #[test]
     fn no_tables() {
-        let erase = |blocks: RangeInclusive<u32>| {
-            let mut raw = nand();
-            for n in blocks {
-                set_block(&mut raw, n, &data_block(0, 0));
-            }
-            raw
-        };
-        let text = refusal(&erase(0..=3), &nand(), "");
+        let text = refusal(&erased(nand(), 0..4), &nand(), "");
         assert!(
             text.starts_with(
                 "Error: the calculator's tables for the boot ROM: the boot table in blocks 0-3 \
-                 can't be read: block 0 holds no boot table (FCB) of the known kind. Nothing was \
+                 can't be read: no boot table (FCB) of the known kind. Nothing was \
                  written in this run. To restore with the helper Linux: press RESET,"
             ),
             "{text}"
         );
-        let text = refusal(&nand(), &erase(4..=7), "");
+        const DAMAGED: &str = "This backup is damaged there: use another one. Don't restore it \
+                               without --rust either, which would write the damaged blocks. \
+                               Nothing was written in this run. To leave it at that, press RESET";
+        let text = refusal(&erased(nand(), 0..4), &damage(nand(), 2, 1000), "");
         assert!(
-            text.starts_with("Error: the backup's tables for the boot ROM: no list of bad blocks"),
+            text.starts_with(&format!(
+                "Error: the calculator's tables for the boot ROM: the boot table in blocks 0-3 \
+                 can't be read: no boot table (FCB) of the known kind. {DAMAGED}"
+            )),
             "{text}"
         );
+        for (blocks, why) in [
+            (4..8, "no list of bad blocks"),
+            (0..4, "the boot table in blocks 0-3 can't be read"),
+        ] {
+            let text = refusal(&nand(), &erased(nand(), blocks), "");
+            let start = format!("Error: the backup's tables for the boot ROM: {why}");
+            assert!(text.starts_with(&start), "{text}");
+            assert!(text.contains(DAMAGED), "{text}");
+        }
     }
 
     /// Blocks that are bad, or may be, are never erased (rule 4).
@@ -946,6 +1523,29 @@ mod tests {
         );
         assert_eq!(bench.erased(), [4, 5, 6, 7, 18, 26, 31, 12]);
         bench.restart().unwrap();
+
+        // Copies of the boot table are no exception.
+        let now = erased(nand(), [2]);
+        for (now, then, more, written) in [
+            (with_list(now.clone(), &[2, BAD]), nand(), "", &[][..]),
+            (now, with_list(nand(), &[2, BAD]), "--skip 4-7", &[]),
+            (
+                with_list(nand(), &[2, BAD]),
+                nand(),
+                "--rewrite 0-3",
+                &[3, 1, 0],
+            ),
+        ] {
+            let mut bench = Bench::new(chip(&now));
+            let (result, out) = restore_to(&mut bench, &then, more);
+            result.unwrap();
+            assert!(
+                out.contains("\nNot written: 2, in the boot ROM's list of bad blocks.\n"),
+                "{out}"
+            );
+            assert_eq!(bench.erased(), written);
+            bench.restart().unwrap();
+        }
     }
 
     /// A page that the helper can't read while the restore compares.
@@ -1292,6 +1892,42 @@ mod tests {
             bench.restart().unwrap_or_else(|e| panic!("{at}: {e}"));
         }
         assert!(before > 20 && after > 10, "{before} {after}");
+    }
+
+    /// The same while copies of the boot table are written: the boot ROM
+    /// finds one whenever the cable is pulled, and the helper does not
+    /// restart the calculator while copies are left to write.
+    #[test]
+    fn boot_table_unplugged() {
+        const MORE: &str = "--only 0-3 --rewrite 0-3";
+        const ORDER: [u32; 4] = [2, 3, 1, 0];
+        let now = erased(nand(), [2]);
+        let mut bench = Bench::new(chip(&now));
+        restore_to(&mut bench, &nand(), MORE).0.unwrap();
+        assert_eq!(bench.erased(), ORDER);
+        let mut seen = [0; 5];
+        for at in 0..bench.link.transfers() {
+            let mut bench = Bench::new(chip(&now));
+            bench.link.unplug = Some(at);
+            restore_to(&mut bench, &nand(), MORE).0.unwrap_err();
+            bench.link.plug_in();
+            bench.settle();
+            // The helper finished the copy it had begun, and began no other.
+            let begun = bench.erased();
+            assert!(ORDER.starts_with(&begun), "{at}: {begun:?}");
+            let as_before = begun.is_empty();
+            assert!(bench.nand() == if as_before { now.clone() } else { nand() });
+            let helper = RustHelper::connect(&mut bench.link, &Origin::Running).unwrap();
+            let left = if as_before { 0 } else { 4 - begun.len() };
+            assert_eq!(helper.info.unfinished as usize, left, "{at}");
+            seen[begun.len()] += 1;
+
+            let (result, _) = restore_to(&mut bench, &nand(), MORE);
+            assert_eq!(result.unwrap(), End::Written { hp: false });
+            assert!(bench.nand() == nand(), "{at}");
+            bench.restart().unwrap_or_else(|e| panic!("{at}: {e}"));
+        }
+        assert!(seen.iter().all(|&n| n >= 4), "{seen:?}");
     }
 
     /// The same, but another command of `prime` comes first: it restarts the

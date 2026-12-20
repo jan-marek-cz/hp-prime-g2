@@ -17,6 +17,8 @@
 //! (README.md, "How `prime install` writes the flash"). Every install checks it
 //! against HP's spare boot program on the calculator first.
 
+use std::iter;
+
 use crate::Result;
 use crate::format::{FCB_BLOCKS, Geometry};
 
@@ -66,7 +68,7 @@ fn copy_bits(dst: &mut [u8], mut dst_at: usize, src: &[u8], mut src_at: usize, m
 /// A BCH code over GF(2^13), as the i.MX6ULL's BCH engine computes it: the
 /// message bits go in from the first bit on, highest power first, and so do
 /// the parity bits come out.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Bch {
     /// Parity bits per chunk: 13 for each bit the code can correct.
     pub bits: usize,
@@ -78,22 +80,27 @@ impl Bch {
     /// The field's polynomial, x^13 + x^4 + x^3 + x + 1.
     const FIELD: u32 = 0x201B;
 
+    /// The field's elements but for 0: alpha^0 to alpha^8190.
+    fn powers() -> Vec<u32> {
+        let next = |x: &u32| {
+            let x = x << 1;
+            Some(if x >> 13 != 0 { x ^ Self::FIELD } else { x })
+        };
+        iter::successors(Some(1), next)
+            .take((1 << 13) - 1)
+            .collect()
+    }
+
     /// A code that corrects `t` bits; 1 to 9, so that the parity fits a u128.
     pub fn new(t: usize) -> Result<Bch> {
         if !(1..=9).contains(&t) {
             return Err(format!("BCH with {t}-bit correction is not supported").into());
         }
         const N: usize = (1 << 13) - 1;
-        let mut exp = vec![0u32; N];
+        let exp = Self::powers();
         let mut log = vec![0usize; N + 1];
-        let mut x = 1;
-        for (i, e) in exp.iter_mut().enumerate() {
-            *e = x;
+        for (i, &x) in exp.iter().enumerate() {
             log[x as usize] = i;
-            x <<= 1;
-            if x >> 13 != 0 {
-                x ^= Self::FIELD;
-            }
         }
         let multiply = |a: u32, b: u32| {
             if a == 0 || b == 0 {
@@ -227,7 +234,7 @@ impl LinuxLayout {
 }
 
 /// The page layout the boot ROM reads a program with, from the FCB.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FirmwareLayout {
     /// Bytes of metadata at the start of the page, protected together with
     /// the first chunk. All 0xFF, apart from `marker_metadata`.
@@ -296,9 +303,9 @@ impl FirmwareLayout {
     }
 }
 
-/// The boot ROM's table (Firmware Configuration Block), as far as `install`
+/// The boot ROM's table (Firmware Configuration Block), as far as `prime`
 /// needs it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Fcb {
     /// The boot program and its spare copy: first page and number of pages.
     pub firmware: [(u32, u32); 2],
@@ -308,11 +315,14 @@ pub struct Fcb {
     pub layout: FirmwareLayout,
 }
 
-/// The FCB page: 32 bytes of metadata, then chunks of 128 bytes, each followed
-/// by 65 bytes of BCH parity (40-bit correction). The table fits the first two.
+/// The FCB page: 32 bytes of metadata, then 8 chunks of 128 bytes, each
+/// followed by 65 bytes of BCH parity (40-bit correction). The table fits the
+/// first two. HP filled the other chunks and the rest of the page with zeros.
 const FCB_METADATA: usize = 32;
 const FCB_CHUNK: usize = 128;
 const FCB_PARITY: usize = 65;
+const FCB_CHUNKS: usize = 8;
+const FCB_CORRECTS: usize = 40;
 
 impl Fcb {
     /// Read the FCB from its physical page. Refuses anything that differs from
@@ -325,13 +335,13 @@ impl Fcb {
         }
         let field = |at: usize| u32::from_le_bytes(fcb[at..at + 4].try_into().expect("4 bytes"));
         if &fcb[4..8] != b"FCB " || field(8) != 0x0100_0000 {
-            return Err("block 0 holds no boot table (FCB) of the known kind".into());
+            return Err("no boot table (FCB) of the known kind".into());
         }
         let sum = fcb[4..]
             .iter()
             .fold(0u32, |sum, &b| sum.wrapping_add(b as u32));
         if !sum != field(0) {
-            return Err("the boot table (FCB) in block 0 is damaged: wrong checksum".into());
+            return Err("the boot table (FCB) is damaged: wrong checksum".into());
         }
         let unexpected = |what: &str| format!("the boot table (FCB) has an unexpected {what}");
         let page_size = geometry.page_size as usize;
@@ -417,6 +427,29 @@ impl Fcb {
     }
 }
 
+/// Whether the parity in this physical FCB page fits its data, so that the
+/// boot ROM has no bit to correct. A chunk, as a polynomial whose highest
+/// power comes first, is then zero at alpha^1 to alpha^80. (The even powers
+/// follow from the odd ones.) The metadata belongs to the first chunk.
+fn fcb_parity_fits(page: &[u8]) -> bool {
+    let powers = Bch::powers();
+    let mut rest = page;
+    (0..FCB_CHUNKS).all(|k| {
+        let metadata = if k == 0 { FCB_METADATA } else { 0 };
+        let (chunk, after) = rest.split_at(metadata + FCB_CHUNK + FCB_PARITY);
+        rest = after;
+        let bits = chunk.len() * 8;
+        let terms: Vec<usize> = (0..bits)
+            .filter(|&at| bit(chunk, at))
+            .map(|at| bits - 1 - at)
+            .collect();
+        (1..2 * FCB_CORRECTS).step_by(2).all(|root| {
+            let value = |sum, term| sum ^ powers[root * term % powers.len()];
+            terms.iter().fold(0, value) == 0
+        })
+    })
+}
+
 /// Page `page` of `data` (whole pages in Linux's raw view), as it is on the
 /// chip.
 pub fn physical_page(geometry: &Geometry, data: &[u8], page: u32) -> Vec<u8> {
@@ -439,6 +472,32 @@ pub fn boot_table(geometry: &Geometry, data: &[u8]) -> Result<Fcb> {
         }
     }
     fcb.map_err(|e| format!("the boot table in blocks 0-3 can't be read: {e}").into())
+}
+
+/// Whether `block`, one of blocks 0-3 in Linux's raw view, holds a copy of
+/// the boot table that the boot ROM can read, and that says what `table`
+/// says. The error says why not. The boot ROM corrects up to 40 wrong bits in
+/// a chunk, but here none may be wrong.
+pub fn check_boot_table(geometry: &Geometry, block: &[u8], table: &Fcb) -> Result<()> {
+    let page = physical_page(geometry, block, 0);
+    if Fcb::parse(&page, geometry)? != *table {
+        return Err("it says something else than the calculator's boot table".into());
+    }
+    if !fcb_parity_fits(&page) {
+        return Err("the boot table (FCB) is damaged: wrong error-correction bits".into());
+    }
+    Ok(())
+}
+
+/// Whether `block`, in Linux's raw view, may be written to one of blocks 0-3
+/// of a calculator whose boot table is `table` (`PLAN.md`, rule 5): it has to
+/// pass [`check_boot_table`], and hold nothing in the pages after the first.
+pub fn check_new_boot_table(geometry: &Geometry, block: &[u8], table: &Fcb) -> Result<()> {
+    check_boot_table(geometry, block, table)?;
+    if block[geometry.raw_page()..].iter().any(|&b| b != 0xFF) {
+        return Err("there is more than the boot table in its block".into());
+    }
+    Ok(())
 }
 
 /// The bad blocks in one copy of the DBBT, whose header is page `page` of
@@ -691,8 +750,63 @@ pub mod testing {
         raw
     }
 
+    /// The generator of the BCH code that corrects so many bits, its highest
+    /// power first: the product of (x + alpha^root) for the roots 1 to twice
+    /// as many, and all that follow from them by doubling.
+    pub fn bch_generator(corrects: usize) -> Vec<bool> {
+        let powers = Bch::powers();
+        let order = powers.len();
+        let mut log = vec![0; order + 1];
+        for (i, &x) in powers.iter().enumerate() {
+            log[x as usize] = i;
+        }
+        // The lowest power first.
+        let mut product = vec![1u32];
+        let mut done = vec![false; order];
+        for mut root in 1..=2 * corrects {
+            while !done[root] {
+                done[root] = true;
+                let times_root = product.iter().map(|&c| match c {
+                    0 => 0,
+                    c => powers[(log[c as usize] + root) % order],
+                });
+                let mut next: Vec<u32> = times_root.chain([0]).collect();
+                for (j, &c) in product.iter().enumerate() {
+                    next[j + 1] ^= c;
+                }
+                product = next;
+                root = root * 2 % order;
+            }
+        }
+        assert!(product.iter().all(|&c| c <= 1));
+        product.iter().rev().map(|&c| c == 1).collect()
+    }
+
+    /// The parity of a chunk of the boot table, worked out in another way than
+    /// `fcb_parity_fits` checks it: the remainder of a long division by the
+    /// code's generator.
+    fn boot_table_parity(chunk: &[u8]) -> Vec<u8> {
+        static GENERATOR: OnceLock<Vec<bool>> = OnceLock::new();
+        let generator = &GENERATOR.get_or_init(|| bch_generator(FCB_CORRECTS))[1..];
+        assert_eq!(generator.len(), FCB_PARITY * 8);
+        // The remainder, highest power first.
+        let mut remainder = vec![false; generator.len()];
+        for at in 0..chunk.len() * 8 {
+            let carry = remainder.remove(0) ^ bit(chunk, at);
+            remainder.push(false);
+            if carry {
+                (remainder.iter_mut().zip(generator)).for_each(|(r, &g)| *r ^= g);
+            }
+        }
+        let mut parity = vec![0; FCB_PARITY];
+        for (at, &value) in remainder.iter().enumerate() {
+            set_bit(&mut parity, at, value);
+        }
+        parity
+    }
+
     /// A block of the boot table (FCB), as HP wrote it, with these boot
-    /// programs. The ECC bytes are missing.
+    /// programs.
     pub fn boot_table_block(firmware: [(u32, u32); 2]) -> Vec<u8> {
         boot_table_with_list_at(256, firmware)
     }
@@ -730,9 +844,14 @@ pub mod testing {
         let sum: u32 = fcb[4..].iter().map(|&b| b as u32).sum();
         fcb[..4].copy_from_slice(&(!sum).to_le_bytes());
         let mut page = vec![0; 2112];
-        for (k, chunk) in fcb.chunks(FCB_CHUNK).enumerate() {
+        page[..FCB_METADATA].copy_from_slice(&noise(FCB_METADATA, 5));
+        for (k, data) in fcb.chunks(FCB_CHUNK).enumerate() {
             let at = FCB_METADATA + k * (FCB_CHUNK + FCB_PARITY);
-            page[at..at + FCB_CHUNK].copy_from_slice(chunk);
+            let parity = at + FCB_CHUNK;
+            page[at..parity].copy_from_slice(data);
+            let start = if k == 0 { 0 } else { at };
+            let bits = boot_table_parity(&page[start..parity]);
+            page[parity..parity + FCB_PARITY].copy_from_slice(&bits);
         }
         block(&[(0, page)])
     }
@@ -909,8 +1028,7 @@ mod tests {
         }
         assert_eq!(
             error(&none),
-            "the boot table in blocks 0-3 can't be read: block 0 holds no boot table (FCB) of \
-             the known kind"
+            "the boot table in blocks 0-3 can't be read: no boot table (FCB) of the known kind"
         );
         let mut none = raw.clone();
         for n in 4..8 {
@@ -947,6 +1065,89 @@ mod tests {
         set_block(&mut other, 0, &shorter);
         let fcb = read(&other).unwrap().fcb;
         assert_eq!(fcb.is_hps(&page(&raw, 768), &G), Some(false));
+    }
+
+    /// What may go into blocks 0-3: a whole copy of the same table that the
+    /// boot ROM can read, and nothing else.
+    #[test]
+    fn copies_of_the_boot_table() {
+        use super::testing::{
+            FIRMWARE, bch_generator, boot_table_block, boot_table_with_list_at, nand,
+        };
+        let table = boot_table(&G, &nand()).unwrap();
+        let check = |block: &[u8]| {
+            let checked = check_new_boot_table(&G, block, &table);
+            checked.map_err(|e| e.to_string())
+        };
+        let copy = boot_table_block(FIRMWARE);
+        assert_eq!(check(&copy), Ok(()));
+        // All that `prime` knows of the table counts.
+        let [boot, spare] = FIRMWARE;
+        for other in [
+            boot_table_block([(boot.0 + 1, boot.1), spare]),
+            boot_table_block([(boot.0, boot.1 + 1), spare]),
+            boot_table_block([boot, (spare.0 + 1, spare.1)]),
+            boot_table_block([boot, (spare.0, spare.1 + 1)]),
+            boot_table_with_list_at(257, FIRMWARE),
+        ] {
+            assert!(Fcb::parse(&physical_page(&G, &other, 0), &G).is_ok());
+            let e = check(&other).unwrap_err();
+            assert_eq!(e, "it says something else than the calculator's boot table");
+        }
+        // Damaged, erased, with more in the pages after the first.
+        let with = |at: usize, bits: u8| {
+            let mut block = copy.clone();
+            block[at] ^= bits;
+            check(&block).unwrap_err()
+        };
+        assert_eq!(
+            with(100, 1),
+            "the boot table (FCB) is damaged: wrong checksum"
+        );
+        let e = check(&vec![0xFF; G.raw_block()]).unwrap_err();
+        assert_eq!(e, "no boot table (FCB) of the known kind");
+        for at in [2112, 2112 + 2048, 64 * 2112 - 1] {
+            assert_eq!(
+                with(at, 1),
+                "there is more than the boot table in its block"
+            );
+        }
+        // A wrong bit anywhere that the boot ROM's code covers: in the
+        // metadata, a chunk's data or its parity. It ends at byte 1576.
+        let page = physical_page(&G, &copy, 0);
+        let with_bits = |wrong: &mut dyn Iterator<Item = usize>| {
+            let mut page = page.clone();
+            wrong.for_each(|at| page[at / 8] ^= 1 << (at % 8));
+            let mut block = copy.clone();
+            block[..2112].copy_from_slice(&LINUX.raw_from_physical(&page, 2048));
+            check(&block)
+        };
+        let with_bit = |at: usize| with_bits(&mut iter::once(at));
+        const END: usize = 1576 * 8;
+        for at in (0..END).step_by(131).chain([1, 31 * 8 + 7, END - 1]) {
+            let e = with_bit(at).unwrap_err();
+            let chunk = (at / 8).saturating_sub(32) / 193;
+            let in_data = at / 8 >= 32 && (at / 8 - 32) % 193 < 128;
+            if chunk < 2 && in_data {
+                assert!(!e.contains("bits"), "{at}: {e}");
+            } else {
+                assert_eq!(
+                    e, "the boot table (FCB) is damaged: wrong error-correction bits",
+                    "{at}"
+                );
+            }
+        }
+        for at in [END, 2048 * 8, 2112 * 8 - 1] {
+            assert_eq!(with_bit(at), Ok(()), "{at}");
+        }
+        // Wrong bits that a code for fewer of them would not see.
+        for corrects in [1, 9, 39, 40] {
+            let generator = bch_generator(corrects);
+            let chunk = (32 + 5 * 193) * 8 + 77;
+            let wrong = (0..generator.len()).filter(|&i| generator[i]);
+            let found = with_bits(&mut wrong.map(|i| chunk + i));
+            assert_eq!(found.is_ok(), corrects == 40, "{corrects}: {found:?}");
+        }
     }
 
     /// The blocks that a boot program needs, by the length in its header.
@@ -1139,6 +1340,9 @@ mod tests {
         file.read_exact(&mut first).unwrap();
         let tables = Tables::read(&G, &first).unwrap();
         assert_eq!((tables.fcb.firmware, tables.bad), (fcb.firmware, bad));
+        for block in first.chunks(G.raw_block()).take(4) {
+            check_new_boot_table(&G, block, &fcb).unwrap();
+        }
         for copy in 4..8 {
             let block = &first[copy * G.raw_block()..][..G.raw_block()];
             let bad = bad_blocks(&fcb, &G, block, 0).unwrap();

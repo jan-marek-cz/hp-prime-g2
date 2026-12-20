@@ -458,13 +458,20 @@ prime restore --rust BACKUP
   and if that fails too, `prime` stops and says what to do.
 - **What it never writes:** blocks with a bad-block mark, now or in the backup,
   and blocks in the boot ROM's list of bad blocks. The restore names those that
-  differ. Nor does it write the boot table, blocks 0-3, yet: if it differs
-  from the backup, the restore writes nothing and says so. Then use `prime
-  restore` without `--rust`, or leave those blocks as they are with
-  `--skip 0-3`.
+  differ.
+- **The boot table, blocks 0-3:** the calculator needs one of its four copies to
+  start, most likely the one in block 0 or 1. `install` never writes them.
+  `restore` writes those that differ, without U-Boot: after all other blocks,
+  one at a time, and each only while the calculator has a good copy that it can
+  start from instead. The backup has to be this calculator's, and its table has
+  to say the same as the one on the calculator. If something is not as it should
+  be, the restore writes nothing, and says why and what to do. Mostly that is
+  `prime restore` without `--rust`, but not with a backup whose own copies are
+  damaged. `--skip 0-3` leaves those blocks as they are. This part was not tried
+  on a real G2 yet (see "Status").
 - **`--only 12-13`** (only for `restore`) writes no other blocks, and
-  **`--skip 20,30-31`** leaves blocks as they are. If that would leave a boot
-  program in pieces, the restore warns before it asks.
+  **`--skip 20,30-31`** leaves blocks as they are, also those in `--rewrite`. If
+  that would leave a boot program in pieces, the restore warns before it asks.
 - **If it stops halfway,** because the cable was pulled for example: don't press
   RESET. The helper keeps running on the calculator's battery, and its screen
   says in red how many blocks are left to write. Plug the cable in again and
@@ -509,9 +516,10 @@ it through the same code: at least 9 in 10 of its 175 pages must come out bit
 for bit as they are on the chip. On a real backup, all 4093 pages of both boot programs did. The list
 of bad blocks is read too: a bad block where the program goes is refused.
 
-The boot table has a layout of its own (40 wrong bits per 128 bytes), and HP
-stored it with two wrong bytes on purpose. These make Linux treat blocks 0-3 as
-bad, so it never writes them.
+The boot table has a layout of its own (40 wrong bits per 128 bytes). It ends at
+byte 1576 of its page, and HP filled the rest with zeros, also byte 2048, where
+a bad block has its mark. So Linux treats blocks 0-3 as bad and never writes
+them.
 
 A program started from the flash finds the chip as the boot ROM left it after
 reading the flash, not as after recovery mode over USB. The framework therefore
@@ -716,10 +724,11 @@ in turn. Then on the same G2 (2026-12-19 and 20): `install --rust hello` put
 `hello` into the flash, where it started, and `restore --rust` brought back the
 program from before. With the cable pulled, once while reading and once while
 writing, the helper ran on from the battery, and the same command finished the
-work. After all that, the whole flash was bit for bit the same as before. Not
-done yet: the boot table, blocks 0-3. The helper writes only right after
-`prime` unlocked it with the calculator's chip ID, one command at a time;
-`prime backup --rust` never does.
+work. After all that, the whole flash was bit for bit the same as before.
+Writing the boot table, blocks 0-3, with `restore --rust` was so far tested
+only on the computer, also with the cable pulled before each USB transfer. The
+helper writes only right after `prime` unlocked it with the calculator's chip
+ID, one command at a time; `prime backup --rust` never does.
 
 ## Sources and licenses
 

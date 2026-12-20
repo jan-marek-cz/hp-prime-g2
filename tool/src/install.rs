@@ -279,7 +279,7 @@ fn install<T: Transport>(
         let at = (block - plan.first) as usize * size;
         Ok(plan.raw[at..at + size].to_vec())
     };
-    rust_write::write(helper, Job::Install, &changed, contents, show, out)?;
+    rust_write::write(helper, Job::Install, &changed, None, contents, show, out)?;
     writeln!(
         out,
         "\nDone: {name} is in the flash, {blocks}. {count} {} written, read back and\n\
@@ -701,7 +701,7 @@ mod tests {
         let cases: Vec<(Change, &str)> = vec![
             (
                 Box::new(move |raw| (0..4).for_each(|n| set_block(raw, n, &erased()))),
-                "the boot table in blocks 0-3 can't be read: block 0 holds no boot table",
+                "the boot table in blocks 0-3 can't be read: no boot table (FCB)",
             ),
             (
                 Box::new(move |raw| (4..8).for_each(|n| set_block(raw, n, &erased()))),
