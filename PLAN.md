@@ -2,8 +2,9 @@
 
 `prime` used to reach the calculator's NAND through a small Linux, which it
 started on the calculator. This plan replaced that Linux with a program of this
-repository, the helper (`helper/`). All three steps are done (2026-12-20). What
-is left is one last check on the calculator ("Step 3"), and ideas ("Later").
+repository, the helper (`helper/`). All three steps are done, and everything was
+tested on the calculator (2026-12-20). What is left are ideas ("Later") and a few
+open items.
 
 The file stays, because it is more than a record:
 - The safety rules (2.1) hold for every change to the code that writes.
@@ -121,9 +122,9 @@ step 2 have passed.
   - after a copy that failed twice, the advice could not be followed
     (`--skip 3` was refused next to `--rewrite 3`), or said too little.
 
-**Step 3 is done on the computer (2026-12-20):** the helper is the only way now.
-Its image is the same, and so is the procedure by which `prime` writes. Only the
-last check on the calculator is left.
+**Step 3 is done (2026-12-20):** the helper is the only way now. Its image is the
+same, and so is the procedure by which `prime` writes. The last check on the
+calculator passed the same day.
 
 Earlier reviews:
 - Four independent reviews (2026-12-19) found nothing that could damage the
@@ -915,8 +916,8 @@ while FW1 holds a framework program.
 
 ## Step 3: the Linux way removed
 
-Done on the computer on 2026-12-20, with the owner's go. Only the last check on
-the calculator is left.
+Done on 2026-12-20, with the owner's go, and checked on the calculator the same
+day.
 
 - [x] **The conditions for it were met:**
   - tests A-G passed bit for bit, including the interrupted write (E) and HP's
@@ -953,20 +954,16 @@ the calculator is left.
   built in a second folder with `git worktree`. On 2026-12-20 it was built like
   that, and its own tests against a stand-in for uuu and the NAND passed. "Later"
   says how the helper could learn these repairs.
-- [ ] **The last check on the calculator,** by the owner. It writes block 12
-  only, as tests C and D did. Battery charged, or USB power (rule 14).
-  1. `sh tool/install.sh`, then `prime version`: "It may write with it".
-  2. Recovery mode, `prime backup last.bin`, then
-     `prime compare before.bin last.bin`: "Verdict: the same NAND contents, bit
-     for bit."
-  3. Recovery mode, `prime install hello`: 1 block written, block 12, read back
-     the same, bit for bit. hello must start.
-  4. Recovery mode, `prime restore before.bin`: before it asks, it must name
-     block 12 as the only one to write. Then 1 block written, as in the backup,
-     bit for bit. `flight` must start.
-
-  If anything looks different, stop there: keep the output and a photo of the
-  calculator's screen, and decide from them.
+- [x] **The last check on the calculator passed** (2026-12-20, by the owner). It
+  wrote block 12 only, as tests C and D did. Each command started the helper from
+  recovery mode, and the NAND's status was 0x60 each time.
+  1. `prime backup posledni.bin` (3 min 55 s, 2.4 MB/s), then
+     `prime compare before.bin posledni.bin`: the same NAND contents, bit for
+     bit.
+  2. `prime install hello`: 1 block written, block 12, read back the same, bit
+     for bit. hello came up.
+  3. `prime restore before.bin`: block 12 was the only one to write. 1 block
+     written, as in the backup, bit for bit. `flight` came up.
 
 ## Later, in any order
 
@@ -1025,7 +1022,7 @@ the calculator is left.
   turn off, On to turn on.
   - `python` and then `flight` were installed on the calculator with
     `prime install`.
-  - `flight` is in FW1 now and runs (seen after tests D and E).
+  - `flight` is in FW1 now and runs (seen last after step 3's check).
   - The other examples ran only in the simulation, or their test on the
     calculator was not recorded.
 - **Framework changes from step 1** (`src/exceptions.rs`, the `.dma` section,

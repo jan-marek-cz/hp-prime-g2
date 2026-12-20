@@ -671,7 +671,10 @@ For these runs, the commands still needed the option `--rust`: without it, they
 used the small Linux. That is gone now, and `--rust` is accepted but does
 nothing. The helper is the same, and `prime` writes in the same way: on a model
 of the flash, both versions erased and wrote the same pages in the same order.
-The commands have not run on a calculator since.
+Without Linux, the three commands then ran on the G2 once more (2026-12-20):
+`backup` read the same flash contents as before, bit for bit, `install hello`
+put `hello` into the flash, where it started, and `restore` brought back the
+program from before.
 
 ## Sources and licenses
 
