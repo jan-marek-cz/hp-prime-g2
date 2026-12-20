@@ -2135,6 +2135,18 @@ mod tests {
         );
         assert!(e.contains("prime knows only that chip"), "{e}");
 
+        // Another Hynix chip of that size and layout, by its ID.
+        let hynix = Info {
+            nand_id: [0xad, 0xdc, 0x10, 0x95, 0x54, 0, 0, 0],
+            ..info()
+        };
+        assert_eq!(NandGeometry::from_id(&hynix.nand_id), Some(hynix.geometry));
+        let e = nand_refusal(hynix);
+        assert!(
+            e.contains("answers ad dc 10 95 54 00 00 00, not ad dc 90 95"),
+            "{e}"
+        );
+
         let unknown = Info {
             nand_id: [0xec, 0xd3, 0x51, 0x95, 0, 0, 0, 0],
             geometry: NandGeometry::default(),

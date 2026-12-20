@@ -119,6 +119,9 @@ mod tests {
         assert!(lists_recovery_mode(&list(recovery)));
         assert!(lists_recovery_mode(&list(&[other, recovery].concat())));
         assert!(!lists_recovery_mode(&list(other)));
+        // The recovery mode of newer chips has another name.
+        let newer = "\t2:1\t MX8QXP\t SDPS:\t 0x1FC9\t0x012F\t 0x0002\t \n";
+        assert!(!lists_recovery_mode(&list(newer)));
         assert!(!lists_recovery_mode(&list("")));
     }
 }
