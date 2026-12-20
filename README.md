@@ -669,8 +669,9 @@ Then it ran on a real G2 (2026-12-18 to 20):
 
 For these runs, the commands still needed the option `--rust`: without it, they
 used the small Linux. That is gone now, and `--rust` is accepted but does
-nothing. The helper is the same, and so is the code that writes. The commands
-have not run on a calculator since.
+nothing. The helper is the same, and `prime` writes in the same way: on a model
+of the flash, both versions erased and wrote the same pages in the same order.
+The commands have not run on a calculator since.
 
 ## Sources and licenses
 

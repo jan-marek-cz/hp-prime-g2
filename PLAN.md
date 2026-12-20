@@ -928,7 +928,10 @@ the calculator is left.
     B need not be run again.
 - [x] **The procedure of writing did not change:** the rules of 2.1, the order of
   the blocks, and what is checked before and after. Only texts did, and how the
-  options get there.
+  options get there. To check that, the version of `cace871` and the new one ran
+  the same 134 commands (tests C to G, with the cable pulled and with damaged
+  blocks) on a model NAND filled from `before.bin`: every erase, every page
+  written, every USB transfer and every result was the same.
 - [x] **Removed:** the prinux download, the U-Boot scrub, uuu's device scripts,
   `tool/mem32/`, `tool/src/helper.rs` and `session.rs`, with their tests.
   `restore/rust.rs` became `restore.rs`. uuu stays only to start programs.

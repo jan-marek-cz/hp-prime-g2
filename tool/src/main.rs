@@ -64,12 +64,14 @@ That needs no sudo; on Linux it needs a udev rule for the USB ID 1209:0001
 (for now pid.codes' shared ID for tests), see README.md, \"The helper\".
 ";
 
+/// Without `--rust`: it chose the helper that is the only one now. Still
+/// accepted, anywhere.
+fn arguments(args: impl Iterator<Item = String>) -> Vec<String> {
+    args.filter(|arg| arg != "--rust").collect()
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args()
-        .skip(1)
-        // It chose the helper that is the only one now; still accepted.
-        .filter(|arg| arg != "--rust")
-        .collect();
+    let args = arguments(env::args().skip(1));
     let command = args.first().map(String::as_str);
     let result = match command {
         Some("flash") => flash::run(&args[1..]),
@@ -161,6 +163,13 @@ mod tests {
     #[test]
     fn usage() {
         narrow(USAGE);
+    }
+
+    #[test]
+    fn rust_option() {
+        let given = args("restore --rust a.bin --dry-run --rust");
+        let kept = arguments(given.into_iter());
+        assert_eq!(kept, ["restore", "a.bin", "--dry-run"]);
     }
 
     /// What to do next, after an error that does not say it itself.
