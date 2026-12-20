@@ -655,7 +655,7 @@ flash.
 | Red screen | A panic. The message says where. RESET, or Shift and then On |
 | "Touchscreen: ..." | The touch chip did not answer; the framework tries again every second |
 | "... blocks left to write: don't press RESET" | `prime install`, `prime esc` or `prime restore` stopped half way. Check the cable and run the same command again |
-| On doesn't turn the calculator on again | Hold On for two or three seconds. If that doesn't help, plug in the USB cable and press RESET. Programs built until 2026-12-20 turn off too deeply on battery: build and install yours again. See "Turning off" |
+| On doesn't turn the calculator on again | Hold On for two or three seconds. If that doesn't help, plug in the USB cable and press RESET. Programs built until 2026-12-20 need that. Build and install yours again, then a short press is enough. See "Turning off" |
 | The HP system starts although Esc is held | It has no Esc check (any more): `prime esc`, with the tweezers once. Or Esc was let go too early: hold it until the green LED lights up |
 
 The green LED goes on as soon as the program starts, before the screen.
@@ -717,22 +717,27 @@ input (SNVS), where `system` reads it, and to the power chip (PF1550). Off
 works as in HP's firmware, and like Linux's `snvs_poweroff`: the processor stops
 asking the power chip for power (SNVS_LPCR: DP_EN and TOP), and the chip then
 switches off everything but that input. On makes the processor ask again, and
-the calculator starts like after RESET: from the flash. A quick tap may be too
-short for that: hold On for about half a second. If the power doesn't go off
-within two seconds, the program restarts instead.
+the calculator starts like after RESET: from the flash. If the power doesn't go
+off within two seconds, the program restarts instead.
 
-**Programs built until 2026-12-20 turn off too deeply on battery.** They told
-the power chip to go one step further, to its state CORE_OFF, as Lefony OS does.
-There it no longer notices that the processor asks for power: a press on On
-seems to do nothing. RESET does nothing either, as the processor has no power.
-Two things bring the chip back, says the data sheet (NXP's for the PF1510, the
-same chip without a battery charger): On held for more than a second, or the USB
-cable. While the cable is in, the chip doesn't go there at all, so this happens
-only on battery. Every program now clears the two settings that lead to CORE_OFF
-when it starts (`src/pmic.rs`). HP's firmware doesn't use them either.
+A short press on On is enough, as with the HP system. The processor would want
+it down for half a second, so every program sets that to 50 ms when it starts
+(ON_TIME in SNVS_LPCR). It then takes about a second until the screen shows
+something. The HP system is back faster, and where it was: it doesn't turn off
+at first, but sleeps for up to three days.
+
+**Programs built until 2026-12-20 want On held for two or three seconds.** They
+leave that time as it is. On battery they also tell the power chip to go one
+step further, to its state CORE_OFF, as Lefony OS does. There it no longer
+notices that the processor asks for power, and RESET does nothing either, as the
+processor has none. Two things bring the chip back, says the data sheet (NXP's
+for the PF1510, the same chip without a battery charger): On held for more than
+a second, or the USB cable. Every program now clears the two settings that lead
+to CORE_OFF when it starts (`src/pmic.rs`). HP's firmware doesn't use them
+either.
 
 Turning off and on again worked on a real G2 on 2026-12-18, with `hello`. The
-change for the battery has been tested only in the simulation so far.
+short press has been tested only in the simulation so far.
 
 ## Status
 
@@ -747,10 +752,10 @@ the machine code. Starting from the flash was simulated too: Esc held at the
 start, Esc later, a hang, and a short bounce.
 Shift and On: Shift and then On, Shift held, On alone, On too late, On held
 since the start, while Python runs, and switched off by the program and on
-again. So was what On does once the power is off, on battery and with the USB
-cable in, as the power chip's data sheet says. On a real G2, `hello` and
-`flight` run from the flash, and `lichen` ran too (2026-12-18 to 20). For the
-other examples, no test on the calculator is recorded.
+again. So was what On does once the power is off: a bounce, a short press and a
+long one, on battery and with the USB cable in, as NXP's documents say. On a
+real G2, `hello`, `flight` and `lichen` run from the flash (2026-12-18 to 20).
+For the other examples, no test on the calculator is recorded.
 
 The `prime` tool was tested on the computer first. The helper's own command loop
 (from `tool/protocol`) runs there against a stand-in for the flash chip, and
