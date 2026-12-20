@@ -7,9 +7,9 @@ publish = false
 
 [dependencies]
 sha2 = "0.10"
-# USB to the Rust helper (`../helper`): pure Rust, no libusb, no C compiler.
+# USB to the helper (`../helper`): pure Rust, no libusb, no C compiler.
 nusb = "0.2.9"
-# What `prime` and the Rust helper say to each other.
+# What `prime` and the helper say to each other.
 prime-protocol = { path = "protocol" }
 
 [dev-dependencies]

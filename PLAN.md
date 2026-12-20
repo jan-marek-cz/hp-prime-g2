@@ -1,14 +1,18 @@
-# Plan: replacing the helper Linux with the Rust helper
+# Plan: replacing the helper Linux with the helper in Rust
 
-This file says where `prime` stands and how to go on. It was written on
-2026-12-18, after step 1 worked on the calculator. It was updated on
-2026-12-19 after an independent check of the plan against the code, the
-datasheet and the backups, and on 2026-12-20 after milestones 2c and 2d: step 2
-is done.
+`prime` used to reach the calculator's NAND through a small Linux, which it
+started on the calculator. This plan replaced that Linux with a program of this
+repository, the helper (`helper/`). All three steps are done (2026-12-20). What
+is left is one last check on the calculator ("Step 3"), and ideas ("Later").
 
-Do the steps in order. Each one ends with a test on the real G2 before the
-next one starts. Anything that writes the NAND in a new way needs the project
-owner's go first.
+The file stays, because it is more than a record:
+- The safety rules (2.1) hold for every change to the code that writes.
+- After a change of the helper's image, test B has to pass again before
+  anything else is written (2.7).
+- Anything that writes the NAND in a new way needs the project owner's go first.
+
+Commands are quoted as they were run. Until step 3, those that used the helper
+needed the option `--rust`. It is still accepted, and does nothing.
 
 ## Before anything else: keep the 1116 backup safe
 
@@ -24,24 +28,24 @@ external disk. Without it the HP system can't come back.
 
 ## Where it stands
 
-`prime` can reach the calculator's NAND in two ways.
-
-**The helper Linux.** This is zephray's prinux, which `prime` downloads and
-caches. `backup`, `restore` and `install` drive `nanddump`, `flash_erase` and
-`nandwrite` through uuu scripts. It is proven on the G2. Two extra pieces are
-needed around it:
-- A patched U-Boot scrubs blocks 0-3 (the boot ROM's FCB) before they can be
-  restored.
-- `tool/mem32` clears the boot-mode override before Linux restarts.
-
-**The Rust helper** (`helper/`). This repository's own program for the
-calculator. It is built into `prime` as `helper/prime-helper.imx` and started
-from RAM, the same way `prime flash` starts a program.
+`prime` reaches the calculator's NAND through **the helper** (`helper/`), this
+repository's own program for the calculator. It is built into `prime` as
+`helper/prime-helper.imx` and started from RAM, the same way `prime flash`
+starts a program.
 - It has its own USB device driver: vendor class, `1209:0001`, product
   `prime helper`.
-- It has its own NAND driver: GPMI + APBH DMA, raw reads only, with the NAND's
-  write-protect pin (WP#) held low.
+- It has its own NAND driver: GPMI + APBH DMA, raw reads, erase and program. The
+  NAND's write-protect pin (WP#) is held low, but for each erase or program.
 - `prime` talks to it with nusb. Both sides share `tool/protocol`.
+
+**The helper Linux is gone since step 3.** It was zephray's prinux, which `prime`
+downloaded, and `backup`, `restore` and `install` drove `nanddump`,
+`flash_erase` and `nandwrite` through uuu scripts. Two extra pieces were needed
+around it: a patched U-Boot, which scrubbed blocks 0-3 (the boot ROM's FCB)
+before they could be restored, and `tool/mem32`, which cleared the boot-mode
+override before Linux restarted. `cace871` is the last commit with all of it.
+"The Linux way" below means that version. README.md, "When `prime` can't go on",
+says how to use it in an emergency.
 
 **Step 1 is done: `prime backup --rust` works on the G2.** On 2026-12-18:
 - It read the whole NAND in 3 min 15 s (2.8 MB/s). The Linux way takes about
@@ -94,7 +98,7 @@ four copies of the boot ROM's table. On the G2 (2026-12-20, 2.7) test G passed:
 each copy was erased and written again, and the whole NAND then was the same as
 before, bit for bit. Test F passed too: the HP system started from its boot
 program that the helper had put back, and then `flight` again. So all tests of
-step 2 have passed. Next, with the owner's go: step 3.
+step 2 have passed.
 - `prime` writes the copies last and one at a time, each only while the
   calculator has a good one that it can start from instead. It takes only this
   calculator's own copies, which say the same as the table that is there now
@@ -113,9 +117,13 @@ step 2 have passed. Next, with the owner's go: step 3.
     copy in block 2 or 3 was enough for `prime` to erase one of these two: now
     blocks 0 and 1 need each other;
   - with a backup whose own copies are damaged, `prime` advised the Linux way,
-    which would have written them;
+    which would have written them (now it asks for another backup);
   - after a copy that failed twice, the advice could not be followed
     (`--skip 3` was refused next to `--rewrite 3`), or said too little.
+
+**Step 3 is done on the computer (2026-12-20):** the helper is the only way now.
+Its image is the same, and so is the procedure by which `prime` writes. Only the
+last check on the calculator is left.
 
 Earlier reviews:
 - Four independent reviews (2026-12-19) found nothing that could damage the
@@ -137,7 +145,7 @@ Earlier reviews:
 - [x] Read the NAND status byte: the chip's READ STATUS after its reset. Bit 7
   is 1 only when the chip is *not* write-protected.
   - The helper shows it on its screen (NAND row, `status xx`).
-  - `prime backup --rust` prints it and writes it into the backup header as
+  - `prime backup` prints it and writes it into the backup header as
     `nand-status`, and test A (2.7) prints it.
   - `60` means WP# is wired, and the helper holds it low, as intended.
     `e0` would have meant that the pin does nothing on the G2.
@@ -146,9 +154,9 @@ Earlier reviews:
   command again. Done by test E (2.7), 2026-12-20, with
   `prime restore --rust --dry-run`, which reads the same way as a backup.
 - [ ] Try the other error paths on the calculator, each with
-  `prime backup --rust x.bin`:
+  `prime backup x.bin`:
   - Ctrl-C in the middle, then the same command again. It should reuse the
-    helper that still runs ("The Rust helper already runs ...") and finish.
+    helper that still runs ("The helper already runs ...") and finish.
   - Enter recovery mode with the tweezers. At the end, the calculator should
     land in recovery mode again, with a black screen. RESET then starts the
     program in flash. This is expected: after the tweezers, the boot mode stays
@@ -157,7 +165,7 @@ Earlier reviews:
   limit. Done within the two reviews of step 2 (2026-12-19), which went
   through the same files: the USB and NAND drivers and the command loop.
 
-## Step 2: writing through the Rust helper
+## Step 2: writing through the helper
 
 **Goal:** `prime install --rust` and `prime restore --rust`, with no helper
 Linux, no U-Boot scrub and no mem32.
@@ -166,9 +174,10 @@ Linux, no U-Boot scrub and no mem32.
 a backup, under two conditions:
 - Recovery mode is entered with the tweezers. Esc+RESET needs a working
   program of this framework in FW1, which a failed write may break.
-- The restore uses a way proven on this G2. For blocks 0-3 that is the Linux
-  one, with the U-Boot scrub (2026-12-18), and since test G (2026-12-20) the
-  Rust helper's too. Step 3 lists where only the Linux one helps.
+- The restore uses a way proven on this G2. The helper's is, for all blocks:
+  tests D, F and G (2026-12-19 and 20). A few faults of blocks 0-3 it does not
+  repair; step 3 lists them. There the Linux way helps, which was proven for
+  these blocks too (2026-12-18, with the U-Boot scrub).
 
 A backup can't repair:
 - the factory's bad-block marks of blocks that are not on record. The four
@@ -239,7 +248,7 @@ against a second one. Write only with a charged battery or with USB power.
      left in the buffer (found by the review of 2026-12-19, test
      `lazy_reads_of_marks`).
    - **`prime` keeps a deny list** (`Plan::new` in
-     `tool/src/restore/rust.rs`):
+     `tool/src/restore.rs`):
      - blocks marked in the backup (`format::linux_bad`; raw offset 2048 is
        physical byte 2048);
      - blocks in the DBBT: in any of its four copies (`nand::Tables`), the
@@ -271,7 +280,7 @@ against a second one. Write only with a charged battery or with USB power.
      4. the new data's page 0 has the signature, and its pages 1-63 are 0xFF.
    - **`prime` adds its own checks** (2d). Only `restore` writes these blocks,
      `install` never does. Before anything is written (`Plan::boot_table` in
-     `tool/src/restore/rust.rs`):
+     `tool/src/restore.rs`):
      - the backup must be this calculator's, by the chip ID;
      - the backup's copy must parse with `Fcb::parse` and say the same as the
        calculator's table, which is the first of its four copies that reads:
@@ -312,10 +321,11 @@ against a second one. Write only with a charged battery or with USB power.
      (`find_stand_in`). Without one, and if the block is not erased, it stops.
      Each copy is read back and compared in every bit before the next one is
      erased.
-   - **What it advises** when it refuses: the Linux way, but only if all four
-     copies in the backup are good and it is not another calculator's, since
-     the Linux way writes what the backup holds and checks nothing. Otherwise
-     another backup. `--skip` always helps with the other blocks.
+   - **What it advises** when it refuses: README.md, "When `prime` can't go on",
+     whose last resort is the Linux way. But only if all four copies in the
+     backup are good and it is not another calculator's, since the Linux way
+     writes what the backup holds and checks nothing. Otherwise another backup.
+     `--skip` always helps with the other blocks.
 6. **Grown bad blocks and wear.**
    - **A failed erase or program** (bit 0 = 1 with bit 6 = 1) means the block
      went bad.
@@ -346,7 +356,7 @@ against a second one. Write only with a charged battery or with USB power.
        are programmed in order, once HP adds a page.
      - It would also use up one of the 4 allowed partial programs of each such
        page.
-     - The Linux way (`nandwrite`) programs 0xFF pages too.
+     - The Linux way (`nandwrite`) programmed 0xFF pages too.
    - **Order and count:** the other pages are programmed in increasing order,
      each at most once per erase.
    - **After a failure,** a page is never programmed again without erasing the
@@ -478,8 +488,8 @@ against a second one. Write only with a charged battery or with USB power.
       - `Info::unfinished` tells `prime` how many there are. `prime` says so
         when a command starts, and asks again before it would advise RESET
         (`RustHelper::leave`).
-      - The steps to recovery mode begin with RESET. With `--rust`, `prime`
-        prints them only when no calculator shows up on USB.
+      - The steps to recovery mode begin with RESET. `prime` prints them only
+        when no calculator shows up on USB.
 14. **Power:** write only with a charged battery or with USB power.
 
 **F. The helper image**
@@ -519,10 +529,9 @@ against a second one. Write only with a charged battery or with USB power.
     - **`prime` matches its sources when it writes.** `build.rs` hands `prime`
       the hash of everything it is built from (the helper's sources, its
       own, how it is built and installed, the image and its record). Before
-      test B, `install --rust` and `restore --rust`
-      (`rust_helper::check_build`), `prime` computes it again in the
-      repository it was built from,
-      and checks the record: it refuses, before anything happens on the
+      test B, `install` and `restore` (`rust_helper::check_build`), `prime`
+      computes it again in the repository it was built from, and checks the
+      record: it refuses, before anything happens on the
       calculator, if the sources changed since it was built (then
       `sh tool/install.sh`), or the image does not match them (then
       `sh helper/build.sh` first). It also refuses unless `tool/install.sh`
@@ -658,23 +667,21 @@ Each milestone ends with its tests on the calculator (2.7).
 
 ### 2.6 The computer's side (`tool/src`)
 
-- **`install`** reads and checks the same things in both ways (`plan` in
-  `install.rs`, over the trait `Flash`): the boot table, the DBBT (a block
-  that any of its four copies names is bad: `nand::Tables`), HP's spare
-  boot program, and what is there now. Linux's own list of bad blocks, from
-  its messages, is replaced by the mark check (`format::linux_bad`), which
-  finds the same 8 blocks on this G2, plus the DBBT.
-- **`restore`** has the Rust helper's way in a file of its own,
-  `restore/rust.rs`. It compares the geometry and the chip ID with the
-  backup like the Linux way (`compare_calculators`).
-- **New options of `restore`,** only with `--rust`: `--skip BLOCKS` (rule 6),
-  and `--only BLOCKS`, to write back only some blocks (for example HP's
-  start, blocks 12-13). `--skip` wins over the other two, so that a command
-  with `--rewrite 3` can be run again with `--skip 3` after block 3 failed.
-  With `--only`, blocks 0-7 are still read and compared, for the boot ROM's
-  tables, but written only if they are in the list. The same goes for all
-  blocks of the boot program's place, if one of them is chosen.
-- **Which program starts after the restore** (`Starts` in `restore/rust.rs`):
+- **`install`** reads and checks (`plan` in `install.rs`): the boot table, the
+  DBBT (a block that any of its four copies names is bad: `nand::Tables`),
+  HP's spare boot program, and what is there now. A block is bad by its marks
+  (`format::linux_bad`) or by the DBBT. On this G2 the marks name the same 8
+  blocks as the Linux way did.
+- **`restore`** compares the geometry and the chip ID with the backup first
+  (`compare_calculators`).
+- **Options of `restore`:** `--skip BLOCKS` (rule 6), and `--only BLOCKS`, to
+  write back only some blocks (for example HP's start, blocks 12-13). `--skip`
+  wins over the other two, so that a command with `--rewrite 3` can be run
+  again with `--skip 3` after block 3 failed. With `--only`, blocks 0-7 are
+  still read and compared, for the boot ROM's tables, but written only if they
+  are in the list. The same goes for all blocks of the boot program's place, if
+  one of them is chosen.
+- **Which program starts after the restore** (`Starts` in `restore.rs`):
   the backup's, if it holds one, and the tables and all blocks that this one
   needs by its header (`Fcb::program_blocks`) are as in the backup then; or
   the one that is there now, if nothing that it needs changes. Otherwise maybe
@@ -692,7 +699,7 @@ Each milestone ends with its tests on the calculator (2.7).
   blocks 0-3. The computer reads each block back and compares it in every bit.
   Before sending, each page is turned from Linux's raw view into chip order
   (`nand::LINUX.physical_from_raw`).
-- **No U-Boot.** Blocks 0-3 are written with the FCB flag (rule 5).
+- **Blocks 0-3** are written with the FCB flag (rule 5).
 - **`Restart` only after every block is checked** (rule 13). The helper clears
   the boot override itself (`system::restart_into_flash`).
 
@@ -723,9 +730,9 @@ while FW1 holds a framework program.
    for bit, then every byte read 0xFF. `prime compare before.bin after.bin`
    found the whole NAND the same as before the test, bit for bit.
    - **After each change of the helper's image, do this test again,** before
-     any of the tests below: the same command, then `prime restore --rust
-     before.bin --dry-run`, which must end with "Nothing to write." (the
-     helper still runs, and keeps running). That compares the whole NAND
+     any of the tests below: the same command, then `prime restore before.bin
+     --dry-run`, which must end with "Nothing to write." (the helper still
+     runs, and keeps running). That compares the whole NAND
      with `before.bin`, like a backup and `prime compare`. The test's block
      is empty, so nothing is lost if the new image is wrong.
      - The image of milestone 2c (protocol 5, build `89e0b8abfe5aec4b`),
@@ -769,15 +776,15 @@ while FW1 holds a framework program.
    - **The sequence:** erase, program, read back, erase again, then check that
      it reads all 0xFF. While the block is erased or programmed, its NAND
      status reads 0xe0 (WP# high, no failure), unlike test A's 0x60.
-   - **Then:** `prime backup --rust after.bin` and `prime compare before.bin
+   - **Then:** `prime backup after.bin` and `prime compare before.bin
      after.bin`, which must find them the same bit for bit.
    - **If the test stops before the last erase,** do what the error says.
      Where it says to run the same command (after RESET and recovery mode, if
      it says so), that command erases the block, or finishes the test. After
      "Stop the tests here", run nothing more on the calculator: keep the
      output and a photo of the screen, and decide from them. If the block
-     may still hold the pattern then, a Linux-way restore of `before.bin`
-     erases it later.
+     may still hold the pattern then, the Linux way can erase it later
+     (README.md, "When `prime` can't go on").
    - **Every error says where the block stands and what to do next,** and
      only that (no general advice after it): nothing was written; the block
      may hold the pattern, so run the same command, unless it says to stop;
@@ -796,8 +803,8 @@ while FW1 holds a framework program.
      - A NAND that the helper could not set up, or another chip or layout
        than test A found (`NandRefused`), stops the tests too, without
        RESET: the calculator's screen shows what the helper found, so take a
-       photo of it. (For `backup --rust` and test A, `prime` then says to
-       press RESET.)
+       photo of it. (For `backup` and test A, `prime` then says to press
+       RESET.)
      - Each line of an error fits a terminal of 80 columns.
      - Before the write, errors of the connection say "Nothing was written
        in this run" and to run the same command again (recovery mode first
@@ -898,61 +905,78 @@ while FW1 holds a framework program.
    - **If `prime` says that a block failed twice,** do not go on to the next
      one. Keep the output, and take a photo of the calculator's screen. The
      calculator can start from another copy, so press RESET, although its
-     screen says not to: `flight` must start. The block can be put back the
-     Linux way later: `prime restore before.bin --rewrite 3` (or the block's
-     number). That way is proven for blocks 0-3 on this G2 (2026-12-18).
+     screen says not to: `flight` must start. The block can be put back later
+     with the older `prime` (README.md, "When `prime` can't go on"): `restore
+     before.bin --rewrite 3` (or the block's number). That way is proven for
+     blocks 0-3 on this G2 (2026-12-18).
    - **If `flight` does not start** after one of them, do not go on either.
      Press RESET once, since after the tweezers the calculator starts only
      then. If that does not help, get to recovery mode with the tweezers, and
      put the block back the Linux way.
 
-## Step 3: the Rust helper by default, the Linux way removed
+## Step 3: the Linux way removed
 
-- [ ] **Remove the Linux way only after all of these:**
-  - tests A-G have passed bit for bit, including the interrupted write (E) and
-    HP's boot program (F): they have, 2026-12-20;
-  - a known-good helper image (version and SHA-256) is pinned, which `prime`
-    can still start as the writer to recover with.
+Done on the computer on 2026-12-20, with the owner's go. Only the last check on
+the calculator is left.
 
-  Until then, keep `--linux` working and tested, with the U-Boot scrub and
-  mem32.
-- [ ] **Decide what to do where only the Linux way helps today** (rule 5). All
-  of it is rare, and the tweezers still lead to recovery mode:
+- [x] **The conditions for it were met:**
+  - tests A-G passed bit for bit, including the interrupted write (E) and HP's
+    boot program (F);
+  - a known-good helper image is on record: protocol 5, build
+    `89e0b8abfe5aec4b`, SHA-256 `4cd6a078e09574889ddbae87771a87031cd91489f8ae4ca7d332f40331ec0182`
+    (`helper/prime-helper.imx.sources`). It is the image that passed tests B to
+    G, and it is still the one in `prime`. So test B need not be run again.
+- [x] **The procedure of writing did not change:** the rules of 2.1, the order of
+  the blocks, and what is checked before and after. Only texts did, and how the
+  options get there.
+- [x] **Removed:** the prinux download, the U-Boot scrub, uuu's device scripts,
+  `tool/mem32/`, `tool/src/helper.rs` and `session.rs`, with their tests.
+  `restore/rust.rs` became `restore.rs`. uuu stays only to start programs.
+- [x] **The rare repairs were given up** (rule 5). In these cases only the Linux
+  way helps, and `prime` refuses:
   - **The calculator's own table is no guide.** If none of its four copies can
-    be read, `prime restore --rust` writes nothing at all. If the table says
-    something else than the backup's, because another tool changed it, it does
-    not write blocks 0-3.
+    be read, `prime restore` writes nothing at all. If the table says something
+    else than the backup's, because another tool changed it, it does not write
+    blocks 0-3.
   - **A copy half written when the power failed,** or left spoiled by a write
     that failed, can be neither a table nor erased. The helper does not write
-    over it then. The calculator still starts from another copy. The helper
-    could take such a block if its pages 1-63 are erased and page 1 has no
-    mark: no block that the factory marked bad looks like that. That needs a
-    new helper image, and test B once more.
+    over it then. The calculator still starts from another copy.
   - **Blocks 0 and 1 are both damaged,** but not erased: each needs the other
     one, so neither is written, also if blocks 2 and 3 are good. A few flipped
-    bits are enough for that, with which the calculator still starts. `prime`
-    could correct them like the boot ROM does, and take such a copy for good.
-- [ ] `backup`, `install` and `restore` use the Rust helper by default. Keep
-  `--linux` for a while as a fallback.
-- [ ] Move what the Rust way also uses out of `tool/src/helper.rs` and
-  `tool/src/session.rs` first: `work_dir()`, `RECOVERY_STEPS`, `IF_STUCK`,
-  `report_restart` and `report_restart_into`, with their Rust-helper messages.
-- [ ] Then remove:
-  - the prinux download and cache;
-  - the U-Boot scrub: `scrub_uboot` and `patch_env` in `helper.rs`,
-    `start_scrubbing` in `session.rs`, and its part of `restore.rs`;
-  - uuu's device scripts in `tool/src/uuu.rs` (dump, write, check, restart);
-  - `tool/mem32/`;
-  - `tool/src/session.rs`;
-  - the Linux-only unit tests in `uuu.rs`, `helper.rs` and `format.rs`;
-  - the README sections about the Linux way, and the README "Status"
-    sentences about the uuu stand-in. The stand-in itself was never in the
-    repository.
-- [ ] uuu stays only to start programs over SDP, and it needs sudo on macOS.
-  That changes only with "No uuu and no sudo" below.
+    bits are enough for that, with which the calculator still starts.
+
+  The tweezers still lead to recovery mode in all of them. README.md, "When
+  `prime` can't go on", leads to the Linux way: the older `prime` of `cace871`,
+  built in a second folder with `git worktree`. On 2026-12-20 it was built like
+  that, and its own tests against a stand-in for uuu and the NAND passed. "Later"
+  says how the helper could learn these repairs.
+- [ ] **The last check on the calculator,** by the owner. It writes block 12
+  only, as tests C and D did. Battery charged, or USB power (rule 14).
+  1. `sh tool/install.sh`, then `prime version`: "It may write with it".
+  2. Recovery mode, `prime backup last.bin`, then
+     `prime compare before.bin last.bin`: "Verdict: the same NAND contents, bit
+     for bit."
+  3. Recovery mode, `prime install hello`: 1 block written, block 12, read back
+     the same, bit for bit. hello must start.
+  4. Recovery mode, `prime restore before.bin`: before it asks, it must name
+     block 12 as the only one to write. Then 1 block written, as in the backup,
+     bit for bit. `flight` must start.
+
+  If anything looks different, stop there: keep the output and a photo of the
+  calculator's screen, and decide from them.
 
 ## Later, in any order
 
+- **The rare repairs of blocks 0-3** (step 3). Both need the owner's go, since
+  they write in a new way:
+  - The helper could write over a copy that is half written, if its pages 1-63
+    are erased and page 1 has no mark: no block that the factory marked bad
+    looks like that. That needs a new helper image, and test B once more.
+  - `prime` could correct a copy with a few flipped bits like the boot ROM does,
+    and take it for good. That needs no new image.
+- **With the next change of the helper's image:** a comment in `src/system.rs`
+  (line 47) still speaks of "the helper Linux of `prime`". The file is one of the
+  helper's sources, so that even a comment asks for a new image and test B.
 - **Speed.** Today it is 2.8 MB/s, about 48 ms per block. USB high speed
   allows more than ten times that. Measure first: show the times per block
   (NAND, CRC, USB) on the helper's screen. The likely causes, biggest first:
@@ -992,7 +1016,7 @@ while FW1 holds a framework program.
     helper.
   - Consider a longer wait the first time.
 
-## Other open items (not about the Rust helper)
+## Other open items (not about the helper)
 
 - **Examples.** `hello` is confirmed on the calculator: install, Shift+On to
   turn off, On to turn on.
@@ -1012,8 +1036,8 @@ while FW1 holds a framework program.
 |---|---|
 | The helper | `helper/src/main.rs`, `usb.rs` and `usb/`, `nand/`, `screen.rs` |
 | Shared protocol | `tool/protocol/src/lib.rs` (the messages), `device.rs` (the helper's command loop), `fake.rs` (the fake NAND for the tests) |
-| Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `backup.rs`, `compare.rs`, `rust_write.rs` (writing, for `install` and `restore`), `restore/rust.rs`, `install.rs` (both ways), `write_test.rs` (tests A and B) |
-| The Linux way (to replace) | `tool/src/session.rs`, `helper.rs`, `uuu.rs`, `restore.rs`, its part of `install.rs`, `tool/mem32/` |
+| Computer side | `tool/src/rust_helper.rs`, `usb.rs`, `uuu.rs` (starts the helper), `backup.rs`, `compare.rs`, `rust_write.rs` (writing, for `install` and `restore`), `restore.rs`, `install.rs`, `write_test.rs` (tests A and B) |
+| The Linux way | Only in the history, up to `cace871` |
 | Formats | `tool/src/nand.rs` (page layouts, the Linux raw view, FCB, DBBT; a small model NAND for the tests), `format.rs` (the backup file, `compare_block`, `linux_bad`) |
 | Building the helper | `sh helper/build.sh`, then `sh tool/install.sh` (`prime` embeds the image; `tool/build.rs` checks it against `helper/prime-helper.imx.sources`, which holds the hash of `helper/sources.sh` and the image's own; the helper reports the hash's start as its build ID; `tool/src/tree.rs` computes the hashes for `build.rs` and for `prime`, which checks before it writes that `tool/install.sh` built it from the sources as they are; `prime version` tells the same) |
 | Tests | `cd tool && cargo test --workspace` (prime, protocol, helper-tests) |

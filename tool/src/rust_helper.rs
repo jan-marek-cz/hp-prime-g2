@@ -1,17 +1,15 @@
-//! The Rust helper: `prime`'s own program for the calculator (`../helper`),
-//! in place of the helper Linux, for `prime backup --rust`, `prime install
-//! --rust` and `prime restore --rust` (steps 1 and 2 of `PLAN.md`). The
-//! last two write through `rust_write.rs`.
+//! The helper: `prime`'s own program for the calculator (`../helper`), for
+//! `prime backup`, `prime restore`, `prime install` and `prime write-test`.
+//! Restore and install write through `rust_write.rs`.
 //!
 //! `prime` starts it from RAM through recovery mode, the way `prime flash`
 //! starts a program. It then shows up on USB as a device of its own and
 //! answers the commands of `prime_protocol`: which NAND it found, and the
 //! NAND's blocks, raw (data and spare bytes in the order they are on the chip,
 //! no ECC), each with a CRC-32. For a backup every page is turned into
-//! Linux's raw view (`nand::LINUX`), so that it holds the same bytes as one
-//! made with the helper Linux. Erasing and writing need an unlock right
-//! before each command, and the helper answers each block with a
-//! [`BlockResult`].
+//! Linux's raw view (`nand::LINUX`), as backup files hold it (`format.rs`).
+//! Erasing and writing need an unlock right before each command, and the
+//! helper answers each block with a [`BlockResult`].
 
 use std::borrow::Cow;
 use std::env;
@@ -30,16 +28,14 @@ use prime_protocol::{
 use crate::Result;
 use crate::flash;
 use crate::format::{Geometry, consecutive};
-use crate::helper::work_dir;
 use crate::nand::LINUX;
-use crate::session::{RECOVERY_STEPS, report_restart_into};
 use crate::tree;
 use crate::usb::{self, UsbLink};
-use crate::util::{plural, times, wrapped};
-use crate::uuu::{self, Mode};
+use crate::util::{plural, times, work_dir, wrapped};
+use crate::uuu;
 
 /// The helper's boot image, built by `helper/build.sh` and kept with the
-/// sources, like `mem32`.
+/// sources.
 pub const IMAGE: &[u8] = include_bytes!("../../helper/prime-helper.imx");
 const IMAGE_NAME: &str = "prime-helper.imx";
 
@@ -56,6 +52,9 @@ const LOOK_AGAIN: Duration = Duration::from_millis(300);
 /// From `uuu SDP: boot` until the helper is on USB. It sets up the screen
 /// and the NAND first, about a second.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to look for recovery mode at the end of a command. It shows up on
+/// USB a few seconds after a restart.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 /// For the answer to a command. The helper answers right away.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// For each block: the helper reads its 64 pages, then sends them.
@@ -239,8 +238,8 @@ impl<T: Transport> RustHelper<T> {
         (uid != 0).then(|| format!("{uid:016X}"))
     }
 
-    /// Notes for the backup header, in place of the helper Linux's kernel
-    /// lines.
+    /// Notes for the backup header: what made the backup, and what it found
+    /// of the NAND.
     pub fn notes(&self) -> Vec<(String, String)> {
         vec![
             (
@@ -255,15 +254,15 @@ impl<T: Transport> RustHelper<T> {
     /// The NAND's status byte after its reset (READ STATUS), in words. Bit 7
     /// is 1 only when the chip is not write-protected. The helper holds the
     /// chip's WP# pin low, so a 0 there shows that the pin reaches the chip;
-    /// writing (step 2) relies on that.
+    /// writing relies on that.
     pub fn nand_status(&self) -> String {
         status_words(self.info.nand_status)
     }
 
     /// Read `count` blocks from block `first` on. `each` gets every block in
-    /// Linux's raw view, as `nanddump --noecc --oob` gives it, in order. Each
-    /// block is checked: its number, the helper's status for its pages, and
-    /// the CRC-32 of its raw pages.
+    /// Linux's raw view, as backup files hold it, in order. Each block is
+    /// checked: its number, the helper's status for its pages, and the CRC-32
+    /// of its raw pages.
     pub fn read_blocks(
         &mut self,
         first: u32,
@@ -614,8 +613,8 @@ impl<T: Transport> RustHelper<T> {
                 "The helper did not restart the calculator, but {complete}. It refuses to restart \
                  because an earlier command did not finish all its blocks: the flash may hold a \
                  half-written program.\n\
-                 If a `prime restore --rust` or `prime install --rust` was interrupted, run it \
-                 again now: the helper still runs. Otherwise press RESET on the calculator's back."
+                 If a `prime restore` or `prime install` was interrupted, run it again now: the \
+                 helper still runs. Otherwise press RESET on the calculator's back."
             )
         } else {
             let next = self.leave();
@@ -658,6 +657,35 @@ in the flash may not start. Run that command again first.";
 const LOOK_AT_SCREEN: &str = "\
 If the calculator's screen says that blocks are left to write, run the command that stopped half \
 way again. Otherwise press RESET on its back: it then starts the program in its flash.";
+
+/// After a restart was sent: say what the calculator does now. `program`
+/// starts from the flash. Looks for recovery mode, which shows up on USB
+/// within a few seconds if it comes, then for a helper that still runs. On a
+/// real G2 recovery mode doesn't come: the helper clears the way to it that
+/// Esc at the start takes, so the program in the flash starts; after the
+/// tweezers the screen stays black until RESET.
+fn report_restart_into(program: &str) {
+    if uuu::wait_for_recovery_mode(REPORT_TIMEOUT) {
+        println!(
+            "\nThe calculator restarted into recovery mode. Press RESET on its back for\n\
+             {program}, or start a program with `prime flash`."
+        );
+    } else if usb::present() {
+        println!("\n{DID_NOT_RESTART}");
+    } else {
+        println!(
+            "\nThe calculator restarted: {program} should start by itself. If the\n\
+             screen stays black, press RESET on its back. The next `prime` command\n\
+             needs recovery mode again (README.md, step 2)."
+        );
+    }
+}
+
+/// The helper said that it restarts, and is still on USB.
+const DID_NOT_RESTART: &str = "\
+The calculator did not restart: the helper still runs on it, and the next
+command uses it as it is. Press RESET on its back: the calculator then starts
+the program in its flash.";
 
 /// For the start of a command, when an earlier one left `blocks` to write.
 fn unfinished_note(blocks: u32) -> String {
@@ -853,21 +881,19 @@ fn other_build(build: &[u8; 8], expected: &[u8; 8], origin: &Origin) -> Advice {
 }
 
 /// The Prime G2's NAND, by the first four bytes of its ID: the Hynix
-/// H27U4G8F2DTR that the helper Linux found. (The fifth byte is left out: it
-/// is not certain.)
+/// H27U4G8F2DTR. (The fifth byte is left out: it is not certain.)
 const PRIME_G2_NAND: [u8; 4] = [0xad, 0xdc, 0x90, 0x95];
 
 /// The NAND's layout from what the helper found, if `prime` can make a
 /// backup of this NAND.
 ///
-/// Only of the Prime G2's own chip. `nand::LINUX`, the order in which the
-/// helper Linux gives the bytes of a raw page, holds for it alone: Linux
-/// picks that order (its ECC layout) by the chip's ECC requirement (NXP's
-/// Linux 4.14, `common_nfc_set_geometry`). Another chip would get another
-/// one, and a backup made here would not hold the bytes that the helper
-/// Linux reads and writes, with nothing to show it. The layout has to be the
-/// one the chip's ID gives, the number of blocks too: that is the size of
-/// the backup.
+/// Only of the Prime G2's own chip. `nand::LINUX`, the order in which backup
+/// files hold the bytes of a raw page, holds for it alone: Linux picks that
+/// order (its ECC layout) by the chip's ECC requirement (NXP's Linux 4.14,
+/// `common_nfc_set_geometry`). For another chip it would be another one, and
+/// a backup made here would not be in the format it claims, with nothing to
+/// show it. The layout has to be the one the chip's ID gives, the number of
+/// blocks too: that is the size of the backup.
 fn geometry(info: &Info) -> Result<Geometry> {
     let id = spaced_hex(&info.nand_id);
     if info.nand_error != 0 {
@@ -882,10 +908,8 @@ fn geometry(info: &Info) -> Result<Geometry> {
     if info.nand_id[..4] != PRIME_G2_NAND {
         return Err(NandRefused(format!(
             "the calculator's NAND answers {id}, not ad dc 90 95\n\
-             like the Prime G2's Hynix H27U4G8F2DTR. prime knows in which order the\n\
-             helper Linux gives the bytes of a raw page only for that chip, so with this\n\
-             one the Rust helper could read and write other bytes than the helper Linux.\n\
-             For a backup, use `prime backup` without --rust. Nothing was read or written."
+             like the Prime G2's Hynix H27U4G8F2DTR. prime knows only that chip: the\n\
+             order of the bytes in a backup depends on it. Nothing was read or written."
         ))
         .into());
     }
@@ -1039,9 +1063,8 @@ fn check_build_at(prime: &Build) -> Result<()> {
 /// What runs on the calculator, as far as USB shows it.
 #[derive(Debug, PartialEq, Eq)]
 enum OnUsb<D> {
-    /// The Rust helper, since an earlier command.
-    RustHelper(D),
-    HelperLinux,
+    /// The helper, since an earlier command.
+    Helper(D),
     /// The boot ROM, in recovery mode.
     Recovery,
     Nothing,
@@ -1053,20 +1076,16 @@ enum OnUsb<D> {
 /// would never see it.
 fn look<D>(
     helper: impl Fn() -> Result<Option<D>>,
-    modes: impl Fn() -> Vec<Mode>,
+    recovery: impl Fn() -> bool,
     timeout: Duration,
 ) -> Result<OnUsb<D>> {
     let start = Instant::now();
     let mut said = false;
     loop {
         if let Some(device) = helper()? {
-            return Ok(OnUsb::RustHelper(device));
+            return Ok(OnUsb::Helper(device));
         }
-        let modes = modes();
-        if modes.contains(&Mode::Helper) {
-            return Ok(OnUsb::HelperLinux);
-        }
-        if modes.contains(&Mode::Recovery) {
+        if recovery() {
             return Ok(OnUsb::Recovery);
         }
         if start.elapsed() >= timeout {
@@ -1084,16 +1103,15 @@ fn look<D>(
 /// that already runs there, and ask it what it found. Says what to do on the
 /// calculator, if anything.
 pub fn start() -> Result<RustHelper<UsbLink>> {
-    let (device, origin) = match look(usb::find, uuu::connected, LOOK_TIMEOUT)? {
-        OnUsb::RustHelper(device) => {
-            println!("\nThe Rust helper already runs on the calculator, using it ...");
+    let (device, origin) = match look(usb::find, uuu::recovery_mode, LOOK_TIMEOUT)? {
+        OnUsb::Helper(device) => {
+            println!("\nThe helper already runs on the calculator, using it ...");
             let origin = match custom_image() {
                 Some(path) => Origin::Custom(Path::new(&path).display().to_string()),
                 None => Origin::Running,
             };
             (device, origin)
         }
-        OnUsb::HelperLinux => return Err(helper_linux_runs()),
         OnUsb::Recovery => boot()?,
         OnUsb::Nothing => {
             println!("\n{NOT_THERE}");
@@ -1136,7 +1154,7 @@ fn boot() -> Result<(DeviceInfo, Origin)> {
         println!("\n{note}");
     }
     println!(
-        "\nStarting the Rust helper on the calculator ({from}) ...\n{}{IF_STUCK}",
+        "\nStarting the helper on the calculator ({from}) ...\n{}{IF_STUCK}",
         uuu::sudo_note()
     );
     uuu::run(&dir, &["SDP:", "boot", "-f", IMAGE_NAME])?;
@@ -1168,17 +1186,6 @@ fn not_on_usb() -> String {
     )
 }
 
-/// The helper Linux answers where the Rust helper should: what to do, all
-/// of it (`main` adds nothing).
-fn helper_linux_runs() -> Box<dyn std::error::Error> {
-    Advice(HELPER_LINUX_RUNS.to_owned()).into()
-}
-
-const HELPER_LINUX_RUNS: &str = "\
-the helper Linux runs on the calculator, not the Rust helper. Nothing was
-read or written. Press RESET on its back, put it into recovery mode again
-(with the tweezers, if Esc does not work), and run the same command.";
-
 /// What to do after a [`NandRefused`], but in test B (`main` adds it).
 pub const AFTER_NAND_REFUSED: &str =
     "Press RESET on the calculator's back: it then starts the program in its flash.";
@@ -1188,24 +1195,28 @@ pub const AFTER_NAND_REFUSED: &str =
 fn nothing_yet() -> String {
     format!(
         "No calculator shows up on USB yet, waiting for one.\n\
-         If the Rust helper still runs on it (its screen says so), don't press RESET:\n\
-         check the USB cable. Otherwise:\n{}",
-        RECOVERY_STEPS.trim_end()
+         If the helper still runs on it (its screen says so), don't press RESET:\n\
+         check the USB cable. Otherwise:\n{RECOVERY_STEPS}"
     )
 }
+
+const RECOVERY_STEPS: &str = "\
+The calculator has to be in recovery mode (black screen):
+  - press RESET with the tweezers on the pads, see README.md, or
+  - with a program from `prime install` in the flash: hold Esc, press RESET,
+    and keep holding Esc for 2 seconds.";
 
 /// Nothing on USB for [`LOOK_TIMEOUT`]: from here on, uuu waits.
 const NOT_THERE: &str = "\
 Still no calculator on USB. From now on uuu waits for one in recovery mode.
-If the Rust helper still runs on the calculator (its screen says so), don't
-press RESET: press Ctrl-C here, check the USB cable, and run the same command
-again.";
+If the helper still runs on the calculator (its screen says so), don't press
+RESET: press Ctrl-C here, check the USB cable, and run the same command again.";
 
-/// Before uuu runs, like `session::IF_STUCK`.
+/// Before uuu runs.
 const IF_STUCK: &str = "\
 If uuu waits for the calculator, check the USB cable and recovery mode.
-The Rust helper needs no sudo itself; on Linux it needs a udev rule
-(README.md, \"Backup with the Rust helper\").";
+The helper itself needs no sudo; on Linux it needs a udev rule (README.md,
+\"The helper\").";
 
 /// The helper refused to unlock: it writes nothing more until it starts
 /// again.
@@ -1227,8 +1238,8 @@ mode first.";
 
 /// After an error of a command that writes nothing: what to do next.
 pub const AFTER_ERROR: &str = "\
-If the Rust helper still runs on the calculator (its screen says so), the
-same command uses it again. Or press RESET on its back: the calculator then
+If the helper still runs on the calculator (its screen says so), the same
+command uses it again. Or press RESET on its back: the calculator then
 starts the program in its flash. But if the screen says that blocks are left
 to write, first run the command again that stopped half way.";
 
@@ -1641,15 +1652,18 @@ mod tests {
     #[test]
     fn looking() {
         use std::cell::Cell;
-        let (none, some) = (vec![], Duration::from_secs(60));
-        let look = |helper: Option<u32>, modes: &[Mode], timeout| {
-            look(|| Ok(helper), || modes.to_vec(), timeout).unwrap()
+        let some = Duration::from_secs(60);
+        let look = |helper: Option<u32>, recovery, timeout| {
+            look(|| Ok(helper), || recovery, timeout).unwrap()
         };
-        assert_eq!(look(Some(7), &none, some), OnUsb::RustHelper(7));
-        assert_eq!(look(Some(7), &[Mode::Recovery], some), OnUsb::RustHelper(7));
-        assert_eq!(look(None, &[Mode::Helper], some), OnUsb::HelperLinux);
-        assert_eq!(look(None, &[Mode::Recovery], some), OnUsb::Recovery);
-        assert_eq!(look(None, &none, Duration::ZERO), OnUsb::Nothing);
+        assert_eq!(look(Some(7), false, some), OnUsb::Helper(7));
+        assert_eq!(look(Some(7), true, some), OnUsb::Helper(7));
+        assert_eq!(look(None, true, some), OnUsb::Recovery);
+        assert_eq!(look(None, false, Duration::ZERO), OnUsb::Nothing);
+        // What the system says of a device that it can't look at.
+        let fails = || Err::<Option<u32>, _>("no access".into());
+        let e = super::look(fails, || true, some).unwrap_err();
+        assert_eq!(e.to_string(), "no access");
 
         // The third time it is there.
         let looks = Cell::new(0);
@@ -1658,13 +1672,14 @@ mod tests {
             looks.get() == 3
         };
         let helper = || Ok(third().then_some(7));
-        let found = super::look(helper, Vec::new, some).unwrap();
-        assert_eq!((found, looks.get()), (OnUsb::RustHelper(7), 3));
+        let found = super::look(helper, || false, some).unwrap();
+        assert_eq!((found, looks.get()), (OnUsb::Helper(7), 3));
         looks.set(0);
-        let modes = || Vec::from_iter(third().then_some(Mode::Recovery));
-        let found = super::look(|| Ok(None::<u32>), modes, some).unwrap();
+        let found = super::look(|| Ok(None::<u32>), third, some).unwrap();
         assert_eq!((found, looks.get()), (OnUsb::Recovery, 3));
-        narrow(NOT_THERE);
+        for text in [NOT_THERE, IF_STUCK, AFTER_ERROR, DID_NOT_RESTART] {
+            narrow(text);
+        }
 
         // RESET only where no helper runs: it may have blocks to write.
         let text = nothing_yet();
@@ -1688,9 +1703,9 @@ mod tests {
             say(&Unfinished, "the copy is complete"),
             "The helper did not restart the calculator, but the copy is complete. It refuses to \
              restart because an earlier command did not finish all its blocks: the flash may hold \
-             a half-written program. If a `prime restore --rust` or `prime install --rust` was \
-             interrupted, run it again now: the helper still runs. Otherwise press RESET on the \
-             calculator's back."
+             a half-written program. If a `prime restore` or `prime install` was interrupted, \
+             run it again now: the helper still runs. Otherwise press RESET on the calculator's \
+             back."
         );
         let e: Box<dyn std::error::Error> = "no answer".into();
         assert_eq!(
@@ -2099,8 +2114,8 @@ mod tests {
         );
     }
 
-    /// Only the Prime G2's own chip: for another one, the helper Linux would
-    /// put the bytes of a raw page in another order.
+    /// Only the Prime G2's own chip: for another one, Linux's raw view, which
+    /// backup files hold, has the bytes of a page in another order.
     #[test]
     fn other_nands() {
         // Micron's chip of the same size and layout asks for 4-bit ECC, so
@@ -2118,7 +2133,7 @@ mod tests {
             e.contains("answers 2c dc 90 95 56 00 00 00, not ad dc 90 95"),
             "{e}"
         );
-        assert!(e.contains("without --rust"), "{e}");
+        assert!(e.contains("prime knows only that chip"), "{e}");
 
         let unknown = Info {
             nand_id: [0xec, 0xd3, 0x51, 0x95, 0, 0, 0, 0],
@@ -2164,7 +2179,7 @@ mod tests {
         assert!(text.ends_with("Nothing was read or written."), "{text}");
         assert!(!text.contains("RESET"), "{text}");
         narrow_error(&text);
-        for command in ["backup --rust", "write-test 1-3 --check-only"] {
+        for command in ["backup", "write-test 1-3 --check-only"] {
             let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
             let printed = crate::error_text(&args, e.as_ref());
             assert_eq!(printed, format!("\nError: {text}\n{AFTER_NAND_REFUSED}\n"));
@@ -2336,11 +2351,7 @@ mod tests {
     #[test]
     fn not_on_usb_texts() {
         let e: Box<dyn std::error::Error> = not_on_usb().into();
-        for command in [
-            "backup --rust",
-            "write-test 0-3 --check-only",
-            "write-test 2400",
-        ] {
+        for command in ["backup", "write-test 0-3 --check-only", "write-test 2400"] {
             let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
             let text = crate::error_text(&args, e.as_ref());
             assert!(!text.contains("HP firmware"), "{command}: {text}");
@@ -2356,23 +2367,6 @@ mod tests {
     #[test]
     fn build_hashed_alike() {
         assert_eq!(tree::build(repo()), env!("PRIME_BUILD"));
-    }
-
-    /// The helper Linux runs where the Rust helper should: one way on, the
-    /// same for every command of the Rust helper.
-    #[test]
-    fn helper_linux_texts() {
-        let e = helper_linux_runs();
-        for command in [
-            "backup --rust",
-            "write-test 0-3 --check-only",
-            "write-test 2400",
-        ] {
-            let args: Vec<String> = command.split(' ').map(str::to_owned).collect();
-            let text = crate::error_text(&args, e.as_ref());
-            assert_eq!(text, format!("\nError: {HELPER_LINUX_RUNS}\n"), "{command}");
-            narrow_error(&text);
-        }
     }
 
     /// The record's hash, only while the record is about the image as it

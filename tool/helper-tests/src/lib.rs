@@ -1,4 +1,4 @@
-//! The Rust helper (`../../helper`) only builds for the calculator, so the
+//! The helper (`../../helper`) only builds for the calculator, so the
 //! parts of it that need no hardware are built here, for the computer, and
 //! their tests run with `cargo test --workspace` in `tool`.
 

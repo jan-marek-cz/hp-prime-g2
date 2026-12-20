@@ -1,11 +1,11 @@
-//! The USB connection to the Rust helper, with nusb: plain blocking calls, no
+//! The USB connection to the helper, with nusb: plain blocking calls, no
 //! libusb, no async runtime.
 //!
 //! The helper is a vendor device ([`VID`]:[`PID`], named [`PRODUCT`]) with one
 //! interface: bulk OUT for commands, bulk IN for replies. No driver of the
 //! system wants such an interface, so on macOS a normal user may open it:
 //! unlike uuu, this needs no sudo. Linux needs a udev rule for it (README.md,
-//! "Backup with the Rust helper").
+//! "The helper").
 //!
 //! Every wait here has a timeout: a calculator that was reset or unplugged
 //! must not make `prime` hang.
@@ -174,7 +174,7 @@ fn open_error(e: nusb::Error) -> String {
     match e.kind() {
         ErrorKind::PermissionDenied => format!(
             "no permission to open the helper's USB device {VID:04x}:{PID:04x} ({e}).\n\
-             On Linux, add the udev rule from README.md, \"Backup with the Rust helper\"."
+             On Linux, add the udev rule from README.md, \"The helper\"."
         ),
         ErrorKind::Busy => format!(
             "another program uses the helper's USB device ({e}): is another `prime` running?"

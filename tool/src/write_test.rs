@@ -1,6 +1,6 @@
-//! `prime write-test`: the first tests of erasing and writing with the Rust
-//! helper on a calculator, tests A and B of `PLAN.md` (2.7). Not in
-//! `prime help`: it is for these tests only.
+//! `prime write-test`: the first tests of erasing and writing with the helper
+//! on a calculator, tests A and B of `PLAN.md` (2.7). Not in `prime help`: it
+//! is for these tests only.
 //!
 //! - `prime write-test BLOCKS --check-only` (test A): the bad-block marks of
 //!   BLOCKS, as the helper checks them before it erases a block. Nothing is
@@ -13,9 +13,9 @@
 //!   still do that (`prime_protocol::MAX_ERASES` per block until it starts
 //!   again); with one erase left, it only erases the pattern's rest.
 //!
-//! Both leave the helper running, so that the next `prime backup --rust`
-//! uses it without recovery mode. Test B runs only with a `prime` built from
-//! the sources as they are now (`rust_helper::check_build`).
+//! Both leave the helper running, so that the next `prime backup` uses it
+//! without recovery mode. Test B runs only with a `prime` built from the
+//! sources as they are now (`rust_helper::check_build`).
 
 use std::error::Error;
 use std::io::{self, Write};
@@ -46,7 +46,7 @@ const SHOWN: usize = 4;
 
 /// [`RustHelper::leave`] comes after it.
 const STILL_RUNS: &str = "\
-The helper still runs on the calculator: the next command with --rust uses it.";
+The helper still runs on the calculator: the next backup, restore or install uses it.";
 
 /// For a fresh helper, whose erase counts start at 0.
 const RESTART: &str = "\
@@ -65,7 +65,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut out = io::stdout();
     if check_only {
         println!(
-            "Check of the bad-block marks of blocks {}, with the Rust helper.\n\
+            "Check of the bad-block marks of blocks {}.\n\
              Nothing is written to the calculator.",
             block_list(&blocks)
         );
@@ -77,8 +77,8 @@ pub fn run(args: &[String]) -> Result<()> {
         // Test B writes with this prime's code, and its helper.
         rust_helper::check_build()?;
         println!(
-            "Test of writing with the Rust helper: block {block} gets a test pattern, is\n\
-             read back, erased, and read back again. Nothing else is written.\n\
+            "Test of writing: block {block} gets a test pattern, is read back, erased, and\n\
+             read back again. Nothing else is written.\n\
              This prime may write: {}",
             rust_helper::installed()
         );
@@ -467,7 +467,7 @@ fn finish_failed(block: u32, e: Box<dyn Error>, progress: &Progress) -> Box<dyn 
             format!(
                 "Block {block} was written, read back exactly, erased, and the helper checked\n\
                  that it reads 0xFF: only the computer's last read back failed.\n\
-                 `prime backup --rust after.bin`, then `prime compare before.bin after.bin`,\n\
+                 `prime backup after.bin`, then `prime compare before.bin after.bin`,\n\
                  checks the whole NAND."
             )
         } else {

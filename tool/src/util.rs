@@ -1,46 +1,31 @@
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-
 use crate::Result;
 
-/// `~/.cache/hp-prime-g2`, or `$PRIME_CACHE`.
-pub fn cache_dir() -> Result<PathBuf> {
-    let dir = match env::var_os("PRIME_CACHE") {
+/// The folder where uuu runs: `run` in `~/.cache/hp-prime-g2`, or in
+/// `$PRIME_CACHE`. Emptied first.
+pub fn work_dir() -> Result<PathBuf> {
+    let cache = match env::var_os("PRIME_CACHE").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
             let home = env::var_os("HOME").ok_or("HOME is not set")?;
             Path::new(&home).join(".cache").join("hp-prime-g2")
         }
     };
+    let dir = cache.join("run");
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("could not empty {}: {e}", dir.display()))?;
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// SHA-256 of a file, or an empty string if it does not exist.
-pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
-    };
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            return Ok(hex(&hasher.finalize()));
-        }
-        hasher.update(&buffer[..n]);
-    }
 }
 
 /// Find a program in `PATH`.

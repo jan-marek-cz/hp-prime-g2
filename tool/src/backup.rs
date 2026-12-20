@@ -1,9 +1,8 @@
 //! `prime backup`: copy the whole NAND into one file. Reads only.
 //!
-//! Two ways to the NAND, one file format: the helper Linux (`nanddump`,
-//! copied in parts by uuu), or with `--rust` the Rust helper,
-//! which streams the raw pages over USB. Both give the blocks in Linux's raw
-//! view to [`assemble`], which writes the file.
+//! The helper streams the raw pages over USB. [`assemble`] takes them block by
+//! block in Linux's raw view, as the file holds them (`format.rs`), and writes
+//! the file.
 
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
@@ -14,104 +13,19 @@ use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::format::{Geometry, HEADER_SIZE, Header, linux_bad};
-use crate::helper::DESCRIPTION;
-use crate::rust_helper::{self, RustHelper, Transport};
-use crate::session::{IF_STUCK, RECOVERY_STEPS, Session, report_restart};
+use crate::rust_helper::{self, Advice, RustHelper, Transport};
 use crate::util::{Meter, duration, hex, mib, now, rate};
-use crate::uuu::{self, Script};
 
-const USAGE: &str = "usage: prime backup [FILE] [--rust]";
+const USAGE: &str = "usage: prime backup [FILE]";
 
-/// Blocks per read command of the Rust helper: 64 blocks, 8.25 MiB.
+/// Blocks per read command: 64 blocks, 8.25 MiB.
 const PER_COMMAND: u32 = 64;
 
 pub fn run(args: &[String]) -> Result<()> {
     let (created, stamp) = now();
-    let (file, rust) = parse_args(args, &stamp)?;
-    if file.exists() {
-        return Err(format!("{} already exists", file.display()).into());
-    }
-    if rust {
-        with_rust_helper(&file, created)
-    } else {
-        with_helper_linux(&file, created)
-    }
-}
-
-/// The file to write (by default named after `stamp`, the time), and whether
-/// to use the Rust helper.
-fn parse_args(args: &[String], stamp: &str) -> Result<(PathBuf, bool)> {
-    let mut file = None;
-    let mut rust = false;
-    for arg in args {
-        match arg.as_str() {
-            "--rust" => rust = true,
-            other if !other.starts_with('-') && file.is_none() => file = Some(PathBuf::from(other)),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let file = file.unwrap_or_else(|| PathBuf::from(format!("hp-prime-backup-{stamp}.bin")));
-    Ok((file, rust))
-}
-
-fn with_helper_linux(file: &Path, created: String) -> Result<()> {
+    let file = parse_args(args, &stamp)?;
     println!(
-        "Backup of the whole NAND flash to {}.\nNothing is written to the calculator.\n\n\
-         {RECOVERY_STEPS}{}{IF_STUCK}",
-        file.display(),
-        uuu::sudo_note()
-    );
-    let session = Session::start()?;
-    let geometry = session.geometry;
-    println!(
-        "\nThe NAND has {} blocks, {} with the OOB bytes. Copying it ...",
-        geometry.blocks,
-        mib(geometry.raw_size())
-    );
-
-    let parts = session.parts("part");
-    let mut script =
-        Script::new("Written by `prime backup`: copy the NAND to the computer, then restart.");
-    for part in &parts {
-        session.add_dump(&mut script, part);
-    }
-    script.restart();
-    // Whether the copy is complete is decided by the parts and their SHA-256,
-    // not by uuu: an error from the restart at the end must not cost the copy.
-    let copied = uuu::run_script(&session.dir, &script);
-
-    // The parts, checked, into one file. The header goes in last, so a file
-    // that is cut short has none and can't be restored by mistake.
-    let partial = partial_path(file);
-    let mut notes = vec![("helper".to_owned(), DESCRIPTION.to_owned())];
-    notes.extend(session.kernel_lines());
-    let blocks = parts.iter().map(|part| session.take_part(part));
-    let soc_uid = session.info.soc_uid().map(str::to_owned);
-    let summary = match write_file(&partial, |out| {
-        assemble(out, geometry, blocks, created, soc_uid, notes)
-    }) {
-        Ok(summary) => summary,
-        Err(e) => {
-            let _ = fs::remove_file(&partial);
-            return Err(match copied {
-                Err(uuu) => format!("{uuu}\n({e})").into(),
-                Ok(()) => e,
-            });
-        }
-    };
-    fs::rename(&partial, file)?;
-    if copied.is_err() {
-        println!("\nuuu's error came from the restart at the end: the copy is complete.");
-    }
-    print_summary(file, &geometry, &summary)?;
-    report_restart();
-    Ok(())
-}
-
-fn with_rust_helper(file: &Path, created: String) -> Result<()> {
-    println!(
-        "Backup of the whole NAND flash to {}, with the Rust helper.\n\
-         Nothing is written to the calculator.",
+        "Backup of the whole NAND flash to {}.\nNothing is written to the calculator.",
         file.display()
     );
     let mut helper = rust_helper::start()?;
@@ -121,8 +35,8 @@ fn with_rust_helper(file: &Path, created: String) -> Result<()> {
         geometry.blocks,
         mib(geometry.raw_size())
     );
-    // As above: the header goes in last.
-    let partial = partial_path(file);
+    // Under another name until it is complete.
+    let partial = PathBuf::from(format!("{}.part", file.display()));
     let started = Instant::now();
     let summary = match write_file(&partial, |out| {
         copy(&mut helper, out, created, PER_COMMAND, true)
@@ -133,10 +47,18 @@ fn with_rust_helper(file: &Path, created: String) -> Result<()> {
             return Err(e);
         }
     };
-    fs::rename(&partial, file)?;
-    print_summary(file, &geometry, &summary)?;
+    fs::rename(&partial, &file)?;
+    let Summary { bad, empty, sha256 } = summary;
     println!(
-        "It took {}, {:.1} MB/s.",
+        "\nDone: {} ({}).\n\
+         Blocks: {} in all, {bad} marked bad, {empty} empty.\n\
+         SHA-256 of the NAND contents: {sha256}\n\
+         Keep the file somewhere safe. `prime restore {}` writes it back.\n\
+         It took {}, {:.1} MB/s.",
+        file.display(),
+        mib(fs::metadata(&file)?.len()),
+        geometry.blocks,
+        file.display(),
         duration(started.elapsed()),
         rate(geometry.raw_size(), started.elapsed())
     );
@@ -144,28 +66,22 @@ fn with_rust_helper(file: &Path, created: String) -> Result<()> {
     Ok(())
 }
 
-/// `<file>.part`, where the backup is written until it is complete.
-fn partial_path(file: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.part", file.display()))
+/// The file to write, by default named after `stamp`, the time. Nothing was
+/// started yet: with [`Advice`], `main` says nothing about the helper.
+fn parse_args(args: &[String], stamp: &str) -> Result<PathBuf> {
+    let file = match args {
+        [] => PathBuf::from(format!("hp-prime-backup-{stamp}.bin")),
+        [file] if !file.starts_with('-') => PathBuf::from(file),
+        _ => return Err(Advice(USAGE.to_owned()).into()),
+    };
+    if file.exists() {
+        return Err(Advice(format!("{} already exists", file.display())).into());
+    }
+    Ok(file)
 }
 
-fn print_summary(file: &Path, geometry: &Geometry, summary: &Summary) -> Result<()> {
-    let Summary { bad, empty, sha256 } = summary;
-    println!(
-        "\nDone: {} ({}).\n\
-         Blocks: {} in all, {bad} marked bad, {empty} empty.\n\
-         SHA-256 of the NAND contents: {sha256}\n\
-         Keep the file somewhere safe. `prime restore {}` writes it back.",
-        file.display(),
-        mib(fs::metadata(file)?.len()),
-        geometry.blocks,
-        file.display(),
-    );
-    Ok(())
-}
-
-/// Copy the whole NAND through the Rust helper into `out`, `per_command`
-/// blocks per read command. `progress`: show it on the terminal.
+/// Copy the whole NAND into `out`, `per_command` blocks per read command.
+/// `progress`: show it on the terminal.
 pub fn copy<T: Transport>(
     helper: &mut RustHelper<T>,
     out: &mut (impl Write + Seek),
@@ -276,6 +192,7 @@ mod tests {
     use crate::nand::LINUX;
     use crate::rust_helper::testing::calculator;
     use crate::rust_helper::{HELPER_BUILD, Origin};
+    use crate::util::testing::args;
 
     const BLOCK: usize = 64 * 2112;
 
@@ -372,7 +289,7 @@ mod tests {
     /// physical pages, the client checks and converts them, `assemble`
     /// writes the file. Its body must be the raw view the pages came from.
     #[test]
-    fn backup_through_the_rust_helper() {
+    fn backup_through_the_helper() {
         let raw = fixture();
         let blocks = (raw.len() / BLOCK) as u32;
         let physical: Vec<u8> = raw
@@ -426,30 +343,25 @@ mod tests {
 
     #[test]
     fn arguments() {
-        let parse = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            parse_args(&args, "2026-12-18-2000")
-        };
-        let default = PathBuf::from("hp-prime-backup-2026-12-18-2000.bin");
-        assert_eq!(parse(&[]).unwrap(), (default.clone(), false));
-        assert_eq!(parse(&["--rust"]).unwrap(), (default, true));
-        let named = PathBuf::from("a.bin");
-        assert_eq!(parse(&["a.bin"]).unwrap(), (named.clone(), false));
-        assert_eq!(parse(&["a.bin", "--rust"]).unwrap(), (named.clone(), true));
-        assert_eq!(parse(&["--rust", "a.bin"]).unwrap(), (named, true));
-        for wrong in [
-            &["a.bin", "b.bin"][..],
-            &["--fast"],
-            &["-r"],
-            &["a.bin", "--rust=1"],
+        let parse = |text: &str| parse_args(&args(text), "2026-12-18-2000");
+        let default = Path::new("hp-prime-backup-2026-12-18-2000.bin");
+        assert_eq!(parse("").unwrap(), default);
+        assert_eq!(parse("a.bin").unwrap(), Path::new("a.bin"));
+        // Nothing is written over: the tests run in the folder of Cargo.toml.
+        for (wrong, why) in [
+            ("a.bin b.bin", USAGE),
+            ("--fast", USAGE),
+            ("a.bin --fast", USAGE),
+            ("Cargo.toml", "Cargo.toml already exists"),
         ] {
-            let e = parse(wrong).unwrap_err().to_string();
-            assert_eq!(e, USAGE, "{wrong:?}");
+            let e = parse(wrong).unwrap_err();
+            assert!(e.is::<Advice>(), "{e}");
+            assert_eq!(e.to_string(), why);
         }
     }
 
-    /// The helper Linux's way: parts of several blocks, and the notes in the
-    /// order they always had.
+    /// Several blocks in one piece, and notes with the same name: all of them
+    /// are kept, in order.
     #[test]
     fn assemble_parts() {
         let geometry = Geometry {
@@ -461,9 +373,9 @@ mod tests {
         let two = [good_block(1), good_block(2)].concat();
         let parts = vec![Ok(two), Ok(vec![0xFF; BLOCK])];
         let notes = vec![
-            ("helper".to_owned(), DESCRIPTION.to_owned()),
-            ("mtd-name".to_owned(), "gpmi-nand".to_owned()),
-            ("kernel".to_owned(), "nand: device found".to_owned()),
+            ("helper".to_owned(), "some helper".to_owned()),
+            ("note".to_owned(), "one".to_owned()),
+            ("note".to_owned(), "two: three".to_owned()),
         ];
         let mut out = Cursor::new(Vec::new());
         let summary = assemble(
@@ -481,8 +393,8 @@ mod tests {
         let text = text.trim_end_matches('\0');
         assert!(text.ends_with(&format!(
             "soc-uid: 1523A9D263E0BE15\ndata-offset: 4096\ndata-size: {}\n\
-             data-sha256: {}\nmade-by: prime {}\nhelper: {DESCRIPTION}\n\
-             mtd-name: gpmi-nand\nkernel: nand: device found\n\n",
+             data-sha256: {}\nmade-by: prime {}\nhelper: some helper\n\
+             note: one\nnote: two: three\n\n",
             3 * BLOCK,
             summary.sha256,
             env!("CARGO_PKG_VERSION")
