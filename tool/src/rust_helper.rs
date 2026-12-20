@@ -636,7 +636,7 @@ impl<T: Transport> RustHelper<T> {
 
     /// How many blocks are left to write, by what the helper says now
     /// ([`Info::unfinished`]). `None`: it does not answer.
-    fn unfinished(&mut self) -> Option<u32> {
+    pub fn unfinished(&mut self) -> Option<u32> {
         self.link.send(&Command::Info.encode()).ok()?;
         let reply = self.link.receive(INFO_READ, 0, REPLY_TIMEOUT).ok()?;
         let info = Info::decode(reply.get(HEADER_LEN..)?).ok()?;
@@ -705,7 +705,10 @@ pub fn status_text(status: Status) -> String {
              controller or its DMA failed): the block's state is unknown"
         }
         Status::WriteProtect => "the write protection did not follow WP#: writing is off",
-        Status::Reserved => "blocks 0-3 (the FCB) go one at a time, with the FCB flag only",
+        Status::Reserved => {
+            "blocks 0-3 take only a copy of the boot ROM's table, one at a time, over \
+             another copy or an erased block"
+        }
         Status::Unfinished => {
             "blocks are left to write, so the flash may hold a half-written program: \
              it does not restart"

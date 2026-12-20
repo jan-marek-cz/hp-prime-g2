@@ -41,9 +41,8 @@ prime: back up and restore the HP Prime G2, and start programs on it
       Write the backup back: only the blocks that differ, after asking. That
       includes the boot ROM's table in blocks 0-3. --dry-run only compares.
       --yes does not ask. --rewrite 0-3 writes those blocks even if they are
-      the same. --rust: with prime's own helper, which does not write blocks
-      0-3 yet. With it, --only 12-13 writes no other blocks, and --skip
-      leaves some as they are.
+      the same. --rust: with prime's own helper. With it, --only 12-13 writes
+      no other blocks, and --skip leaves some as they are.
 
   prime install [EXAMPLE | FILE] [--ask] [--rust]
       Put a program into the flash, in place of HP's boot program: after

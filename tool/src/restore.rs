@@ -76,24 +76,12 @@ fn options(args: &[String]) -> Result<Options> {
 }
 
 impl Options {
-    /// What the Rust helper's way does not do, and what makes no sense.
+    /// What makes no sense together.
     fn check_rust(&self) -> Result<()> {
         let only = self.only.as_deref().unwrap_or_default();
-        for (option, blocks) in [("--rewrite", &self.rewrite[..]), ("--only", only)] {
-            if blocks.iter().any(|block| FCB_BLOCKS.contains(block)) {
-                return Err(format!(
-                    "{option}: blocks 0-3 hold the boot ROM's table, which the Rust helper\n\
-                     does not write yet. `prime restore` without --rust does."
-                )
-                .into());
-            }
-        }
         let outside = |block: &&u32| self.only.is_some() && !only.contains(block);
         if let Some(block) = self.rewrite.iter().find(outside) {
             return Err(format!("--rewrite: block {block} is not in --only").into());
-        }
-        if let Some(block) = self.rewrite.iter().find(|block| self.skip.contains(block)) {
-            return Err(format!("block {block} is both in --rewrite and in --skip").into());
         }
         Ok(())
     }
