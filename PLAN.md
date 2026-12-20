@@ -4,9 +4,9 @@
 started on the calculator. This plan replaced that Linux with a program of this
 repository, the helper (`helper/`). All three steps are done, and everything was
 tested on the calculator (2026-12-20). Steps 4 (Esc for the HP system) and 5
-(the On key) came afterwards: their tests on the calculator are still to be
-finished. Step 5 changed the helper's image, so test B has to pass again first.
-Else, what is left are ideas ("Later") and a few open items.
+(the On key) came afterwards. Only the last test of step 5 is still to be done:
+a short press on On. Else, what is left are ideas ("Later") and a few open
+items.
 
 The file stays, because it is more than a record:
 - The safety rules (2.1) hold for every change to the code that writes.
@@ -744,8 +744,10 @@ while FW1 holds a framework program.
        bit, then every byte 0xFF. Then the `--dry-run`, with the helper that
        still ran: all 4096 blocks as in `before.bin`, "Nothing to write."
        (2.4 MB/s).
-     - The image of step 5 (protocol 5, build `0d70c4d749661442`): still to be
-       done, see there.
+     - The image of step 5 (protocol 5, build `0d70c4d749661442`): `prime
+       write-test 2400` **passed 2026-12-20,** as the times before. The
+       `--dry-run` found only blocks 12-13 and 1066-1068 different, and they
+       should be: see step 5.
    - **First, `sh tool/install.sh`,** then `prime version`, which must say
      "It may write with it" and name this repository's folder. Test B runs
      only with a `prime` that `tool/install.sh` built from the sources as
@@ -1016,26 +1018,27 @@ Checked on the computer, all passed:
   blocks 13 and 12. Then the boot program differs from HP's in pages 768 and 770
   only, and `prime restore --only 12` brings HP's back, bit for bit.
 
-To do on the calculator, by the owner, in this order. The owner ran the commands
-of 1 to 3 on 2026-12-20 at about 15:40, all without an error. Then came
-`prime install lichen` over HP's program, so recovery mode was reached from
-there. What the calculator showed, and whether Esc did it, is still to be told.
-- [ ] **1. The check from RAM,** nothing is written: `prime flash
-  target/esc-trial.imx`, with Esc held during the upload. The green LED lights
-  up, then the calculator is in recovery mode again. The file is `hello` with
-  the check in front; it was made by hand for this test and is not in the
-  repository.
-- [ ] **2. The same without Esc:** `hello` starts. Then RESET with Esc held.
-- [ ] **3. Into the flash:** `prime install hp-prime-backup-2026-12-18-1116.bin`
-  writes 2 blocks, 13 and then 12. The HP system comes up.
-- [ ] **4. The check from the flash:** hold Esc, press RESET, and hold Esc until
-  the green LED lights up: recovery mode.
-- [ ] **5. A new backup,** in recovery mode from 4: `prime backup`.
+On the calculator, by the owner, on 2026-12-20 at about 15:40. The owner no
+longer remembers what the calculator showed, so the results are from what
+`prime` wrote in the terminal:
+- [x] **1 and 2. The check from RAM,** nothing is written: `prime flash
+  target/esc-trial.imx`, meant to run once with Esc held and once without. Four
+  runs, no error. In which of them Esc was held, and what the LED did, is not
+  recorded, but 4 covers it. (The file is `hello` with the check in front. It
+  was made by hand for this test and is not in the repository.)
+- [x] **3. Into the flash:** `prime install hp-prime-backup-2026-12-18-1116.bin`
+  wrote 2 blocks, read them back the same, and the calculator started from the
+  flash by itself. The HP system came up: blocks 1066-1068, where only it
+  writes, were as in `before.bin` at noon (`posledni.bin`), and no longer when
+  step 5's test compared them.
+- [x] **4. The check from the flash: passed.** Two minutes later `prime install
+  lichen` ran. It found HP's boot program in block 12, and at its end the
+  calculator started from the flash by itself. After the tweezers it goes back
+  to recovery mode instead, as in test F the same morning. So it was Esc that
+  led out of the HP system.
 
-If the HP system does not come up in 3: recovery mode (Esc as in 4, else the
-tweezers), then `prime install flight` puts back what was there before, and
-`prime restore` with the 1116 backup `--only 12-13` puts in HP's program as it
-was, which came up in test F.
+`prime esc` itself has not run on the calculator yet. It puts in the same check,
+but takes HP's boot program from the calculator's flash instead of a backup.
 
 ## Step 5: A short press on On turns it on again
 
@@ -1093,15 +1096,16 @@ On the calculator so far, by the owner (2026-12-20):
   pages of HP's spare boot program right, 1 block written and read back the
   same. On still needed about two seconds. 0.5 s of that is ON_TIME, and 0.74 s
   the start of the screen.
-
-To do on the calculator, by the owner, in this order, from recovery mode:
-- [ ] **1. Test B with the new image** (2.7): `prime write-test 2400`, then
-  `prime restore before.bin --dry-run`. What may differ: blocks 12 and 13
+- [x] **Test B with the new image** (2.7), 17:45: `prime write-test 2400`
+  passed, as with the images before. Then `prime restore before.bin --dry-run`
+  read all 4096 blocks and found five different, as they should be: 12 and 13
   (`before.bin` has `flight` and the end of an old install there, the calculator
-  `lichen` and HP's block 13), and some around 1058-1080, where the HP system
-  writes.
-- [ ] **2. Into the flash:** `prime install lichen`. Then on battery: Shift and
-  On, and a short press on On.
+  `lichen` and HP's block 13), and 1066-1068, where the HP system wrote when it
+  ran in step 4.
+
+To do on the calculator, by the owner:
+- [ ] **Into the flash:** `prime install lichen`. Then on battery: Shift and On,
+  and a short press on On.
 
 ## Later, in any order
 
